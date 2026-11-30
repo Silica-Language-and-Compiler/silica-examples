@@ -651,9 +651,20 @@ fn session(msg: (:link_up, string) | (:rx, string) | (:tx_credit, int64) | (:tx_
     }
 }
 
+// The carrier for one accepted connection. A listener hands over the connection's descriptor, and its
+// owner starts the carrier from the state initial() would give, with that descriptor in place of -1.
+// It waits for its own (:open, owner, _).
+fn connection(fd: int64) -> dangerous_actor_ref {
+    sequence proc[concurrency]
+        conn: dangerous_actor_ref <- spawn_dangerous({ owner: actor_ref_of_word(0), fd: fd, rx_credit: 0, up: false, listening: false, link_spec: "" }, dangerous_tcp_carrier@carrier, stack_policy(0, :keep_last_message), state_policy(:keep_state_area))
+    produces
+        pure conn
+    end
+}
+
 // ---- The listener's owner ----
 
-fn server(msg: (:link_up, string) | (:accepted, dangerous_actor_ref, string) | (:rx, string) | (:tx_credit, int64) | (:tx_failed, atom) | (:link_down, atom),
+fn server(msg: (:link_up, string) | (:accepted, int64, string) | (:rx, string) | (:tx_credit, int64) | (:tx_failed, atom) | (:link_down, atom),
           state: { car: dangerous_actor_ref, kv: actor_ref })
     -> (:no_reply, { car: dangerous_actor_ref, kv: actor_ref }) {
     case msg of {
@@ -665,8 +676,9 @@ fn server(msg: (:link_up, string) | (:accepted, dangerous_actor_ref, string) | (
                 pure (:no_reply, state)
             end
         };
-        (:accepted, conn: dangerous_actor_ref, _peer: string) -> {
+        (:accepted, fd: int64, _peer: string) -> {
             sequence proc[concurrency]
+                conn: dangerous_actor_ref <- connection(fd);
                 ses: actor_ref <- spawn({ car: conn, kv: state.kv, pending: "" }, session, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
                 _: boolean <- cast(conn, (:open, ses, "") impl ActorMessage {})
             produces

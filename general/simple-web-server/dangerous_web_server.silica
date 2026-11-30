@@ -5,9 +5,9 @@
 //   Hello Web Server
 //
 // It is built on the standard library's (:tcp) carrier (dangerous_tcp_carrier), a dangerous actor
-// over the Fifi socket wrappers. The listening carrier hands each accepted connection to a carrier
-// of its own; a session actor opens that connection, waits for the request bytes, writes one fixed
-// HTTP/1.1 response and closes it. The module is named dangerous_* because it depends on FFI
+// over the Fifi socket wrappers. The listening carrier hands its owner each accepted connection's
+// descriptor, and the owner starts a carrier for it; a session actor opens that connection, waits
+// for the request bytes, writes one fixed HTTP/1.1 response and closes it. The module is named dangerous_* because it depends on FFI
 // wrappers (dangerous FFI security model).
 //
 // SECURITY: plain TCP, no TLS. The listener binds loopback only ("listen:5173"), so only this
@@ -71,8 +71,19 @@ fn session(msg: (:link_up, string) | (:rx, string) | (:tx_credit, int64) | (:tx_
     }
 }
 
+// The carrier for one accepted connection. A listener hands over the connection's descriptor, and its
+// owner starts the carrier from the state initial() would give, with that descriptor in place of -1.
+// It waits for its own (:open, owner, _).
+fn connection(fd: int64) -> dangerous_actor_ref {
+    sequence proc[concurrency]
+        conn: dangerous_actor_ref <- spawn_dangerous({ owner: actor_ref_of_word(0), fd: fd, rx_credit: 0, up: false, listening: false, link_spec: "" }, dangerous_tcp_carrier@carrier, stack_policy(0, :keep_last_message), state_policy(:keep_state_area))
+    produces
+        pure conn
+    end
+}
+
 // The listener's owner: announces the port once bound, and gives each accepted connection a session.
-fn server(msg: (:link_up, string) | (:accepted, dangerous_actor_ref, string) | (:rx, string) | (:tx_credit, int64) | (:tx_failed, atom) | (:link_down, atom),
+fn server(msg: (:link_up, string) | (:accepted, int64, string) | (:rx, string) | (:tx_credit, int64) | (:tx_failed, atom) | (:link_down, atom),
           state: { car: dangerous_actor_ref })
     -> (:no_reply, { car: dangerous_actor_ref }) {
     case msg of {
@@ -84,8 +95,9 @@ fn server(msg: (:link_up, string) | (:accepted, dangerous_actor_ref, string) | (
                 pure (:no_reply, state)
             end
         };
-        (:accepted, conn: dangerous_actor_ref, _peer: string) -> {
+        (:accepted, fd: int64, _peer: string) -> {
             sequence proc[concurrency]
+                conn: dangerous_actor_ref <- connection(fd);
                 ses: actor_ref <- spawn({ car: conn, answered: false }, session, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
                 _: boolean <- cast(conn, (:open, ses, "") impl ActorMessage {})
             produces

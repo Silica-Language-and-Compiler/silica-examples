@@ -29,7 +29,7 @@ The server uses the standard library's TCP carrier. The `silica` CLI downloads t
 `dangerous_web_server.silica` uses the standard library's `(:tcp)` carrier (`dangerous_tcp_carrier`). The carrier is a dangerous actor over the C socket wrappers in `compiler/stdlib/net/silica_sockets.c`.
 
 1. `main` spawns a carrier and opens it with `"listen:5173"`. The listener binds loopback only.
-2. For each connection, the listener sends `(:accepted, conn, peer)` to the `server` actor, and `server` spawns a `session` to open that connection.
+2. For each connection, the listener sends `(:accepted, fd, peer)` to the `server` actor. `server` starts a carrier for that descriptor and spawns a `session` to open it.
 3. The `session` grants one receive credit. On the first `:rx`, it sends a fixed `HTTP/1.1 200` response and `:close`. On `:link_down`, it stops.
 
 The module's name starts with `dangerous_` because it depends on FFI wrappers. See the dangerous FFI security model in the Silica repository.
