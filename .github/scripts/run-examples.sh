@@ -1,18 +1,23 @@
 #!/usr/bin/env bash
-# Builds and runs every example in this repository and checks that each one works.
+# Builds and runs every example under general/ and checks that each one works.
 #
-#   .github/scripts/run-examples.sh                      every example
-#   .github/scripts/run-examples.sh hello-world shapes   only these
+#   .github/scripts/run-examples.sh                              every example
+#   .github/scripts/run-examples.sh general/hello-world shapes   only these
 #
-# An example is any top-level folder that holds a .silica file, so a new example is picked up
+# An example is any folder in general/ that holds a .silica file, so a new example is picked up
 # without changing this script or the workflow. For each example:
 #
-#   1. `silica build <example>` must succeed.
+#   1. `silica build general/<example>` must succeed.
 #   2. If the folder has a ci.sh, it runs with bash from the repository root and must exit 0.
 #      Add one when the example needs setup first, never exits on its own (a server), or prints
-#      output worth checking. SILICA_EXAMPLE holds the folder name.
-#      Without a ci.sh, `silica run <example>` must exit 0 or 2. A `main` that returns an atom
+#      output worth checking. SILICA_EXAMPLE holds the folder's path (general/<example>).
+#      Without a ci.sh but with an expected.scout, the program's output followed by its exit status
+#      on its own line must equal that file. Addresses in fatal reports are compared as <PTR>.
+#      With neither, `silica run general/<example>` must exit 0 or 2. A `main` that returns an atom
 #      exits with that atom's index, and :ok is 2. A runtime failure exits 1, 70 or 71.
+#
+# Examples under esp32-s3/ need the board and its cross compiler, so they are not run here (see
+# esp32-s3/README.md). A .silica file anywhere else is an error, so no example goes unchecked.
 #
 # A build gets BUILD_TIMEOUT seconds (default 900). A run or ci.sh gets RUN_TIMEOUT seconds
 # (default 180). Running out of time is a failure. Each one runs in its own process group,
@@ -46,16 +51,34 @@ examples=()
 if [ $# -gt 0 ]; then
   for arg in "$@"; do
     arg="${arg%/}"
+    case "$arg" in general/*) ;; *) arg="general/$arg" ;; esac
     is_example "$arg" || { echo "error: $arg is not an example folder (no .silica file in it)" >&2; exit 1; }
     examples+=("$arg")
   done
 else
-  for dir in */; do
+  misplaced="$(find . -name '*.silica' -not -path '*/.silica-build/*' -not -path './general/*/*' -not -path './esp32-s3/*/*')"
+  if [ -n "$misplaced" ]; then
+    echo "error: put each example in general/<name>/ or esp32-s3/<name>/. Found elsewhere:" >&2
+    echo "$misplaced" >&2
+    exit 1
+  fi
+  for dir in general/*/; do
     dir="${dir%/}"
     is_example "$dir" && examples+=("$dir")
   done
 fi
-[ ${#examples[@]} -gt 0 ] || { echo "error: no examples found in $root" >&2; exit 1; }
+[ ${#examples[@]} -gt 0 ] || { echo "error: no examples found in $root/general" >&2; exit 1; }
+
+# check_scout <example>: runs the built program and compares its output and exit status with the
+# example's expected.scout.
+check_scout() {
+  local example="$1" status=0 out
+  out="$logs/.scout-output"
+  "$example/.silica-build/${example##*/}/${example##*/}" > "$out" 2>&1 || status=$?
+  echo "$status" >> "$out"
+  sed -E -e 's/(\[silica\] fault at ).*/\1<PTR>/' \
+         -e 's/(\[silica\] abort: .* at )0x[0-9a-fA-F]+.*/\1<PTR>/' "$out" | diff - "$example/expected.scout"
+}
 
 # run_limited <seconds> <log> <command...>
 # Runs the command in its own process group with its output appended to <log>. When the command
@@ -93,7 +116,7 @@ summary_rows=""
 failures=()
 
 for example in "${examples[@]}"; do
-  log="$logs/$example.log"
+  log="$logs/${example##*/}.log"
   : > "$log"
   start=$SECONDS
   result="" detail=""
@@ -115,6 +138,16 @@ for example in "${examples[@]}"; do
     else
       result=pass detail="ci.sh passed"
     fi
+  elif [ -f "$example/expected.scout" ]; then
+    printf '\n$ compare with %s/expected.scout\n' "$example" >> "$log"
+    run_limited "$RUN_TIMEOUT" "$log" check_scout "$example"
+    if [ "$RUN_TIMED_OUT" = 1 ]; then
+      result=fail detail="run timed out after ${RUN_TIMEOUT}s"
+    elif [ "$RUN_STATUS" != 0 ]; then
+      result=fail detail="output differs from expected.scout"
+    else
+      result=pass detail="matched expected.scout"
+    fi
   else
     printf '\n$ silica run %s\n' "$example" >> "$log"
     run_limited "$RUN_TIMEOUT" "$log" silica run "$example"
@@ -134,7 +167,7 @@ for example in "${examples[@]}"; do
     echo "::endgroup::"
     [ "$result" = pass ] || echo "::error title=Example $example failed::$detail"
   else
-    printf '%-4s  %-32s %s (%ss)\n' "$(echo "$result" | tr '[:lower:]' '[:upper:]')" "$example" "$detail" "$elapsed"
+    printf '%-4s  %-40s %s (%ss)\n' "$(echo "$result" | tr '[:lower:]' '[:upper:]')" "$example" "$detail" "$elapsed"
     [ "$result" = pass ] || { cat "$log"; echo; }
   fi
 
