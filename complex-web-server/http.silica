@@ -1,0 +1,195 @@
+// HTTP/1.1, just enough of it: deciding when a request has fully arrived (headers and a
+// Content-Length body), taking it apart, and building responses. Every response closes its
+// connection (Connection: close), so there is no keep-alive or chunked encoding to handle.
+
+use text;
+
+export request_state/1;
+export method_of/1;
+export path_of/1;
+export header/2;
+export body_of/1;
+export response/5;
+export no_body/2;
+export json_error/2;
+export html_error/2;
+
+// Requests larger than these are answered 413 instead of being collected further.
+fn max_head() -> int64 {
+    16384
+}
+
+fn max_body() -> int64 {
+    65536
+}
+
+// ---- Finding the parts of a request ----
+
+// The index just past the blank line that ends the headers ("\r\n\r\n", or a bare "\n\n"),
+// looking from byte i on, or -1 while it has not arrived.
+fn head_end_from(s: string, i: int64, n: int64) -> int64 {
+    case i + 1 >= n of {
+        true -> 0 - 1;
+        false -> case text@at(s, i) == 10 of {
+            false -> head_end_from(s, i + 1, n);
+            true -> {
+                b: int64 <- text@at(s, i + 1);
+                case b == 10 of {
+                    true -> i + 2;
+                    false -> case b == 13 and i + 2 < n and text@at(s, i + 2) == 10 of {
+                        true -> i + 3;
+                        false -> head_end_from(s, i + 1, n)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn head_end(s: string) -> int64 {
+    head_end_from(s, 0, length_bytes(s))
+}
+
+// The value of the header `name` (given in lower case) in the head, looking at each line from
+// `pos` on, or "" when there is no such header.
+fn header_from(head: string, name: string, pos: int64, n: int64) -> string {
+    case pos >= n of {
+        true -> "";
+        false -> {
+            eol0: int64 <- text@find(head, 10, pos, n);
+            eol: int64 <- case eol0 < 0 of {
+                true -> n;
+                false -> eol0
+            };
+            colon: int64 <- pos + length_bytes(name);
+            case text@same_ci(head, pos, name) and colon < eol and text@at(head, colon) == 58 of {
+                true -> text@trim(text@slice(head, colon + 1, eol));
+                false -> header_from(head, name, eol + 1, n)
+            }
+        }
+    }
+}
+
+// The value of a request header, by its lower-case name; "" when it is absent.
+fn header(request: string, name: string) -> string {
+    e: int64 <- head_end(request);
+    case e < 0 of {
+        true -> "";
+        false -> header_from(request, name, 0, e)
+    }
+}
+
+// The Content-Length, 0 when absent, -1 when it is not a number.
+fn content_length(request: string) -> int64 {
+    v: string <- header(request, "content-length");
+    case length_bytes(v) == 0 of {
+        true -> 0;
+        false -> text@parse_nat(v)
+    }
+}
+
+// Whether the bytes collected so far hold a whole request: :wait for more, :ready, :too_large
+// (headers or body over the limits) or :bad (a Content-Length that is not a number).
+fn request_state(s: string) -> :wait | :ready | :too_large | :bad {
+    e: int64 <- head_end(s);
+    case e < 0 of {
+        true -> case length_bytes(s) > max_head() of {
+            true -> :too_large;
+            false -> :wait
+        };
+        false -> {
+            cl: int64 <- content_length(s);
+            case cl < 0 of {
+                true -> :bad;
+                false -> case cl > max_body() of {
+                    true -> :too_large;
+                    false -> case length_bytes(s) >= e + cl of {
+                        true -> :ready;
+                        false -> :wait
+                    }
+                }
+            }
+        }
+    }
+}
+
+// "GET /a/b?x=1 HTTP/1.1" -> "GET".
+fn method_of(request: string) -> string {
+    sp: int64 <- text@find(request, 32, 0, length_bytes(request));
+    case sp < 0 of {
+        true -> "";
+        false -> text@slice(request, 0, sp)
+    }
+}
+
+// The request target without its query string: "GET /a/b?x=1 HTTP/1.1" -> "/a/b".
+fn path_of(request: string) -> string {
+    n: int64 <- length_bytes(request);
+    sp1: int64 <- text@find(request, 32, 0, n);
+    sp2: int64 <- text@find(request, 32, sp1 + 1, n);
+    case sp1 < 0 or sp2 < 0 of {
+        true -> "";
+        false -> {
+            q: int64 <- text@find(request, 63, sp1 + 1, sp2);
+            case q < 0 of {
+                true -> text@slice(request, sp1 + 1, sp2);
+                false -> text@slice(request, sp1 + 1, q)
+            }
+        }
+    }
+}
+
+// The body: Content-Length bytes after the headers (request_state has said :ready).
+fn body_of(request: string) -> string {
+    e: int64 <- head_end(request);
+    text@slice(request, e, e + content_length(request))
+}
+
+// ---- Responses ----
+
+fn reason(code: int64) -> string {
+    case code of {
+        200 -> "OK";
+        201 -> "Created";
+        204 -> "No Content";
+        304 -> "Not Modified";
+        400 -> "Bad Request";
+        404 -> "Not Found";
+        405 -> "Method Not Allowed";
+        413 -> "Content Too Large";
+        500 -> "Internal Server Error";
+        503 -> "Service Unavailable";
+        _: int64 -> "Unknown"
+    }
+}
+
+fn status_line(code: int64) -> string {
+    concat("HTTP/1.1 ", concat(text@int_text(code), concat(" ", concat(reason(code), "\r\nServer: silica-complex-web-server\r\n"))))
+}
+
+// A response with a body. `extra` is more header lines, each ending in "\r\n" ("" for none). A
+// response to HEAD (head_only) carries the same headers, Content-Length included, and no body.
+fn response(code: int64, ctype: string, extra: string, body: string, head_only: boolean) -> string {
+    head: string <- concat(status_line(code), concat("Content-Type: ", concat(ctype, concat("\r\nContent-Length: ", concat(text@int_text(length_bytes(body)), concat("\r\n", concat(extra, "Connection: close\r\n\r\n")))))));
+    case head_only of {
+        true -> head;
+        false -> concat(head, body)
+    }
+}
+
+// A 204 or 304: no body and no Content-Length.
+fn no_body(code: int64, extra: string) -> string {
+    concat(status_line(code), concat(extra, "Connection: close\r\n\r\n"))
+}
+
+// {"error": "..."} with the given status.
+fn json_error(code: int64, message: string) -> string {
+    response(code, "application/json", "", concat("{\"error\":", concat(text@json_string(message), "}\n")), false)
+}
+
+// A small HTML page for an error status, used when the site has no page of its own for it.
+fn html_error(code: int64, detail: string) -> string {
+    title: string <- concat(text@int_text(code), concat(" ", reason(code)));
+    page: string <- concat("<!doctype html>\n<meta charset=\"utf-8\">\n<title>", concat(title, concat("</title>\n<h1>", concat(title, concat("</h1>\n<p>", concat(text@html_escape(detail), "</p>\n"))))));
+    response(code, "text/html; charset=utf-8", "", page, false)
+}

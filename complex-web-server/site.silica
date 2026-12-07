@@ -1,0 +1,307 @@
+// The static site, as the `files` actor sees it: the manifest of what public/ holds, the page cache,
+// the requests waiting for a page that is being read from disk and the requests held while the
+// manifest itself is re-read. Everything is pure.
+//
+// The manifest (written by pack_public.py) is a line "files <n>" followed by one line per file:
+//
+//     <url-path> <etag> <capacity> <size> <content-type>
+//
+// The etag is a hash of the file's content and also the name of its backing (<etag>.sildat), so a
+// path whose file changed gets a new etag, and the cached copy under the old etag is dropped.
+//
+// The cache is a list of pages, most recently used first. A hit moves the page to the front, a new
+// page goes in at the front, and `fit` cuts the list where it stops fitting the budget (a number of
+// entries and a number of bytes), so the least recently used pages are the ones evicted.
+
+use text;
+
+export no_entries/0;
+export parse_manifest/1;
+export entry_for/2;
+export count_entries/1;
+export no_pages/0;
+export cached/2;
+export touch/2;
+export fit/3;
+export still_listed/2;
+export count_pages/1;
+export page_bytes/1;
+export no_waiters/0;
+export wait/2;
+export is_loading/2;
+export waiting_for/2;
+export not_waiting_for/2;
+export count_waiters/1;
+export no_parked/0;
+export park/2;
+
+// ---- The manifest ----
+
+fn no_entries() -> List[{ path: string, etag: string, capacity: int64, size: int64, ctype: string }, mem(normal)] {
+    sequence proc[mem(normal)]
+        out: List[{ path: string, etag: string, capacity: int64, size: int64, ctype: string }, mem(normal)] <- empty[{ path: string, etag: string, capacity: int64, size: int64, ctype: string }, mem(normal)]()
+    produces
+        pure out
+    end
+}
+
+fn cons_entry(e: { path: string, etag: string, capacity: int64, size: int64, ctype: string }, rest: List[{ path: string, etag: string, capacity: int64, size: int64, ctype: string }, mem(normal)]) -> List[{ path: string, etag: string, capacity: int64, size: int64, ctype: string }, mem(normal)] {
+    sequence proc[mem(normal)]
+        out: List[{ path: string, etag: string, capacity: int64, size: int64, ctype: string }, mem(normal)] <- prepend[{ path: string, etag: string, capacity: int64, size: int64, ctype: string }, mem(normal)](e, rest)
+    produces
+        pure out
+    end
+}
+
+// The index of the space after field start `i` of a line ending at `e`, or -1.
+fn field_end(line: string, i: int64, e: int64) -> int64 {
+    text@find(line, 32, i, e)
+}
+
+// One manifest line, "<path> <etag> <capacity> <size> <content-type>", as an entry.
+fn parse_entry(line: string) -> (:ok, { path: string, etag: string, capacity: int64, size: int64, ctype: string }) | :bad {
+    n: int64 <- length_bytes(line);
+    a: int64 <- field_end(line, 0, n);
+    b: int64 <- field_end(line, a + 1, n);
+    c: int64 <- field_end(line, b + 1, n);
+    d: int64 <- field_end(line, c + 1, n);
+    case a < 1 or b < 0 or c < 0 or d < 0 of {
+        true -> :bad;
+        false -> {
+            capacity: int64 <- text@parse_nat(text@slice(line, b + 1, c));
+            size: int64 <- text@parse_nat(text@slice(line, c + 1, d));
+            case capacity < 4096 or size < 0 of {
+                true -> :bad;
+                false -> (:ok, { path: text@slice(line, 0, a), etag: text@slice(line, a + 1, b), capacity: capacity, size: size, ctype: text@slice(line, d + 1, n) })
+            }
+        }
+    }
+}
+
+fn parse_lines(s: string, pos: int64, acc: List[{ path: string, etag: string, capacity: int64, size: int64, ctype: string }, mem(normal)]) -> (:ok, List[{ path: string, etag: string, capacity: int64, size: int64, ctype: string }, mem(normal)]) | :bad {
+    n: int64 <- length_bytes(s);
+    case pos >= n of {
+        true -> (:ok, acc);
+        false -> {
+            eol0: int64 <- text@find(s, 10, pos, n);
+            eol: int64 <- case eol0 < 0 of {
+                true -> n;
+                false -> eol0
+            };
+            case parse_entry(text@slice(s, pos, eol)) of {
+                :bad -> :bad;
+                (:ok, e: { path: string, etag: string, capacity: int64, size: int64, ctype: string }) -> parse_lines(s, eol + 1, cons_entry(e, acc))
+            }
+        }
+    }
+}
+
+// The manifest's text as a list of entries. :bad when it is malformed or holds another number of
+// entries than its first line promises (a manifest read while it was being replaced, or never
+// written: an empty log reads as "").
+fn parse_manifest(s: string) -> (:ok, List[{ path: string, etag: string, capacity: int64, size: int64, ctype: string }, mem(normal)]) | :bad {
+    n: int64 <- length_bytes(s);
+    eol: int64 <- text@find(s, 10, 0, n);
+    case eol < 0 or not starts_with(s, "files ") of {
+        true -> :bad;
+        false -> {
+            promised: int64 <- text@parse_nat(text@slice(s, 6, eol));
+            case parse_lines(s, eol + 1, no_entries()) of {
+                :bad -> :bad;
+                (:ok, entries: List[{ path: string, etag: string, capacity: int64, size: int64, ctype: string }, mem(normal)]) -> case count_entries(entries) == promised of {
+                    true -> (:ok, entries);
+                    false -> :bad
+                }
+            }
+        }
+    }
+}
+
+fn entry_for(entries: List[{ path: string, etag: string, capacity: int64, size: int64, ctype: string }, mem(normal)], path: string) -> (:found, { path: string, etag: string, capacity: int64, size: int64, ctype: string }) | :missing {
+    case entries of {
+        []: List[{ path: string, etag: string, capacity: int64, size: int64, ctype: string }, mem(normal)] -> :missing;
+        [e: { path: string, etag: string, capacity: int64, size: int64, ctype: string }, rest: List[{ path: string, etag: string, capacity: int64, size: int64, ctype: string }, mem(normal)]] -> case e.path == path of {
+            true -> (:found, e);
+            false -> entry_for(rest, path)
+        }
+    }
+}
+
+fn count_entries(entries: List[{ path: string, etag: string, capacity: int64, size: int64, ctype: string }, mem(normal)]) -> int64 {
+    case entries of {
+        []: List[{ path: string, etag: string, capacity: int64, size: int64, ctype: string }, mem(normal)] -> 0;
+        [_e: { path: string, etag: string, capacity: int64, size: int64, ctype: string }, rest: List[{ path: string, etag: string, capacity: int64, size: int64, ctype: string }, mem(normal)]] -> 1 + count_entries(rest)
+    }
+}
+
+// ---- The page cache ----
+
+fn no_pages() -> List[{ path: string, etag: string, ctype: string, body: string }, mem(normal)] {
+    sequence proc[mem(normal)]
+        out: List[{ path: string, etag: string, ctype: string, body: string }, mem(normal)] <- empty[{ path: string, etag: string, ctype: string, body: string }, mem(normal)]()
+    produces
+        pure out
+    end
+}
+
+fn cons_page(p: { path: string, etag: string, ctype: string, body: string }, rest: List[{ path: string, etag: string, ctype: string, body: string }, mem(normal)]) -> List[{ path: string, etag: string, ctype: string, body: string }, mem(normal)] {
+    sequence proc[mem(normal)]
+        out: List[{ path: string, etag: string, ctype: string, body: string }, mem(normal)] <- prepend[{ path: string, etag: string, ctype: string, body: string }, mem(normal)](p, rest)
+    produces
+        pure out
+    end
+}
+
+fn cached(pages: List[{ path: string, etag: string, ctype: string, body: string }, mem(normal)], etag: string) -> (:hit, { path: string, etag: string, ctype: string, body: string }) | :miss {
+    case pages of {
+        []: List[{ path: string, etag: string, ctype: string, body: string }, mem(normal)] -> :miss;
+        [p: { path: string, etag: string, ctype: string, body: string }, rest: List[{ path: string, etag: string, ctype: string, body: string }, mem(normal)]] -> case p.etag == etag of {
+            true -> (:hit, p);
+            false -> cached(rest, etag)
+        }
+    }
+}
+
+fn without(pages: List[{ path: string, etag: string, ctype: string, body: string }, mem(normal)], etag: string) -> List[{ path: string, etag: string, ctype: string, body: string }, mem(normal)] {
+    case pages of {
+        []: List[{ path: string, etag: string, ctype: string, body: string }, mem(normal)] -> pages;
+        [p: { path: string, etag: string, ctype: string, body: string }, rest: List[{ path: string, etag: string, ctype: string, body: string }, mem(normal)]] -> case p.etag == etag of {
+            true -> rest;
+            false -> cons_page(p, without(rest, etag))
+        }
+    }
+}
+
+// The cache with page p moved to the front (the most recently used).
+fn touch(pages: List[{ path: string, etag: string, ctype: string, body: string }, mem(normal)], p: { path: string, etag: string, ctype: string, body: string }) -> List[{ path: string, etag: string, ctype: string, body: string }, mem(normal)] {
+    cons_page(p, without(pages, p.etag))
+}
+
+// The longest prefix of the cache that holds at most `entries` pages and `bytes` bytes of bodies:
+// everything after it, the least recently used, is evicted.
+fn fit(pages: List[{ path: string, etag: string, ctype: string, body: string }, mem(normal)], entries: int64, budget: int64) -> List[{ path: string, etag: string, ctype: string, body: string }, mem(normal)] {
+    case pages of {
+        []: List[{ path: string, etag: string, ctype: string, body: string }, mem(normal)] -> pages;
+        [p: { path: string, etag: string, ctype: string, body: string }, rest: List[{ path: string, etag: string, ctype: string, body: string }, mem(normal)]] -> {
+            size: int64 <- length_bytes(p.body);
+            case entries > 0 and size <= budget of {
+                true -> cons_page(p, fit(rest, entries - 1, budget - size));
+                false -> no_pages()
+            }
+        }
+    }
+}
+
+// The pages whose path the manifest still lists with the same etag (the rest changed on disk or
+// were removed).
+fn still_listed(pages: List[{ path: string, etag: string, ctype: string, body: string }, mem(normal)], entries: List[{ path: string, etag: string, capacity: int64, size: int64, ctype: string }, mem(normal)]) -> List[{ path: string, etag: string, ctype: string, body: string }, mem(normal)] {
+    case pages of {
+        []: List[{ path: string, etag: string, ctype: string, body: string }, mem(normal)] -> pages;
+        [p: { path: string, etag: string, ctype: string, body: string }, rest: List[{ path: string, etag: string, ctype: string, body: string }, mem(normal)]] -> {
+            kept: List[{ path: string, etag: string, ctype: string, body: string }, mem(normal)] <- still_listed(rest, entries);
+            case entry_for(entries, p.path) of {
+                :missing -> kept;
+                (:found, e: { path: string, etag: string, capacity: int64, size: int64, ctype: string }) -> case e.etag == p.etag of {
+                    true -> cons_page(p, kept);
+                    false -> kept
+                }
+            }
+        }
+    }
+}
+
+fn count_pages(pages: List[{ path: string, etag: string, ctype: string, body: string }, mem(normal)]) -> int64 {
+    case pages of {
+        []: List[{ path: string, etag: string, ctype: string, body: string }, mem(normal)] -> 0;
+        [_p: { path: string, etag: string, ctype: string, body: string }, rest: List[{ path: string, etag: string, ctype: string, body: string }, mem(normal)]] -> 1 + count_pages(rest)
+    }
+}
+
+fn page_bytes(pages: List[{ path: string, etag: string, ctype: string, body: string }, mem(normal)]) -> int64 {
+    case pages of {
+        []: List[{ path: string, etag: string, ctype: string, body: string }, mem(normal)] -> 0;
+        [p: { path: string, etag: string, ctype: string, body: string }, rest: List[{ path: string, etag: string, ctype: string, body: string }, mem(normal)]] -> length_bytes(p.body) + page_bytes(rest)
+    }
+}
+
+// ---- Requests waiting for a page being read ----
+//
+// One entry per request: the page's etag, path and content type, who to answer, whether it was a
+// HEAD, and the status to answer with (200, or 404 when the page is the site's /404.html).
+
+fn no_waiters() -> List[{ etag: string, path: string, ctype: string, to: actor_ref, head: boolean, status: int64 }, mem(normal)] {
+    sequence proc[mem(normal)]
+        out: List[{ etag: string, path: string, ctype: string, to: actor_ref, head: boolean, status: int64 }, mem(normal)] <- empty[{ etag: string, path: string, ctype: string, to: actor_ref, head: boolean, status: int64 }, mem(normal)]()
+    produces
+        pure out
+    end
+}
+
+fn wait(ws: List[{ etag: string, path: string, ctype: string, to: actor_ref, head: boolean, status: int64 }, mem(normal)], w: { etag: string, path: string, ctype: string, to: actor_ref, head: boolean, status: int64 }) -> List[{ etag: string, path: string, ctype: string, to: actor_ref, head: boolean, status: int64 }, mem(normal)] {
+    sequence proc[mem(normal)]
+        out: List[{ etag: string, path: string, ctype: string, to: actor_ref, head: boolean, status: int64 }, mem(normal)] <- prepend[{ etag: string, path: string, ctype: string, to: actor_ref, head: boolean, status: int64 }, mem(normal)](w, ws)
+    produces
+        pure out
+    end
+}
+
+// Whether a read of this etag is already under way (some request is waiting for it).
+fn is_loading(ws: List[{ etag: string, path: string, ctype: string, to: actor_ref, head: boolean, status: int64 }, mem(normal)], etag: string) -> boolean {
+    case ws of {
+        []: List[{ etag: string, path: string, ctype: string, to: actor_ref, head: boolean, status: int64 }, mem(normal)] -> false;
+        [w: { etag: string, path: string, ctype: string, to: actor_ref, head: boolean, status: int64 }, rest: List[{ etag: string, path: string, ctype: string, to: actor_ref, head: boolean, status: int64 }, mem(normal)]] -> w.etag == etag or is_loading(rest, etag)
+    }
+}
+
+fn waiting_for(ws: List[{ etag: string, path: string, ctype: string, to: actor_ref, head: boolean, status: int64 }, mem(normal)], etag: string) -> List[{ etag: string, path: string, ctype: string, to: actor_ref, head: boolean, status: int64 }, mem(normal)] {
+    case ws of {
+        []: List[{ etag: string, path: string, ctype: string, to: actor_ref, head: boolean, status: int64 }, mem(normal)] -> ws;
+        [w: { etag: string, path: string, ctype: string, to: actor_ref, head: boolean, status: int64 }, rest: List[{ etag: string, path: string, ctype: string, to: actor_ref, head: boolean, status: int64 }, mem(normal)]] -> {
+            others: List[{ etag: string, path: string, ctype: string, to: actor_ref, head: boolean, status: int64 }, mem(normal)] <- waiting_for(rest, etag);
+            case w.etag == etag of {
+                true -> wait(others, w);
+                false -> others
+            }
+        }
+    }
+}
+
+fn not_waiting_for(ws: List[{ etag: string, path: string, ctype: string, to: actor_ref, head: boolean, status: int64 }, mem(normal)], etag: string) -> List[{ etag: string, path: string, ctype: string, to: actor_ref, head: boolean, status: int64 }, mem(normal)] {
+    case ws of {
+        []: List[{ etag: string, path: string, ctype: string, to: actor_ref, head: boolean, status: int64 }, mem(normal)] -> ws;
+        [w: { etag: string, path: string, ctype: string, to: actor_ref, head: boolean, status: int64 }, rest: List[{ etag: string, path: string, ctype: string, to: actor_ref, head: boolean, status: int64 }, mem(normal)]] -> {
+            others: List[{ etag: string, path: string, ctype: string, to: actor_ref, head: boolean, status: int64 }, mem(normal)] <- not_waiting_for(rest, etag);
+            case w.etag == etag of {
+                true -> others;
+                false -> wait(others, w)
+            }
+        }
+    }
+}
+
+fn count_waiters(ws: List[{ etag: string, path: string, ctype: string, to: actor_ref, head: boolean, status: int64 }, mem(normal)]) -> int64 {
+    case ws of {
+        []: List[{ etag: string, path: string, ctype: string, to: actor_ref, head: boolean, status: int64 }, mem(normal)] -> 0;
+        [_w: { etag: string, path: string, ctype: string, to: actor_ref, head: boolean, status: int64 }, rest: List[{ etag: string, path: string, ctype: string, to: actor_ref, head: boolean, status: int64 }, mem(normal)]] -> 1 + count_waiters(rest)
+    }
+}
+
+// ---- Requests held while the manifest is re-read ----
+//
+// Who to answer, the path, whether it was a HEAD, and its If-None-Match header ("" when absent).
+
+fn no_parked() -> List[{ to: actor_ref, path: string, head: boolean, inm: string }, mem(normal)] {
+    sequence proc[mem(normal)]
+        out: List[{ to: actor_ref, path: string, head: boolean, inm: string }, mem(normal)] <- empty[{ to: actor_ref, path: string, head: boolean, inm: string }, mem(normal)]()
+    produces
+        pure out
+    end
+}
+
+fn park(ps: List[{ to: actor_ref, path: string, head: boolean, inm: string }, mem(normal)], p: { to: actor_ref, path: string, head: boolean, inm: string }) -> List[{ to: actor_ref, path: string, head: boolean, inm: string }, mem(normal)] {
+    sequence proc[mem(normal)]
+        out: List[{ to: actor_ref, path: string, head: boolean, inm: string }, mem(normal)] <- prepend[{ to: actor_ref, path: string, head: boolean, inm: string }, mem(normal)](p, ps)
+    produces
+        pure out
+    end
+}

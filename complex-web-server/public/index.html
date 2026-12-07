@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Silica to-dos</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header>
+    <h1>Silica to-dos</h1>
+    <nav><a href="/">App</a> <a href="/about.html">About</a> <a href="/docs/">API</a></nav>
+  </header>
+
+  <main>
+    <form id="new-todo">
+      <input id="title" name="title" maxlength="200" placeholder="What needs doing?" autocomplete="off" required>
+      <button type="submit">Add</button>
+    </form>
+
+    <ul id="todos" aria-live="polite"></ul>
+    <p id="empty" hidden>Nothing to do. Add something above.</p>
+
+    <section class="stats">
+      <h2>Server</h2>
+      <dl id="stats"></dl>
+      <p class="hint">Every number comes from <code>GET /api/stats</code>. Reload the page and watch the cache hits climb.</p>
+    </section>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>

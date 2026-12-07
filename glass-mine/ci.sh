@@ -44,4 +44,8 @@ expect "$out" "In the dark you cannot see a way past it. The figure waits."
 expect "$out" "You pat your pockets. You have nothing to offer. The figure waits."
 expect "$out" "The lantern gutters out and the story fades. Come back another day."
 
+# A last line with no newline is still answered at the end of input (wireframe@finish).
+out="$(printf '1\n2\n1\n2' | silica run glass-mine 2>/dev/null)"
+expect "$out" "*** THE END: The Heart of the Mountain ***"
+
 echo "glass-mine: all five endings, the commands and the refusals behave"

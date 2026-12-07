@@ -6,6 +6,10 @@
 //   triangle: 7.5
 //   total area: 26.568577499999999
 //
+// The exact answers are 7.0685775 and 26.5685775. Neither is exactly representable in binary
+// floating point (the nearest float64 values sit just below), and print_float64 writes the stored
+// value cut off at 15 decimal places rather than rounded, so the trailing 9s are expected.
+//
 // A shape is one of three tuples, told apart by the atom in front:
 //
 //   (:circle, float64) | (:rect, float64, float64) | (:triangle, float64, float64)

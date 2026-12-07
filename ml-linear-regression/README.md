@@ -24,10 +24,9 @@ intercept:     44.956357668427088
 r squared:     0.968176774349285
 model:         y = 6.009379762140492 * x + 44.956357668427088
 predict x = 9.300000000000000: 100.843589456333674
-[silica] root actor exited (no supervisor)
 ```
 
-The last line comes from the storage carrier ending normally after `:close`.
+The program exits with status 0 once the carrier confirms the `:close`.
 
 ## Why there is a Python step
 

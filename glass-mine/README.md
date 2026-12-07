@@ -48,13 +48,7 @@ The last line comes from the standard-input carrier ending normally once the key
 
 ## It needs a compiler with standard input
 
-Reading standard input is new ([`stdin_carrier_design.md`](https://github.com/Silica-Language-and-Compiler/silica/blob/main/compiler/design_documents/stdin_carrier_design.md)) and not yet in a released compiler. It has been checked on macOS on Apple Silicon and on Linux AArch64; Linux x86-64 has the same code but has not been run yet. Until it is released, build the compiler from the `silica` repository (`make gen1` in `compiler/src`) and point the CLI at it and at that repository's standard library:
-
-```console
-$ SILICA_COMPILER=<silica>/binaries/silica-gen1 SILICA_STDLIB=<silica>/compiler/stdlib silica run glass-mine
-```
-
-With a released compiler that predates it, the build fails on the `(:stdin)` link.
+Reading standard input ([`stdin_carrier_design.md`](https://github.com/Silica-Language-and-Compiler/silica/blob/main/compiler/design_documents/stdin_carrier_design.md)) is in the released compiler from `compiler-84b6e087` on: `silica update` and `silica run glass-mine` is all it takes. It has been checked on macOS on Apple Silicon and on Linux AArch64; Linux x86-64 has the same code but has not been run yet. With an older compiler the build fails on the `(:stdin)` link.
 
 ## How it works
 
@@ -77,6 +71,6 @@ Standard input is untrusted input from outside the program, like a socket, so it
 3. For that credit the carrier sends `(:rx, chunk)`: whatever one `read` returned, which can be part of a line or several lines. The bytes of a dangerous carrier are *external-danger-touched*: the game may not print or match them until it has re-created them. The `(:rx)` arm does that first, with `recreate(chunk, { max_bytes: 65536 })` in a `sequence proc[transport]` (`recreate` needs only the `transport` effect: the copy it makes is allocated inside its own derived function). `recreate` answers `(:ok, data)` or `(:rejected, why)`; a refused chunk is reported ("That input could not be read") and the game asks again. `utf8: true` is deliberately not used here: a chunk can end in the middle of a UTF-8 sequence, so UTF-8 belongs on complete lines, not on chunks. The game then puts the pure lines back together with the standard library's line framing, `wireframe@fresh(:lines)` and `wireframe@unframe`, which returns one line per call without its `\n` or `\r\n`. It handles every line in the chunk, then grants the next credit. Without credit the carrier reads nothing, so nothing is read ahead of the story.
 4. Each line is trimmed and matched against `1`, `2`, `3`, `look`, `help` and `quit`. A choice goes through `next_scene`, a table of where each choice leads. The table returns a scene, an ending, 0 for "not a choice here" or a negative number for a choice you cannot make yet, such as offering something you do not have.
 5. A line longer than 256 bytes is refused with `(:rejected, :too_large)`. The game recovers with `wireframe@skip_line`, which drops that line through its newline and keeps what follows.
-6. At an ending, or on `quit`, the game sends `:close`. The carrier answers `(:link_down, :closed)` and stops, and the game ends the program with `cast_exit(0)`. The end of input gives the same `(:link_down, :closed)` in the middle of the story.
+6. At an ending, or on `quit`, the game sends `:close`. The carrier answers `(:link_down, :closed)` and stops, and the game ends the program with `cast_exit(0)`. The end of input gives the same `(:link_down, :closed)` in the middle of the story; a last line without a newline (typing `3` and Ctrl-D twice, or `printf 3 |`) is still answered first, through `wireframe@finish`.
 
 Because the chunk is re-created before it is framed, everything after that point works on ordinary values and the game can print them. `ci.sh` plays a path to every ending and checks the commands, the refusals, an over-long line and the end of input.

@@ -124,5 +124,5 @@ clearing: 61 trades booked, shares net to zero: ok, cash nets to zero: ok
 
 - Silica has no type aliases or generics, so record and list types are written out in full wherever they appear. The engine's state type is long; that is the language being explicit, not repetition you can factor out.
 - An atom literal passed straight to a function in another module is typed `atom`, not the narrower union the parameter wants. Bind it first with the union type (`side: :buy | :sell <- :buy;`), or pass it through a function whose return type is the union, as `codec` does.
-- The build reports warning W2300 for the engine, tape and ledger behaviours: their state is copied at the end of every message. That's fine at this size.
+- `silica build -v` reports warning W2300 for the engine, driver, tape and ledger behaviours: their state is copied at the end of every message. That's fine at this size.
 - Tune the session in `main.silica`: `rounds`, `halt_bp`, `halt_orders`, the traders' parameters and seeds. A different seed gives a different but still deterministic session. Update `ci.sh` to match.
