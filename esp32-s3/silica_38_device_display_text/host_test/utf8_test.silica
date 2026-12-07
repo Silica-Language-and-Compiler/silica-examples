@@ -2,14 +2,14 @@
 use utf8_text;
 use font_spleen_16;
 
-fn say(label: int64, cp: uint32, n: uint32) -> atom {
+fn say(label: int64, cp: int64, n: int64) -> atom {
     sequence proc[device_io]
         print_string("  ");
         a: atom <- print_int64(label);
         print_string(": cp=");
-        b: atom <- print_int64(to_int64(cp));
+        b: atom <- print_int64(cp);
         print_string(" len=");
-        c: atom <- print_int64(to_int64(n));
+        c: atom <- print_int64(n);
         println()
     produces
         pure :ok
@@ -20,21 +20,21 @@ fn walk(label: int64, text: string, i: int64) -> atom {
     case i >= length_bytes(text) of {
         true -> :ok;
         false -> {
-            p: uint32 <- utf8_text@decode(text, i);
+            p: int64 <- utf8_text@decode(text, i);
             _: atom <- say(label, utf8_text@code_point(p), utf8_text@consumed(p));
-            walk(label, text, i + to_int64(utf8_text@consumed(p)))
+            walk(label, text, i + utf8_text@consumed(p))
         }
     }
 }
 
-fn glyph(cp: uint32, k: uint32) -> atom {
+fn glyph(cp: int64, k: int64) -> atom {
     sequence proc[device_io]
         print_string("  glyph ");
-        a: atom <- print_int64(to_int64(cp));
+        a: atom <- print_int64(cp);
         print_string(" advance=");
         b: atom <- print_int64(to_int64(font_spleen_16@glyph_advance(cp)));
         print_string(" word");
-        c: atom <- print_int64(to_int64(k));
+        c: atom <- print_int64(k);
         print_string("=");
         d: atom <- print_int64(to_int64(font_spleen_16@glyph_word(cp * 32 + k)));
         println()
