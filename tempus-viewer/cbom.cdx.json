@@ -1,0 +1,1322 @@
+{
+    "$schema": "http://cyclonedx.org/schema/bom-1.6.schema.json",
+    "bomFormat": "CycloneDX",
+    "specVersion": "1.6",
+    "serialNumber": "urn:uuid:05d5d5c8-bf65-4afc-8c5b-e8f6258b0021",
+    "version": 1,
+    "metadata": {
+        "timestamp": "2026-12-04T00:00:00Z",
+        "component": {
+            "type": "application",
+            "bom-ref": "tempus-browser",
+            "name": "tempus-browser",
+            "version": "unreleased",
+            "description": "Cryptographic bill of materials (CBOM) for the TEMPUS viewer for macOS (TEMPUS_browser). Facts only: what the viewer, its tools and its test network use, where, and with what parameters. Compliance judgments are kept outside this file."
+        },
+        "properties": [
+            {
+                "name": "tempus-viewer:readable-view",
+                "value": "cryptography.md"
+            },
+            {
+                "name": "tempus-viewer:rule",
+                "value": "Update this file in the same commit as any change to the cryptography it describes."
+            },
+            {
+                "name": "tempus-viewer:bees-cbom",
+                "value": "The BEES Swift library's own cryptography is in project-bees contract/cbom.cdx.json."
+            }
+        ]
+    },
+    "components": [
+        {
+            "type": "library",
+            "bom-ref": "lib/bees-swift",
+            "name": "BEES Swift TEMPUS library (TempusClient, TempusNode)",
+            "version": "main 2d2b81a",
+            "description": "BEES's Swift library, used in place from a project-bees checkout (BEES_ROOT). It implements TLS, admission, tokens and gossip for the viewer. Its own cryptography is recorded in BEES's CBOM (contract/cbom.cdx.json); this file records what the viewer uses through it.",
+            "licenses": [
+                {
+                    "license": {
+                        "id": "Apache-2.0"
+                    }
+                }
+            ],
+            "properties": [
+                {
+                    "name": "tempus-viewer:source",
+                    "value": "project-bees example_tempus_clients/swift (BEES main 2d2b81a)"
+                },
+                {
+                    "name": "tempus-viewer:bees-cbom",
+                    "value": "project-bees contract/cbom.cdx.json and contract/cryptography.md"
+                },
+                {
+                    "name": "tempus-viewer:linked-by",
+                    "value": "viewer/app/Package.swift; tools/test-pass/Package.swift"
+                }
+            ]
+        },
+        {
+            "type": "library",
+            "bom-ref": "lib/openssl",
+            "name": "OpenSSL",
+            "version": "4.1.0",
+            "description": "The crypto and TLS library under the BEES Swift library. Installed by the developer (Homebrew); the viewer ships no TLS library of its own. Also run as a command by tools/make_signing_cert.sh.",
+            "licenses": [
+                {
+                    "license": {
+                        "id": "Apache-2.0"
+                    }
+                }
+            ],
+            "evidence": {
+                "occurrences": [
+                    {
+                        "location": "viewer/build.sh",
+                        "additionalContext": "OPENSSL_PREFIX: OpenSSL 4.1 or later, default /opt/homebrew/opt/openssl; the build refuses an older one (OPENSSL_VERSION_MAJOR and _MINOR of opensslv.h)"
+                    }
+                ]
+            },
+            "properties": [
+                {
+                    "name": "tempus-viewer:version-rule",
+                    "value": "4.1 or later (viewer/build.sh comment); the viewer's build does not check the version. BEES's version rule is in BEES's CBOM."
+                },
+                {
+                    "name": "tempus-viewer:version-seen",
+                    "value": "OpenSSL 4.1.0 (Homebrew) on the development machine, 2026-12-04"
+                }
+            ]
+        },
+        {
+            "type": "library",
+            "bom-ref": "lib/security-framework",
+            "name": "Security.framework (macOS)",
+            "description": "macOS system framework: the Keychain item that holds each network's Ed25519 seed (SecItemAdd, SecItemCopyMatching, SecItemDelete).",
+            "evidence": {
+                "occurrences": [
+                    {
+                        "location": "viewer/app/Sources/TempusViewer/Networks.swift",
+                        "line": 24,
+                        "additionalContext": "enum Keychain"
+                    }
+                ]
+            },
+            "properties": [
+                {
+                    "name": "tempus-viewer:platforms",
+                    "value": "macOS 26 or later"
+                }
+            ]
+        },
+        {
+            "type": "application",
+            "bom-ref": "tool/codesign",
+            "name": "codesign (macOS)",
+            "description": "Apple's code-signing tool. viewer/build.sh signs the application bundle with it.",
+            "evidence": {
+                "occurrences": [
+                    {
+                        "location": "viewer/build.sh",
+                        "additionalContext": "codesign --force --sign \"$identity\"; ad hoc (--sign -) when the identity is missing"
+                    }
+                ]
+            },
+            "properties": [
+                {
+                    "name": "tempus-viewer:used-in",
+                    "value": "Signing the built TEMPUS Viewer.app (development builds)"
+                }
+            ]
+        },
+        {
+            "type": "cryptographic-asset",
+            "bom-ref": "algo/x25519mlkem768",
+            "name": "X25519MLKEM768",
+            "cryptoProperties": {
+                "assetType": "algorithm",
+                "algorithmProperties": {
+                    "executionEnvironment": "software-plain-ram",
+                    "implementationPlatform": "generic",
+                    "certificationLevel": [
+                        "none"
+                    ],
+                    "primitive": "kem",
+                    "cryptoFunctions": [
+                        "encapsulate",
+                        "decapsulate"
+                    ],
+                    "parameterSetIdentifier": "768",
+                    "nistQuantumSecurityLevel": 3
+                }
+            },
+            "evidence": {
+                "occurrences": [
+                    {
+                        "location": "../project-bees/example_tempus_clients/swift/lib/TempusClient/Connection.swift",
+                        "line": 53,
+                        "additionalContext": "SSL_CTRL_SET_GROUPS_LIST \"X25519MLKEM768\" (BEES library, outside this repository)"
+                    }
+                ]
+            },
+            "properties": [
+                {
+                    "name": "tempus-viewer:used-in",
+                    "value": "TLS key exchange on every TEMPUS connection: bridge requests (dial), gossip and the message listener (TempusNode). The only group offered and accepted."
+                },
+                {
+                    "name": "tempus-viewer:note",
+                    "value": "Hybrid of X25519 and ML-KEM-768 (FIPS 203). Set by the BEES library, not by this project."
+                }
+            ]
+        },
+        {
+            "type": "cryptographic-asset",
+            "bom-ref": "algo/aes-256-gcm",
+            "name": "AES-256-GCM",
+            "cryptoProperties": {
+                "assetType": "algorithm",
+                "algorithmProperties": {
+                    "executionEnvironment": "software-plain-ram",
+                    "implementationPlatform": "generic",
+                    "certificationLevel": [
+                        "none"
+                    ],
+                    "primitive": "ae",
+                    "mode": "gcm",
+                    "parameterSetIdentifier": "256",
+                    "cryptoFunctions": [
+                        "encrypt",
+                        "decrypt"
+                    ],
+                    "classicalSecurityLevel": 256,
+                    "nistQuantumSecurityLevel": 5
+                }
+            },
+            "evidence": {
+                "occurrences": [
+                    {
+                        "location": "../project-bees/example_tempus_clients/swift/lib/TempusClient/Connection.swift",
+                        "line": 52,
+                        "additionalContext": "SSL_CTX_set_ciphersuites (BEES library)"
+                    }
+                ]
+            },
+            "properties": [
+                {
+                    "name": "tempus-viewer:used-in",
+                    "value": "TLS 1.3 records, suite TLS_AES_256_GCM_SHA384"
+                }
+            ]
+        },
+        {
+            "type": "cryptographic-asset",
+            "bom-ref": "algo/chacha20-poly1305",
+            "name": "ChaCha20-Poly1305",
+            "cryptoProperties": {
+                "assetType": "algorithm",
+                "algorithmProperties": {
+                    "executionEnvironment": "software-plain-ram",
+                    "implementationPlatform": "generic",
+                    "certificationLevel": [
+                        "none"
+                    ],
+                    "primitive": "ae",
+                    "parameterSetIdentifier": "256",
+                    "cryptoFunctions": [
+                        "encrypt",
+                        "decrypt"
+                    ],
+                    "classicalSecurityLevel": 256
+                }
+            },
+            "evidence": {
+                "occurrences": [
+                    {
+                        "location": "../project-bees/example_tempus_clients/swift/lib/TempusClient/Connection.swift",
+                        "line": 52,
+                        "additionalContext": "SSL_CTX_set_ciphersuites (BEES library)"
+                    }
+                ]
+            },
+            "properties": [
+                {
+                    "name": "tempus-viewer:used-in",
+                    "value": "TLS 1.3 records, suite TLS_CHACHA20_POLY1305_SHA256"
+                }
+            ]
+        },
+        {
+            "type": "cryptographic-asset",
+            "bom-ref": "algo/sha-256",
+            "name": "SHA-256",
+            "cryptoProperties": {
+                "assetType": "algorithm",
+                "algorithmProperties": {
+                    "executionEnvironment": "software-plain-ram",
+                    "implementationPlatform": "generic",
+                    "certificationLevel": [
+                        "none"
+                    ],
+                    "primitive": "hash",
+                    "cryptoFunctions": [
+                        "digest"
+                    ],
+                    "classicalSecurityLevel": 128
+                },
+                "oid": "2.16.840.1.101.3.4.2.1"
+            },
+            "evidence": {
+                "occurrences": [
+                    {
+                        "location": "../project-bees/example_tempus_clients/swift/lib/TempusClient/Connection.swift",
+                        "line": 52,
+                        "additionalContext": "TLS_CHACHA20_POLY1305_SHA256 key schedule (BEES library)"
+                    },
+                    {
+                        "location": "tools/make_signing_cert.sh",
+                        "line": 36,
+                        "additionalContext": "openssl req: the development code-signing certificate is signed sha256WithRSAEncryption (OpenSSL's default)"
+                    },
+                    {
+                        "location": "viewer/build.sh",
+                        "additionalContext": "codesign: CodeDirectory hash type sha256, as codesign chose for the built bundle"
+                    }
+                ]
+            },
+            "properties": [
+                {
+                    "name": "tempus-viewer:used-in",
+                    "value": "TLS 1.3 key schedule (ChaCha20 suite); the development code-signing certificate's signature; the bundle's code-signing hashes"
+                }
+            ]
+        },
+        {
+            "type": "cryptographic-asset",
+            "bom-ref": "algo/sha-384",
+            "name": "SHA-384",
+            "cryptoProperties": {
+                "assetType": "algorithm",
+                "algorithmProperties": {
+                    "executionEnvironment": "software-plain-ram",
+                    "implementationPlatform": "generic",
+                    "certificationLevel": [
+                        "none"
+                    ],
+                    "primitive": "hash",
+                    "cryptoFunctions": [
+                        "digest"
+                    ],
+                    "classicalSecurityLevel": 192
+                },
+                "oid": "2.16.840.1.101.3.4.2.2"
+            },
+            "evidence": {
+                "occurrences": [
+                    {
+                        "location": "../project-bees/example_tempus_clients/swift/lib/TempusClient/Connection.swift",
+                        "line": 52,
+                        "additionalContext": "TLS_AES_256_GCM_SHA384 key schedule (BEES library)"
+                    }
+                ]
+            },
+            "properties": [
+                {
+                    "name": "tempus-viewer:used-in",
+                    "value": "TLS 1.3 key schedule (AES-256-GCM suite)"
+                }
+            ]
+        },
+        {
+            "type": "cryptographic-asset",
+            "bom-ref": "algo/sha-512",
+            "name": "SHA-512",
+            "cryptoProperties": {
+                "assetType": "algorithm",
+                "algorithmProperties": {
+                    "executionEnvironment": "software-plain-ram",
+                    "implementationPlatform": "generic",
+                    "certificationLevel": [
+                        "none"
+                    ],
+                    "primitive": "hash",
+                    "cryptoFunctions": [
+                        "digest"
+                    ],
+                    "classicalSecurityLevel": 256
+                },
+                "oid": "2.16.840.1.101.3.4.2.3"
+            },
+            "evidence": {
+                "occurrences": [
+                    {
+                        "location": "viewer/app/Sources/TempusViewer/Requests.swift",
+                        "line": 111,
+                        "additionalContext": "sha512(cert): pins of the bridges' and sentinels' certificates"
+                    },
+                    {
+                        "location": "viewer/app/Sources/TempusViewer/Networks.swift",
+                        "line": 69,
+                        "additionalContext": "fingerprint: first 16 bytes of sha512(key)"
+                    },
+                    {
+                        "location": "../project-bees/example_tempus_clients/swift/lib/TempusClient/Crypto.swift",
+                        "line": 13,
+                        "additionalContext": "sha512: EVP_sha512 (BEES library)"
+                    },
+                    {
+                        "location": "viewer/app/Sources/TempusViewer/Sending.swift",
+                        "line": 35,
+                        "additionalContext": "sha512(cert): the same pins, for a message sent"
+                    }
+                ]
+            },
+            "properties": [
+                {
+                    "name": "tempus-viewer:used-in",
+                    "value": "Peer ids (SHA-512 of a public key); certificate pins (SHA-512 of the DER); key fingerprints (first 16 bytes)"
+                }
+            ]
+        },
+        {
+            "type": "cryptographic-asset",
+            "bom-ref": "algo/ed25519",
+            "name": "Ed25519",
+            "cryptoProperties": {
+                "assetType": "algorithm",
+                "algorithmProperties": {
+                    "executionEnvironment": "software-plain-ram",
+                    "implementationPlatform": "generic",
+                    "certificationLevel": [
+                        "none"
+                    ],
+                    "primitive": "signature",
+                    "cryptoFunctions": [
+                        "keygen",
+                        "sign",
+                        "verify"
+                    ],
+                    "curve": "Ed25519",
+                    "classicalSecurityLevel": 128,
+                    "nistQuantumSecurityLevel": 0
+                },
+                "oid": "1.3.101.112"
+            },
+            "evidence": {
+                "occurrences": [
+                    {
+                        "location": "viewer/app/Sources/TempusViewer/Networks.swift",
+                        "line": 136,
+                        "additionalContext": "SigningKey(seed:): the network key"
+                    },
+                    {
+                        "location": "viewer/app/Sources/TempusViewer/Networks.swift",
+                        "line": 155,
+                        "additionalContext": "ed25519Verify: a pass's signature checked with the network's producer key"
+                    },
+                    {
+                        "location": "viewer/app/Sources/TempusViewer/Requests.swift",
+                        "line": 110,
+                        "additionalContext": "Identity(seed:token:): the key and its self-signed certificate for a bridge request"
+                    },
+                    {
+                        "location": "viewer/app/Sources/TempusViewer/Gossip.swift",
+                        "additionalContext": "SigningKey, selfSignedCertificate and NodeIdentity: the key for gossip and the message listener"
+                    },
+                    {
+                        "location": "tools/test-pass/Sources/test-pass/main.swift",
+                        "line": 36,
+                        "additionalContext": "TEST ONLY: producer.sign(payload)"
+                    },
+                    {
+                        "location": "../project-bees/example_tempus_clients/swift/lib/TempusClient/Crypto.swift",
+                        "line": 32,
+                        "additionalContext": "SigningKey: EVP_PKEY_ED25519 (BEES library)"
+                    },
+                    {
+                        "location": "../project-bees/example_tempus_clients/swift/lib/TempusClient/Crypto.swift",
+                        "line": 68,
+                        "additionalContext": "ed25519Verify (BEES library)"
+                    },
+                    {
+                        "location": "viewer/app/Sources/TempusViewer/Sending.swift",
+                        "line": 34,
+                        "additionalContext": "Identity(seed:token:): the key and its self-signed certificate for a message sent"
+                    }
+                ]
+            },
+            "properties": [
+                {
+                    "name": "tempus-viewer:used-in",
+                    "value": "The viewer's network keys; TLS certificates and handshake signatures; producer tokens (passes); proof of possession"
+                }
+            ]
+        },
+        {
+            "type": "cryptographic-asset",
+            "bom-ref": "algo/openssl-csprng",
+            "name": "OpenSSL CSPRNG (RAND_bytes)",
+            "cryptoProperties": {
+                "assetType": "algorithm",
+                "algorithmProperties": {
+                    "executionEnvironment": "software-plain-ram",
+                    "implementationPlatform": "generic",
+                    "certificationLevel": [
+                        "none"
+                    ],
+                    "primitive": "drbg",
+                    "cryptoFunctions": [
+                        "generate"
+                    ]
+                }
+            },
+            "evidence": {
+                "occurrences": [
+                    {
+                        "location": "viewer/app/Sources/TempusViewer/Networks.swift",
+                        "line": 135,
+                        "additionalContext": "randomBytes(32): the network key's seed"
+                    },
+                    {
+                        "location": "../project-bees/example_tempus_clients/swift/lib/TempusClient/Crypto.swift",
+                        "line": 27,
+                        "additionalContext": "randomBytes: RAND_bytes (BEES library)"
+                    },
+                    {
+                        "location": "../project-bees/example_tempus_clients/swift/lib/TempusClient/Connection.swift",
+                        "line": 309,
+                        "additionalContext": "the 32-byte proof-of-possession nonce (BEES library)"
+                    }
+                ]
+            },
+            "properties": [
+                {
+                    "name": "tempus-viewer:used-in",
+                    "value": "Network key seeds (32 bytes); proof-of-possession nonces (32 bytes)"
+                },
+                {
+                    "name": "tempus-viewer:note",
+                    "value": "OpenSSL's default random generator, seeded by the operating system."
+                }
+            ]
+        },
+        {
+            "type": "cryptographic-asset",
+            "bom-ref": "algo/rsa-2048-pkcs1-sha256",
+            "name": "RSA-2048 with SHA-256 (PKCS#1 v1.5)",
+            "cryptoProperties": {
+                "assetType": "algorithm",
+                "algorithmProperties": {
+                    "executionEnvironment": "software-plain-ram",
+                    "implementationPlatform": "generic",
+                    "certificationLevel": [
+                        "none"
+                    ],
+                    "primitive": "signature",
+                    "parameterSetIdentifier": "2048",
+                    "cryptoFunctions": [
+                        "keygen",
+                        "sign"
+                    ],
+                    "classicalSecurityLevel": 112,
+                    "nistQuantumSecurityLevel": 0
+                },
+                "oid": "1.2.840.113549.1.1.11"
+            },
+            "evidence": {
+                "occurrences": [
+                    {
+                        "location": "tools/make_signing_cert.sh",
+                        "line": 36,
+                        "additionalContext": "openssl req -x509 -newkey rsa:2048 -nodes -days 3650"
+                    },
+                    {
+                        "location": "viewer/build.sh",
+                        "additionalContext": "codesign with the identity \"TEMPUS Viewer Development\""
+                    }
+                ]
+            },
+            "properties": [
+                {
+                    "name": "tempus-viewer:used-in",
+                    "value": "Development only: the self-signed code-signing certificate and codesign's signature over the bundle"
+                },
+                {
+                    "name": "tempus-viewer:note",
+                    "value": "Signature algorithm sha256WithRSAEncryption, seen on the identity made on the development machine."
+                }
+            ]
+        },
+        {
+            "type": "cryptographic-asset",
+            "bom-ref": "algo/pbe-sha1-3des",
+            "name": "pbeWithSHA1And3-KeyTripleDES-CBC",
+            "cryptoProperties": {
+                "assetType": "algorithm",
+                "algorithmProperties": {
+                    "executionEnvironment": "software-plain-ram",
+                    "implementationPlatform": "generic",
+                    "certificationLevel": [
+                        "none"
+                    ],
+                    "primitive": "blockcipher",
+                    "mode": "cbc",
+                    "cryptoFunctions": [
+                        "encrypt"
+                    ],
+                    "classicalSecurityLevel": 112
+                },
+                "oid": "1.2.840.113549.1.12.1.3"
+            },
+            "evidence": {
+                "occurrences": [
+                    {
+                        "location": "tools/make_signing_cert.sh",
+                        "line": 40,
+                        "additionalContext": "openssl pkcs12 -export -legacy (the key bag)"
+                    },
+                    {
+                        "location": "tools/make_signing_cert.sh",
+                        "line": 42,
+                        "additionalContext": "fallback: -keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES"
+                    }
+                ]
+            },
+            "properties": [
+                {
+                    "name": "tempus-viewer:used-in",
+                    "value": "Development only: the private key inside the short-lived PKCS#12 file handed to the Keychain"
+                },
+                {
+                    "name": "tempus-viewer:note",
+                    "value": "Iteration count 2048 (OpenSSL 4.1.0, -legacy). The file is in a temporary directory removed on exit."
+                }
+            ]
+        },
+        {
+            "type": "cryptographic-asset",
+            "bom-ref": "algo/pbe-sha1-rc2-40",
+            "name": "pbeWithSHA1And40BitRC2-CBC",
+            "cryptoProperties": {
+                "assetType": "algorithm",
+                "algorithmProperties": {
+                    "executionEnvironment": "software-plain-ram",
+                    "implementationPlatform": "generic",
+                    "certificationLevel": [
+                        "none"
+                    ],
+                    "primitive": "blockcipher",
+                    "mode": "cbc",
+                    "parameterSetIdentifier": "40",
+                    "cryptoFunctions": [
+                        "encrypt"
+                    ]
+                },
+                "oid": "1.2.840.113549.1.12.1.6"
+            },
+            "evidence": {
+                "occurrences": [
+                    {
+                        "location": "tools/make_signing_cert.sh",
+                        "line": 40,
+                        "additionalContext": "openssl pkcs12 -export -legacy (the certificate bag)"
+                    }
+                ]
+            },
+            "properties": [
+                {
+                    "name": "tempus-viewer:used-in",
+                    "value": "Development only: the certificate inside the PKCS#12 file (the -legacy path; the fallback uses 3DES)"
+                },
+                {
+                    "name": "tempus-viewer:note",
+                    "value": "Iteration count 2048 (OpenSSL 4.1.0, -legacy)."
+                }
+            ]
+        },
+        {
+            "type": "cryptographic-asset",
+            "bom-ref": "algo/hmac-sha1",
+            "name": "HMAC-SHA1 (PKCS#12 MAC)",
+            "cryptoProperties": {
+                "assetType": "algorithm",
+                "algorithmProperties": {
+                    "executionEnvironment": "software-plain-ram",
+                    "implementationPlatform": "generic",
+                    "certificationLevel": [
+                        "none"
+                    ],
+                    "primitive": "mac",
+                    "cryptoFunctions": [
+                        "tag"
+                    ]
+                },
+                "oid": "1.2.840.113549.2.7"
+            },
+            "evidence": {
+                "occurrences": [
+                    {
+                        "location": "tools/make_signing_cert.sh",
+                        "line": 40,
+                        "additionalContext": "openssl pkcs12 -export -legacy"
+                    },
+                    {
+                        "location": "tools/make_signing_cert.sh",
+                        "line": 42,
+                        "additionalContext": "fallback: -macalg sha1"
+                    }
+                ]
+            },
+            "properties": [
+                {
+                    "name": "tempus-viewer:used-in",
+                    "value": "Development only: the PKCS#12 file's integrity MAC"
+                },
+                {
+                    "name": "tempus-viewer:note",
+                    "value": "Iteration count 2048, salt 16 bytes (OpenSSL 4.1.0, -legacy). The password is 16 random bytes in hex from openssl rand (line 39)."
+                }
+            ]
+        },
+        {
+            "type": "cryptographic-asset",
+            "bom-ref": "proto/tls13-tempus",
+            "name": "TLS 1.3, TEMPUS profile (ALPN tempus/1)",
+            "cryptoProperties": {
+                "assetType": "protocol",
+                "protocolProperties": {
+                    "type": "tls",
+                    "version": "1.3",
+                    "cipherSuites": [
+                        {
+                            "name": "TLS_AES_256_GCM_SHA384",
+                            "algorithms": [
+                                "algo/aes-256-gcm",
+                                "algo/sha-384"
+                            ],
+                            "identifiers": [
+                                "0x13,0x02"
+                            ]
+                        },
+                        {
+                            "name": "TLS_CHACHA20_POLY1305_SHA256",
+                            "algorithms": [
+                                "algo/chacha20-poly1305",
+                                "algo/sha-256"
+                            ],
+                            "identifiers": [
+                                "0x13,0x03"
+                            ]
+                        }
+                    ],
+                    "cryptoRefArray": [
+                        "algo/x25519mlkem768",
+                        "algo/ed25519"
+                    ]
+                }
+            },
+            "evidence": {
+                "occurrences": [
+                    {
+                        "location": "viewer/app/Sources/TempusViewer/Requests.swift",
+                        "line": 118,
+                        "additionalContext": "dial: one bridge request per connection"
+                    },
+                    {
+                        "location": "viewer/app/Sources/TempusViewer/Gossip.swift",
+                        "additionalContext": "TempusNode: gossip and the message listener"
+                    },
+                    {
+                        "location": "../project-bees/example_tempus_clients/swift/lib/TempusClient/Connection.swift",
+                        "line": 50,
+                        "additionalContext": "TLS 1.3 only, suites, groups, signature algorithms (lines 50 to 55, BEES library)"
+                    },
+                    {
+                        "location": "viewer/app/Sources/TempusViewer/Sending.swift",
+                        "line": 40,
+                        "additionalContext": "dial(..., expect:): one message per connection, closed after admission and before sending when the admitted peer is not the recipient (18.1.2)"
+                    }
+                ]
+            },
+            "properties": [
+                {
+                    "name": "tempus-viewer:used-in",
+                    "value": "Every connection the viewer makes or accepts: bridge requests, gossip, messages. Mutual TLS."
+                },
+                {
+                    "name": "tempus-viewer:groups",
+                    "value": "X25519MLKEM768 only"
+                },
+                {
+                    "name": "tempus-viewer:signature-algorithms",
+                    "value": "ed25519 (self-signed certificates over the peers' identity keys)"
+                },
+                {
+                    "name": "tempus-viewer:peer-trust",
+                    "value": "Producer token and proof of possession; bridges and sentinels pinned by the SHA-512 of their certificate's DER (network file)"
+                },
+                {
+                    "name": "tempus-viewer:set-by",
+                    "value": "the BEES Swift library; this project sets none of these parameters"
+                }
+            ]
+        },
+        {
+            "type": "cryptographic-asset",
+            "bom-ref": "material/network-key",
+            "name": "Network key (Ed25519), one per network",
+            "cryptoProperties": {
+                "assetType": "related-crypto-material",
+                "relatedCryptoMaterialProperties": {
+                    "type": "private-key",
+                    "algorithmRef": "algo/ed25519",
+                    "size": 256
+                }
+            },
+            "evidence": {
+                "occurrences": [
+                    {
+                        "location": "viewer/app/Sources/TempusViewer/Networks.swift",
+                        "line": 135,
+                        "additionalContext": "makeKey: randomBytes(32), then SigningKey(seed:)"
+                    },
+                    {
+                        "location": "viewer/app/Sources/TempusViewer/Networks.swift",
+                        "line": 27,
+                        "additionalContext": "Keychain.store: a generic password item"
+                    },
+                    {
+                        "location": "viewer/app/Sources/TempusViewer/Requests.swift",
+                        "line": 21,
+                        "additionalContext": "TEST ONLY: VIEWER_TEST_KEYS keeps seeds as files instead"
+                    }
+                ]
+            },
+            "properties": [
+                {
+                    "name": "tempus-viewer:used-in",
+                    "value": "The viewer's identity on one network: bridge requests, gossip and messages. Made when the network file is imported."
+                },
+                {
+                    "name": "tempus-viewer:storage",
+                    "value": "macOS Keychain, generic password item: service = the bundle identifier, account = the network id, value = the 32-byte seed. kSecAttrAccessible is kSecAttrAccessibleWhenUnlockedThisDeviceOnly and kSecAttrSynchronizable is false (items made before 2026-12-04 keep the system defaults until the network is added again). The seed never goes to the Silica core."
+                },
+                {
+                    "name": "tempus-viewer:test-storage",
+                    "value": "With VIEWER_TEST_KEYS=dir (tests only) the seed is a plain file dir/NETWORK.seed"
+                }
+            ]
+        },
+        {
+            "type": "cryptographic-asset",
+            "bom-ref": "material/peer-id",
+            "name": "TEMPUS peer id",
+            "cryptoProperties": {
+                "assetType": "related-crypto-material",
+                "relatedCryptoMaterialProperties": {
+                    "type": "digest",
+                    "algorithmRef": "algo/sha-512",
+                    "size": 512
+                }
+            },
+            "evidence": {
+                "occurrences": [
+                    {
+                        "location": "viewer/app/Sources/TempusViewer/Messages.swift",
+                        "additionalContext": "senderFingerprint: first 16 bytes of a sender's peer id"
+                    },
+                    {
+                        "location": "network-file/v1.md",
+                        "line": 118,
+                        "additionalContext": "section 6: fingerprints"
+                    }
+                ]
+            },
+            "properties": [
+                {
+                    "name": "tempus-viewer:used-in",
+                    "value": "A peer's identifier: SHA-512 of its 32-byte public key. A message's sender is its peer id."
+                }
+            ]
+        },
+        {
+            "type": "cryptographic-asset",
+            "bom-ref": "material/key-fingerprint",
+            "name": "Key fingerprint",
+            "cryptoProperties": {
+                "assetType": "related-crypto-material",
+                "relatedCryptoMaterialProperties": {
+                    "type": "digest",
+                    "algorithmRef": "algo/sha-512",
+                    "size": 128
+                }
+            },
+            "evidence": {
+                "occurrences": [
+                    {
+                        "location": "viewer/app/Sources/TempusViewer/Networks.swift",
+                        "line": 67,
+                        "additionalContext": "fingerprint"
+                    },
+                    {
+                        "location": "network-file/v1.md",
+                        "line": 118,
+                        "additionalContext": "section 6"
+                    }
+                ]
+            },
+            "properties": [
+                {
+                    "name": "tempus-viewer:used-in",
+                    "value": "Shown to the person: the first 16 bytes of the SHA-512 of the producer's key or the viewer's own key, as 32 hex characters in groups of four. Equal to the first half of the peer id."
+                }
+            ]
+        },
+        {
+            "type": "cryptographic-asset",
+            "bom-ref": "material/cert-pin",
+            "name": "Bridge and sentinel certificate pin",
+            "cryptoProperties": {
+                "assetType": "related-crypto-material",
+                "relatedCryptoMaterialProperties": {
+                    "type": "digest",
+                    "algorithmRef": "algo/sha-512",
+                    "size": 512
+                }
+            },
+            "evidence": {
+                "occurrences": [
+                    {
+                        "location": "viewer/app/Sources/TempusViewer/Requests.swift",
+                        "line": 111,
+                        "additionalContext": "whitelist = sha512 of each bridge and sentinel certificate"
+                    },
+                    {
+                        "location": "network-file/v1.md",
+                        "line": 74,
+                        "additionalContext": "cert: the peer's TEMPUS certificate, pinned"
+                    },
+                    {
+                        "location": "viewer/app/Sources/TempusViewer/Sending.swift",
+                        "line": 35,
+                        "additionalContext": "whitelist for a message sent"
+                    }
+                ]
+            },
+            "properties": [
+                {
+                    "name": "tempus-viewer:used-in",
+                    "value": "The network file carries the DER of each bridge's and sentinel's TEMPUS certificate. Their SHA-512 is the Verifier's whitelist; the DER goes to TempusConfig.whitelist for gossip."
+                }
+            ]
+        },
+        {
+            "type": "cryptographic-asset",
+            "bom-ref": "material/pass-token",
+            "name": "Pass (TEMPUS producer token, tempus_edge)",
+            "cryptoProperties": {
+                "assetType": "related-crypto-material",
+                "relatedCryptoMaterialProperties": {
+                    "type": "token",
+                    "algorithmRef": "algo/ed25519"
+                }
+            },
+            "evidence": {
+                "occurrences": [
+                    {
+                        "location": "viewer/app/Sources/TempusViewer/Networks.swift",
+                        "line": 155,
+                        "additionalContext": "checkToken: signature checked with the network's producer key on import"
+                    },
+                    {
+                        "location": "viewer/app/Sources/TempusViewer/Requests.swift",
+                        "line": 113,
+                        "additionalContext": "Verifier: producer key, kid, skew 10 s, whitelist"
+                    },
+                    {
+                        "location": "network-file/v1.md",
+                        "line": 125,
+                        "additionalContext": "section 7: the pass file"
+                    },
+                    {
+                        "location": "viewer/app/Sources/TempusViewer/Sending.swift",
+                        "line": 36,
+                        "additionalContext": "Verifier for a message sent"
+                    }
+                ]
+            },
+            "properties": [
+                {
+                    "name": "tempus-viewer:used-in",
+                    "value": "Admission credential for the viewer's key: 64 signature bytes, then the ETF payload #{kid, sub, typ, nbf, exp}, signed by the network's producer key. One token serves bridge requests and gossip."
+                },
+                {
+                    "name": "tempus-viewer:checks",
+                    "value": "On import: signature with the producer key (host); kid, sub, typ tempus_edge, nbf and exp (core). On each connection the library checks the peer's token with a clock skew of 10 s."
+                },
+                {
+                    "name": "tempus-viewer:storage",
+                    "value": "In the viewer's stored state (Application Support), not in the Keychain. A token is useless without the key it names (proof of possession)."
+                }
+            ]
+        },
+        {
+            "type": "cryptographic-asset",
+            "bom-ref": "material/producer-key",
+            "name": "Network producer public key",
+            "cryptoProperties": {
+                "assetType": "related-crypto-material",
+                "relatedCryptoMaterialProperties": {
+                    "type": "public-key",
+                    "algorithmRef": "algo/ed25519",
+                    "size": 256
+                }
+            },
+            "evidence": {
+                "occurrences": [
+                    {
+                        "location": "network-file/v1.md",
+                        "line": 64,
+                        "additionalContext": "producer: kid 1 to 64 bytes, key 32 bytes"
+                    }
+                ]
+            },
+            "properties": [
+                {
+                    "name": "tempus-viewer:used-in",
+                    "value": "From the network file: verifies the passes and the peers' tokens. Named by kid."
+                }
+            ]
+        },
+        {
+            "type": "cryptographic-asset",
+            "bom-ref": "material/pop-nonce",
+            "name": "Proof-of-possession challenge",
+            "cryptoProperties": {
+                "assetType": "related-crypto-material",
+                "relatedCryptoMaterialProperties": {
+                    "type": "nonce",
+                    "algorithmRef": "algo/openssl-csprng",
+                    "size": 256
+                }
+            },
+            "evidence": {
+                "occurrences": [
+                    {
+                        "location": "../project-bees/example_tempus_clients/swift/lib/TempusClient/Connection.swift",
+                        "line": 309,
+                        "additionalContext": "randomBytes(32) (BEES library)"
+                    }
+                ]
+            },
+            "properties": [
+                {
+                    "name": "tempus-viewer:used-in",
+                    "value": "32-byte nonce on every connection, answered by an Ed25519 signature over nonce || token"
+                }
+            ]
+        },
+        {
+            "type": "cryptographic-asset",
+            "bom-ref": "cert/viewer-tempus",
+            "name": "Viewer TEMPUS certificate (self-signed, per network)",
+            "cryptoProperties": {
+                "assetType": "certificate",
+                "certificateProperties": {
+                    "certificateFormat": "X.509",
+                    "signatureAlgorithmRef": "algo/ed25519",
+                    "subjectPublicKeyRef": "material/network-key"
+                }
+            },
+            "evidence": {
+                "occurrences": [
+                    {
+                        "location": "viewer/app/Sources/TempusViewer/Requests.swift",
+                        "line": 110,
+                        "additionalContext": "Identity(seed:token:): CN \"bees tempus example client\", serial 1"
+                    },
+                    {
+                        "location": "viewer/app/Sources/TempusViewer/Gossip.swift",
+                        "additionalContext": "selfSignedCertificate(key:commonName: \"tempus-viewer\", serial: 1)"
+                    },
+                    {
+                        "location": "../project-bees/example_tempus_clients/swift/lib/TempusClient/Crypto.swift",
+                        "line": 171,
+                        "additionalContext": "selfSignedCertificate: X.509 v3, no extensions, notBefore 2026-01-01, notAfter 2046-01-01 by default (BEES library)"
+                    },
+                    {
+                        "location": "viewer/app/Sources/TempusViewer/Sending.swift",
+                        "line": 34,
+                        "additionalContext": "Identity(seed:token:) for a message sent"
+                    }
+                ]
+            },
+            "properties": [
+                {
+                    "name": "tempus-viewer:used-in",
+                    "value": "The viewer's TLS client and listener certificate, made in memory from the network key on each use; never stored"
+                },
+                {
+                    "name": "tempus-viewer:note",
+                    "value": "Validity dates are not checked by peers (BEES ruling NQ-10); the producer token carries the validity window."
+                }
+            ]
+        },
+        {
+            "type": "cryptographic-asset",
+            "bom-ref": "cert/codesign-dev",
+            "name": "TEMPUS Viewer Development code-signing certificate (self-signed)",
+            "cryptoProperties": {
+                "assetType": "certificate",
+                "certificateProperties": {
+                    "certificateFormat": "X.509",
+                    "signatureAlgorithmRef": "algo/rsa-2048-pkcs1-sha256"
+                }
+            },
+            "evidence": {
+                "occurrences": [
+                    {
+                        "location": "tools/make_signing_cert.sh",
+                        "line": 36,
+                        "additionalContext": "openssl req -x509 -newkey rsa:2048 -days 3650; codeSigning extended key usage"
+                    },
+                    {
+                        "location": "tools/make_signing_cert.sh",
+                        "line": 45,
+                        "additionalContext": "security import into the login Keychain, usable by /usr/bin/codesign"
+                    }
+                ]
+            },
+            "properties": [
+                {
+                    "name": "tempus-viewer:used-in",
+                    "value": "Development only: a stable code signature so the Keychain's Always Allow lasts across rebuilds. A shipped viewer needs a Developer ID instead (OI-12)."
+                },
+                {
+                    "name": "tempus-viewer:validity",
+                    "value": "3650 days"
+                },
+                {
+                    "name": "tempus-viewer:key-usage",
+                    "value": "digitalSignature (critical); extendedKeyUsage codeSigning (critical); basicConstraints CA:false"
+                }
+            ]
+        },
+        {
+            "type": "cryptographic-asset",
+            "bom-ref": "material/test-producer-seed",
+            "name": "BEES fixed test producer seed (TEST ONLY)",
+            "cryptoProperties": {
+                "assetType": "related-crypto-material",
+                "relatedCryptoMaterialProperties": {
+                    "type": "private-key",
+                    "algorithmRef": "algo/ed25519",
+                    "size": 256
+                }
+            },
+            "evidence": {
+                "occurrences": [
+                    {
+                        "location": "tools/test-pass/Sources/test-pass/main.swift",
+                        "line": 32,
+                        "additionalContext": "seed 00..1f, kid k1"
+                    },
+                    {
+                        "location": "tools/test-pass/Sources/test-pass/main.swift",
+                        "line": 35,
+                        "additionalContext": "tokenPayload typ tempus_edge, valid 2026-01-01 to 2047-01-01"
+                    },
+                    {
+                        "location": "viewer/test/sender/Sources/test-sender/main.swift",
+                        "line": 22,
+                        "additionalContext": "seed 00..1f, kid k1: signs the sender's own pass"
+                    },
+                    {
+                        "location": "viewer/test/sender/Sources/test-sender/main.swift",
+                        "line": 25,
+                        "additionalContext": "tokenPayload typ tempus_edge, valid 2026-01-01 to 2047-01-01"
+                    },
+                    {
+                        "location": "testnet/nodes/messenger/Sources/messenger/main.swift",
+                        "line": 76,
+                        "additionalContext": "seed 00..1f: signs the messenger's own pass"
+                    },
+                    {
+                        "location": "testnet/nodes/messenger/Sources/messenger/main.swift",
+                        "line": 80,
+                        "additionalContext": "tokenPayload typ tempus_edge, kid from the network file, valid 2026-01-01 to 2047-01-01"
+                    }
+                ]
+            },
+            "properties": [
+                {
+                    "name": "tempus-viewer:used-in",
+                    "value": "TEST ONLY: tools/test-pass signs passes for the test network with it; viewer/test/sender and testnet/nodes/messenger sign their own passes with it. Not part of the viewer's build."
+                },
+                {
+                    "name": "tempus-viewer:status",
+                    "value": "test-only"
+                }
+            ]
+        },
+        {
+            "type": "cryptographic-asset",
+            "bom-ref": "cert/bees-test-certs",
+            "name": "BEES test certificates (TEST ONLY)",
+            "cryptoProperties": {
+                "assetType": "certificate",
+                "certificateProperties": {
+                    "certificateFormat": "X.509"
+                }
+            },
+            "evidence": {
+                "occurrences": [
+                    {
+                        "location": "testnet/nodes/common.mk",
+                        "line": 21,
+                        "additionalContext": "CERTS_TRUST: BEES trials/n4_trust_tls/certs"
+                    },
+                    {
+                        "location": "testnet/nodes/common.mk",
+                        "line": 22,
+                        "additionalContext": "CERTS_TEMPUS: BEES trials/t5_tempus_tls/certs"
+                    },
+                    {
+                        "location": "testnet/build.sh",
+                        "line": 82,
+                        "additionalContext": "bees_tempus_certs.py check"
+                    },
+                    {
+                        "location": "testnet/nodes/tempus_ids.py",
+                        "line": 29,
+                        "additionalContext": "BEES's fourteen test tokens, re-dated 2026 to 2047"
+                    }
+                ]
+            },
+            "properties": [
+                {
+                    "name": "tempus-viewer:used-in",
+                    "value": "TEST ONLY: the test network's nodes (TRUST mutual TLS between them on loopback, TEMPUS for the bridge and sentinel). Taken from the BEES checkout; not shipped."
+                },
+                {
+                    "name": "tempus-viewer:status",
+                    "value": "test-only"
+                }
+            ]
+        },
+        {
+            "type": "application",
+            "bom-ref": "spike/oi-12",
+            "name": "OI-12 Keychain spike (not in the product)",
+            "description": "A spike that kept an Ed25519 seed in the Keychain and compared CryptoKit with the BEES library's OpenSSL. Not built into the viewer.",
+            "evidence": {
+                "occurrences": [
+                    {
+                        "location": "spikes/oi-12/Sources/keychain-spike/main.swift",
+                        "line": 3,
+                        "additionalContext": "import CryptoKit"
+                    },
+                    {
+                        "location": "spikes/oi-12/Sources/keychain-spike/main.swift",
+                        "line": 16,
+                        "additionalContext": "kSecAttrAccessibleWhenUnlockedThisDeviceOnly"
+                    },
+                    {
+                        "location": "spikes/oi-12/Sources/keychain-spike/main.swift",
+                        "line": 17,
+                        "additionalContext": "kSecAttrSynchronizable false"
+                    }
+                ]
+            },
+            "properties": [
+                {
+                    "name": "tempus-viewer:status",
+                    "value": "spike, not in the product"
+                },
+                {
+                    "name": "tempus-viewer:uses",
+                    "value": "CryptoKit Curve25519.Signing (Ed25519), SecRandomCopyBytes, Keychain generic password"
+                }
+            ]
+        },
+        {
+            "type": "cryptographic-asset",
+            "bom-ref": "material/test-sender-key",
+            "name": "test-sender and messenger Ed25519 keys (TEST ONLY)",
+            "description": "The message sender of viewer/test/test_flows.py: an edge whose Ed25519 seed is 32 bytes of one chosen value (0 to 255), so a test can send as the same or another peer. It dials the viewer over the same TLS 1.3 tempus/1 profile as every TEMPUS connection. The test network's messenger (testnet/nodes/messenger) is an edge with the fixed seed 32 bytes of 0x4d; it listens on 127.0.0.1:24440 and dials the viewer, over the same profile.",
+            "cryptoProperties": {
+                "assetType": "related-crypto-material",
+                "relatedCryptoMaterialProperties": {
+                    "type": "private-key",
+                    "algorithmRef": "algo/ed25519",
+                    "size": 256
+                }
+            },
+            "evidence": {
+                "occurrences": [
+                    {
+                        "location": "viewer/test/sender/Sources/test-sender/main.swift",
+                        "line": 23,
+                        "additionalContext": "seed = 32 bytes of the SEED argument"
+                    },
+                    {
+                        "location": "testnet/nodes/messenger/Sources/messenger/main.swift",
+                        "line": 77,
+                        "additionalContext": "seed = 32 bytes of 0x4d"
+                    }
+                ]
+            },
+            "properties": [
+                {
+                    "name": "tempus-viewer:status",
+                    "value": "test-only"
+                },
+                {
+                    "name": "tempus-viewer:used-in",
+                    "value": "TEST ONLY: live message checks of test_flows.py. Not part of the viewer's build."
+                }
+            ]
+        }
+    ],
+    "dependencies": [
+        {
+            "ref": "tempus-browser",
+            "dependsOn": [
+                "lib/bees-swift",
+                "lib/security-framework",
+                "tool/codesign"
+            ]
+        },
+        {
+            "ref": "lib/bees-swift",
+            "dependsOn": [
+                "lib/openssl"
+            ]
+        },
+        {
+            "ref": "lib/openssl",
+            "provides": [
+                "algo/x25519mlkem768",
+                "algo/aes-256-gcm",
+                "algo/chacha20-poly1305",
+                "algo/sha-256",
+                "algo/sha-384",
+                "algo/sha-512",
+                "algo/ed25519",
+                "algo/openssl-csprng",
+                "proto/tls13-tempus",
+                "algo/rsa-2048-pkcs1-sha256",
+                "algo/pbe-sha1-3des",
+                "algo/pbe-sha1-rc2-40",
+                "algo/hmac-sha1"
+            ]
+        },
+        {
+            "ref": "tool/codesign",
+            "provides": [
+                "algo/sha-256"
+            ]
+        }
+    ]
+}

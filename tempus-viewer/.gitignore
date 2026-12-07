@@ -1,0 +1,9 @@
+# silica-examples ignores silica.config (a compiler artifact there); these four are hand-written inputs of spikes and an experiment
+!spikes/oi-13/silica/silica.config
+!spikes/oi-13/exp2/silica/silica.config
+!spikes/oi-27/silica/silica.config
+!testnet/experiments/etf-commands/silica.config
+# keys, passes and network files made at run time
+*.tempuskey
+*.tempuspass
+*.tempusnet
