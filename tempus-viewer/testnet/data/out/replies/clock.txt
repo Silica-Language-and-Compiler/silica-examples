@@ -1,0 +1,4 @@
+[
+  {vocabulary, #{version => 1}},
+  {paragraph, #{into => <<"clock">>, runs => [{plain, <<"tick 0">>}]}}
+]

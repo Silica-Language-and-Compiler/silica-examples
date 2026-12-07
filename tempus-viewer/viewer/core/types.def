@@ -1,0 +1,126 @@
+# Types written once and substituted into *.silica.in as $NAME$ (Silica has no type aliases). A name may use names
+# defined above it. `#` starts a comment line.
+
+# a parsed address (vw_address)
+ADDR = { ok: boolean, why: string, host: string, port: int64, name: string, args: List[string, mem(normal)] }
+
+
+# one added network as the tabs see it: its id, the person's name for it, its bridges as "host:port"
+NETV = { id: string, name: string, hosts: List[string, mem(normal)], ready: boolean, sentinel: boolean }
+NETVS = List[$NETV$, mem(normal)]
+
+
+# the child specification of the root supervisor
+FLAGS = { strategy: :one_for_one | :one_for_all | :rest_for_one, allowed_restart_count: int64, restarts_time_frame: int64 }
+
+
+# a bridge or sentinel of a network file (network-file 4)
+PEER = { host: string, port: int64, cert: string }
+PEERS = List[$PEER$, mem(normal)]
+# what a network file says
+NETF = { id: string, label: string, kid: string, pkey: string, bridges: $PEERS$, sentinels: $PEERS$ }
+# the result of checking a file: kind is "network", "pass" or "key"; why is the first problem, "" when ok
+FILE = { ok: boolean, why: string, kind: string, net: $NETF$, token: string, sub: string }
+
+# an added network, as the core keeps it (and stores it, encoded, under the key "networks"); pub is the viewer's key for
+# it ("" until made), token the pass ("" for none), renew true after the producer key changed (network-file 5.2.3)
+NET = { id: string, name: string, label: string, kid: string, pkey: string, bridges: $PEERS$, sentinels: $PEERS$, pub: string, token: string, nbf: int64, exp: int64, renew: boolean }
+NETS = List[$NET$, mem(normal)]
+# an import waiting for the person or the host: what is "add", "update" or "pass"
+PEND = { ref: int64, what: string, net: $NET$, token: string }
+PENDS = List[$PEND$, mem(normal)]
+# the networks actor's part of the state
+NW = { list: $NETS$, pend: $PENDS$, ref: int64, now: int64 }
+
+# the state of every child of the root supervisor (they must share one type); each actor uses its own fields
+# a region of a tab's render: its items newest first (each the bytes of one item, host-interface 6.2)
+TRG = { name: string, parent: string, depth: int64, items: List[string, mem(normal)] }
+TRGS = List[$TRG$, mem(normal)]
+# a request a tab waits for. kind: "first" (the render's first reply, into main), "tied" (a reply tied to region),
+# "mark" (the mark query, requirement 5.11; then says what follows a look-only answer: "first", "tied", "image" or
+# "keep"), "part" (an image part: n the image's item, m the length asked for). req: the request that follows a mark
+# query. For "keep": data the reply to keep, n its seconds, region its address.
+WAIT = { rq: int64, kind: string, then: string, region: string, req: $REQ$, n: int64, m: int64, data: string }
+WAITS = List[$WAIT$, mem(normal)]
+# an image fetched in parts (vocabulary 6): its item and region, the request for its parts, its size, the bytes asked
+# for and received, parts in flight, whether the mark query said look-only, and what its item shows
+IMG = { item: int64, region: string, req: $REQ$, size: int64, asked: int64, got: int64, inflight: int64, ok: boolean, alt: string, w: int64, h: int64 }
+IMGS = List[$IMG$, mem(normal)]
+# a timed refresh (vocabulary 5.7): the region, the interval in ms, when it is next due (monotonic ms), the request
+RF = { region: string, every: int64, due: int64, req: $REQ$ }
+RFS = List[$RF$, mem(normal)]
+# what last filled a region, for "try again" (requirement 7.3). kind: "first", "tied", "auto" (a fetch or refresh: the
+# mark query first) or "outside" (a link from outside: the mark query, then a first reply)
+FILL = { region: string, req: $REQ$, kind: string }
+FILLS = List[$FILL$, mem(normal)]
+# a history entry (requirement 12.3): the address, and whether the render came from an action (never asked again)
+HE = { address: string, action: boolean }
+HES = List[$HE$, mem(normal)]
+# a kept reply (requirement 12.1): the address it answered, the reply, until when (monotonic ms)
+KEPT = { address: string, body: string, until: int64 }
+KEPTS = List[$KEPT$, mem(normal)]
+# an address waiting for the tab it asked for (open_tab or open_window ref). mode: "outside" (the mark query first),
+# "direct" (a link the person opened in a new tab: asked at once) or "action" (a reopened action: not asked, a note)
+OUTL = { ref: int64, text: string, mode: string }
+OUTLS = List[$OUTL$, mem(normal)]
+# one tab: its id and window; the render: the address, its network, host and port, title, regions, what the items stand
+# for, the next item number (it runs on across renders, so an image number is never reused in a tab), automatic
+# requests sent, requests waited for, images in parts and their total size, refreshes, fills, edited forms, history,
+# and whether the render came from an action
+TAB = { tab: int64, window: int64, address: string, net: string, host: string, port: int64, title: string, regions: $TRGS$, refs: $IREFS$, next: int64, autos: int64, waits: $WAITS$, imgs: $IMGS$, imgtotal: int64, rfs: $RFS$, fills: $FILLS$, edited: List[int64, mem(normal)], back: $HES$, fwd: $HES$, action: boolean }
+TABS = List[$TAB$, mem(normal)]
+# the tabs actor's part of the state: its tabs, the networks as it knows them, the next request number, kept replies,
+# outside links waiting for a tab, the next open_tab ref, and the monotonic clock in ms at the last event
+TS = { list: $TABS$, nets: $NETVS$, rq: int64, kept: $KEPTS$, outs: $OUTLS$, ref: int64, now: int64 }
+
+# a tab being changed together with the state it lives in (its list does not hold it until it is put back)
+TX = { ts: $TS$, x: $TAB$ }
+# what carrying out a reply's steps gives: the regions, the names touched (newest first), the title, the regions emptied
+# (by a tied reply or a fetch) and cleared or removed, and the keep time
+AP = { regions: $TRGS$, touched: List[string, mem(normal)], title: string, emptied: List[string, mem(normal)], cleared: List[string, mem(normal)], keep: int64, language: string }
+
+# ---- messages (requirement 18): the messages actor's part of the state
+# one received message, kept in memory only (18.5.4): sender is the sender's peer id, at the wall clock in ms
+MSG = { id: int64, network: string, sender: string, typ: string, addr: string, topic: string, body: string, at: int64, read: boolean }
+MSGS = List[$MSG$, mem(normal)]
+# a network's message settings (18.6): receiving (off by default), the accepted sender types (none by default), the blocked
+# senders' peer ids
+MNET = { id: string, receiving: boolean, types: List[string, mem(normal)], blocked: List[string, mem(normal)] }
+MNETS = List[$MNET$, mem(normal)]
+# what is kept across runs under the key "messages" (7.6): every network's settings and the viewer's
+MSET = { nets: $MNETS$, port: int64, advertise: string, rate: int64, cap: int64 }
+# a sender's messages in the last minute (monotonic ms), for the per-sender rate (18.2.5)
+RT = { sender: string, times: List[int64, mem(normal)] }
+RTS = List[$RT$, mem(normal)]
+# a message being sent: the core's request number and the compose form's ref
+SND = { req: int64, ref: int64 }
+SNDS = List[$SND$, mem(normal)]
+# the messages actor: messages newest first, settings, the networks as the networks actor tells them, rates, the next
+# message id and request number, sends in flight, the networks whose gossip is joined and the port listened on
+MS = { list: $MSGS$, conf: $MSET$, known: $NETVS$, rates: $RTS$, next: int64, req: int64, snds: $SNDS$, joined: List[string, mem(normal)], listening: int64 }
+MS_EV = (:start, { now: int64, stored: List[{ key: string, value: string }, mem(normal)] }) | (:nets, { list: $NETVS$ }) | (:offer, { addr: string, body: string, network: string, offer: int64, sender: string, topic: string, typ: string }) | (:setting, { key: string, network: string, value: string }) | (:block, { network: string, peer: string }) | (:unblock, { network: string, peer: string }) | (:compose, { addr: string, body: string, network: string, ref: int64, to: string, topic: string }) | (:sent, { reply: string, req: int64, result: :ok | :failed }) | (:messages_read, {})
+
+CS = { n: int64, ts: $TS$, nw: $NW$, ms: $MS$ }
+SPEC = { id: atom, agent_type: :worker | :supervisor, initial_state: $CS$, behavior: fn(msg: string, state: $CS$) -> (:no_reply, $CS$), restart: :permanent | :temporary | :transient, shutdown: int64, flavor: :plain | :dangerous, state_policy: state_policy }
+
+# the events each actor decodes (host-interface/v1.md section 5); `nets` is the networks actor telling the tabs
+TABS_EV = (:tab_opened, { ref: int64, tab: int64, window: int64 }) | (:tab_closed, { tab: int64 }) | (:address, { tab: int64, text: string }) | (:resync, {}) | (:nets, { list: $NETVS$ }) | (:outcome, { body: string, req: int64, result: :ok | :failed }) | (:part, { length: int64, req: int64, result: :ok | :failed }) | (:follow, { item: int64, tab: int64 }) | (:press, { item: int64, tab: int64 }) | (:submit, { item: int64, tab: int64, values: List[string, mem(normal)] }) | (:edited, { item: int64, tab: int64 }) | (:retry, { region: string, tab: int64 }) | (:back, { tab: int64 }) | (:forward, { tab: int64 }) | (:reload, { tab: int64 }) | (:outside_link, { text: string }) | (:tick, {}) | (:stop, { tab: int64 }) | (:follow_new, { item: int64, tab: int64, window: boolean }) | (:reopen, { action: boolean, text: string })
+TOKEN_FIELDS = { exp: int64, kid: string, nbf: int64, sub: string, typ: string }
+NETS_EV = (:start, { now: int64, stored: List[{ key: string, value: string }, mem(normal)] }) | (:file, { data: string, name: string }) | (:confirm, { ref: int64, yes: boolean }) | (:rename, { name: string, network: string }) | (:remove_network, { network: string }) | (:key_made, { network: string, pub: string, ref: int64 }) | (:token_checked, { fields: $TOKEN_FIELDS$, now: int64, ref: int64, result: :ok | :bad_signature | :bad_form }) | (:saved, { ref: int64, result: :ok | :failed }) | (:export_key, { network: string })
+
+# ---- the reply checker (vocabulary/v1.md)
+# a request of a command (vocabulary 1): into "" when absent
+REQ = { name: string, args: List[string, mem(normal)], into: string }
+# what one item stands for: kind "link" (to), "button", "form" (req; names: the form's field names in order) or "image"
+# (req: its parts; names: alt, width and height as text); region: the region that shows it
+IREF = { item: int64, kind: string, to: string, req: $REQ$, region: string, names: List[string, mem(normal)] }
+IREFS = List[$IREF$, mem(normal)]
+# a region of the render as the checker sees it
+RG = { name: string, parent: string, depth: int64 }
+RGS = List[$RG$, mem(normal)]
+# one step to carry out, in order: op is "empty", "title", "language", "keep", "make", "clear", "remove", "item", "fetch",
+# "refresh"; region the region it acts on, name a new region's name, n a number, data text or an item's bytes
+OP = { op: string, region: string, name: string, n: int64, data: string, req: $REQ$ }
+OPS = List[$OP$, mem(normal)]
+# the checker's running state: fail is non-empty when the reply is refused (newer: for a newer vocabulary)
+CST = { regs: $RGS$, ops: $OPS$, refs: $IREFS$, next: int64, autos: int64, count: int64, fail: string, newer: boolean, tied: string }

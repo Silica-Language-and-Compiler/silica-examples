@@ -19,6 +19,7 @@ Small, runnable programs written in [Silica](https://github.com/Silica-Language-
 | [`sensor-telemetry`](sensor-telemetry/) | Timer-driven sensor actors send `wire_etf`-encoded readings over the `(:udp)` carrier to a collector that prints a live min/max/mean dashboard |
 | [`parallel-wordcount`](parallel-wordcount/) | Map-reduce word count: one mapper actor pinned to each CPU core, merged by a reducer into totals and a top-10 list |
 | [`glass-mine`](glass-mine/) | A choose-your-own-adventure played from the keyboard: standard input through the `(:serial) (:stdin)` carrier, put back into lines with `wireframe`'s `:lines` framing (needs a compiler from `compiler-84b6e087` on; see its README) |
+| [`tempus-viewer`](tempus-viewer/) | A larger project: a macOS viewer for TEMPUS networks, a SwiftUI app around a Silica core of supervised actors, with a local test network of Silica nodes built on BEES. Built with its own scripts, not the `silica` CLI, and needs [project-bees](https://github.com/Silica-Language-and-Compiler/project-bees) beside this repository; see its [RUNNING.md](tempus-viewer/RUNNING.md) |
 
 `glass-mine` is the one example you play yourself: it reads the keyboard through the standard-input carrier.
 

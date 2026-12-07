@@ -1,0 +1,6 @@
+[
+  {vocabulary, #{version => 1}},
+  {heading, #{into => <<"main">>, level => 1, text => <<"Samples">>}},
+  {region, #{into => <<"main">>, name => <<"rows">>}},
+  {fetch, #{into => <<"rows">>, request => #{name => <<"samples">>, args => [<<"1">>]}}}
+]
