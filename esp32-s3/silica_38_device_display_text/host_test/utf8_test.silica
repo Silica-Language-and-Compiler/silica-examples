@@ -1,0 +1,94 @@
+// Host check (macOS compiler, no board) of device_lib/utf8_text and device_lib/font_spleen_16: decodes UTF-8 strings, good and malformed, and prints glyph lookups. Compile with silica.config: utf8_text.silica, font_spleen_16.silica, utf8_test.silica; expected output in utf8_test.expected.
+use utf8_text;
+use font_spleen_16;
+
+fn say(label: int64, cp: uint32, n: uint32) -> atom {
+    sequence proc[device_io]
+        print_string("  ");
+        a: atom <- print_int64(label);
+        print_string(": cp=");
+        b: atom <- print_int64(to_int64(cp));
+        print_string(" len=");
+        c: atom <- print_int64(to_int64(n));
+        println()
+    produces
+        pure :ok
+    end
+}
+
+fn walk(label: int64, text: string, i: int64) -> atom {
+    case i >= length_bytes(text) of {
+        true -> :ok;
+        false -> {
+            p: uint32 <- utf8_text@decode(text, i);
+            _: atom <- say(label, utf8_text@code_point(p), utf8_text@consumed(p));
+            walk(label, text, i + to_int64(utf8_text@consumed(p)))
+        }
+    }
+}
+
+fn glyph(cp: uint32, k: uint32) -> atom {
+    sequence proc[device_io]
+        print_string("  glyph ");
+        a: atom <- print_int64(to_int64(cp));
+        print_string(" advance=");
+        b: atom <- print_int64(to_int64(font_spleen_16@glyph_advance(cp)));
+        print_string(" word");
+        c: atom <- print_int64(to_int64(k));
+        print_string("=");
+        d: atom <- print_int64(to_int64(font_spleen_16@glyph_word(cp * 32 + k)));
+        println()
+    produces
+        pure :ok
+    end
+}
+
+fn main() -> atom {
+    sequence proc[device_io]
+        print_string("ascii");
+        println();
+        _: atom <- walk(1, "Abc", 0);
+        print_string("latin1");
+        println();
+        _: atom <- walk(2, "Café", 0);
+        print_string("three-byte");
+        println();
+        _: atom <- walk(3, "€ 日", 0);
+        print_string("four-byte");
+        println();
+        _: atom <- walk(4, "😀!", 0);
+        print_string("lone continuation");
+        println();
+        _: atom <- walk(5, "a\x80b", 0);
+        print_string("truncated two-byte at end");
+        println();
+        _: atom <- walk(6, "a\xC3", 0);
+        print_string("bad continuation");
+        println();
+        _: atom <- walk(7, "\xC3(", 0);
+        print_string("overlong two-byte");
+        println();
+        _: atom <- walk(8, "\xC0\xAF", 0);
+        print_string("surrogate");
+        println();
+        _: atom <- walk(9, "\xED\xA0\x80", 0);
+        print_string("above U+10FFFF");
+        println();
+        _: atom <- walk(10, "\xF4\x90\x80\x80", 0);
+        print_string("invalid lead");
+        println();
+        _: atom <- walk(11, "\xFF", 0);
+        print_string("truncated three-byte at end");
+        println();
+        _: atom <- walk(12, "\xE2\x82", 0);
+        print_string("glyphs");
+        println();
+        _: atom <- glyph(65, 2);
+        _: atom <- glyph(233, 0);
+        _: atom <- glyph(160, 0);
+        _: atom <- glyph(255, 3);
+        _: atom <- glyph(65533, 1);
+        _: atom <- glyph(8364, 0);
+        _: atom <- glyph(31, 0)
+    produces pure :ok end
+}
