@@ -1,0 +1,44 @@
+ascii
+  1: cp=65 len=1
+  1: cp=98 len=1
+  1: cp=99 len=1
+latin1
+  2: cp=67 len=1
+  2: cp=97 len=1
+  2: cp=102 len=1
+  2: cp=233 len=2
+three-byte
+  3: cp=8364 len=3
+  3: cp=32 len=1
+  3: cp=26085 len=3
+four-byte
+  4: cp=128512 len=4
+  4: cp=33 len=1
+lone continuation
+  5: cp=97 len=1
+  5: cp=65533 len=1
+  5: cp=98 len=1
+truncated two-byte at end
+  6: cp=97 len=1
+  6: cp=65533 len=1
+bad continuation
+  7: cp=65533 len=1
+  7: cp=40 len=1
+overlong two-byte
+  8: cp=65533 len=2
+surrogate
+  9: cp=65533 len=3
+above U+10FFFF
+  10: cp=65533 len=4
+invalid lead
+  11: cp=65533 len=1
+truncated three-byte at end
+  12: cp=65533 len=2
+glyphs
+  glyph 65 advance=8 word2=3334915782
+  glyph 233 advance=8 word0=806882304
+  glyph 160 advance=8 word0=0
+  glyph 255 advance=8 word3=16516614
+  glyph 65533 advance=8 word1=4286463000
+  glyph 8364 advance=0 word0=0
+  glyph 31 advance=0 word0=0

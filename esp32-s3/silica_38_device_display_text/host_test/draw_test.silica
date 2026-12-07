@@ -1,0 +1,172 @@
+// Host check of the driver's pure cell code (copied from device_st7789_text.silica, section 'the font, by size' to cell_row): draws e-acute regular and bold, a code point without a glyph (empty box) and U+FFFD bold as text. Same sources as utf8_test.silica plus this file; the copied section must be refreshed by hand when the driver changes.
+use utf8_text;
+use font_spleen_16;
+
+// ---- the font, by size: one arm per size in each of these ------------------------------------
+
+fn f_height(size: uint32) -> uint32 {
+    case size of {
+        16 -> font_spleen_16@font_height();
+        _: uint32 -> font_spleen_16@font_height()
+    }
+}
+
+fn f_row_bits(size: uint32) -> uint32 {
+    case size of {
+        16 -> font_spleen_16@font_row_bits();
+        _: uint32 -> font_spleen_16@font_row_bits()
+    }
+}
+
+fn f_rows_per_word(size: uint32) -> uint32 {
+    case size of {
+        16 -> font_spleen_16@font_rows_per_word();
+        _: uint32 -> font_spleen_16@font_rows_per_word()
+    }
+}
+
+fn f_default_advance(size: uint32) -> uint32 {
+    case size of {
+        16 -> font_spleen_16@font_default_advance();
+        _: uint32 -> font_spleen_16@font_default_advance()
+    }
+}
+
+fn f_advance(size: uint32, cp: int64) -> uint32 {
+    case size of {
+        16 -> font_spleen_16@glyph_advance(cp);
+        _: uint32 -> font_spleen_16@glyph_advance(cp)
+    }
+}
+
+fn f_word(size: uint32, cp: int64, index: uint32) -> uint32 {
+    case size of {
+        16 -> font_spleen_16@glyph_word(cp, index);
+        _: uint32 -> font_spleen_16@glyph_word(cp, index)
+    }
+}
+
+// ---- cells ----------------------------------------------------------------------------------------
+
+fn is_bold(msg: { op: atom, x: uint32, y: uint32, fg: uint32, bg: uint32, size: uint32, weight: atom, text: string, reply_to: actor_ref }) -> boolean {
+    case msg.weight of {
+        :bold -> true;
+        _: atom -> false
+    }
+}
+
+// The advance of the glyph for cp, or the default width for a code point without one.
+fn glyph_width(size: uint32, cp: int64) -> uint32 {
+    adv: uint32 <- f_advance(size, cp);
+    case adv == 0 of {
+        true -> f_default_advance(size);
+        false -> adv
+    }
+}
+
+// The width of the cell drawn for cp: the glyph's width, one more when bold.
+fn cell_width(msg: { op: atom, x: uint32, y: uint32, fg: uint32, bg: uint32, size: uint32, weight: atom, text: string, reply_to: actor_ref }, cp: int64) -> uint32 {
+    case is_bold(msg) of {
+        true -> glyph_width(msg.size, cp) + 1;
+        false -> glyph_width(msg.size, cp)
+    }
+}
+
+// Row r of the glyph for cp: row_bits bits, leftmost pixel in the top bit.
+fn glyph_row(size: uint32, cp: int64, r: uint32) -> uint32 {
+    per: uint32 <- f_rows_per_word(size);
+    bits: uint32 <- f_row_bits(size);
+    index: uint32 <- r / per;
+    word: uint32 <- f_word(size, cp, index);
+    (word shr ((r - index * per) * bits)) band ((1 shl bits) - 1)
+}
+
+// The empty box for a code point without a glyph: a frame one pixel inside the cell, rows 2 to
+// h - 3 and columns 1 to w - 2.
+fn tofu_row(size: uint32, r: uint32) -> uint32 {
+    h: uint32 <- f_height(size);
+    w: uint32 <- f_default_advance(size);
+    bits: uint32 <- f_row_bits(size);
+    top_and_bottom: uint32 <- ((1 shl (w - 2)) - 1) shl (bits - (w - 1));
+    sides: uint32 <- (1 shl (bits - 2)) bor (1 shl (bits - w + 1));
+    inside: boolean <- (r >= 2) and (r + 3 <= h);
+    case inside of {
+        false -> 0;
+        true -> case (r == 2) or (r + 3 == h) of {
+            true -> top_and_bottom;
+            false -> sides
+        }
+    }
+}
+
+// Row r of the cell as a pixel pattern, leftmost pixel in bit row_bits, one wider than the stored
+// row: a regular glyph is the row shifted up one, a bold one adds the row itself, which is the same
+// row drawn one pixel to the right.
+fn cell_row(msg: { op: atom, x: uint32, y: uint32, fg: uint32, bg: uint32, size: uint32, weight: atom, text: string, reply_to: actor_ref }, cp: int64, r: uint32) -> uint32 {
+    base: uint32 <- case f_advance(msg.size, cp) == 0 of {
+        true -> tofu_row(msg.size, r);
+        false -> glyph_row(msg.size, cp, r)
+    };
+    case is_bold(msg) of {
+        true -> (base shl 1) bor base;
+        false -> base shl 1
+    }
+}
+
+fn pixel_colour(pattern: uint32, shift: uint32, fg: uint32, bg: uint32) -> uint32 {
+    case ((pattern shr shift) band 1) == 1 of {
+        true -> fg;
+        false -> bg
+    }
+}
+
+
+fn ch(on: boolean) -> string { case on of { true -> "#"; false -> "." } }
+
+fn cols(pattern: uint32, c: uint32, cell_w: uint32) -> atom {
+    sequence proc[device_io]
+        _: atom <- case c == cell_w of {
+            true -> :ok;
+            false -> {
+                print_string(ch(pixel_colour(pattern, 8 - c, 1, 0) == 1));
+                cols(pattern, c + 1, cell_w)
+            }
+        }
+    produces
+        pure :ok
+    end
+}
+
+fn rows(msg: { op: atom, x: uint32, y: uint32, fg: uint32, bg: uint32, size: uint32, weight: atom, text: string, reply_to: actor_ref }, cp: int64, r: uint32, cell_w: uint32) -> atom {
+    sequence proc[device_io]
+        _: atom <- case r == 16 of {
+            true -> :ok;
+            false -> {
+                _: atom <- cols(cell_row(msg, cp, r), 0, cell_w);
+                println();
+                rows(msg, cp, r + 1, cell_w)
+            }
+        }
+    produces
+        pure :ok
+    end
+}
+
+fn draw(weight: atom, cp: int64) -> atom {
+    sequence proc[concurrency, device_io]
+        msg: { op: atom, x: uint32, y: uint32, fg: uint32, bg: uint32, size: uint32, weight: atom, text: string, reply_to: actor_ref } <- { op: :styled_text, x: 0, y: 0, fg: 1, bg: 0, size: 16, weight: weight, text: "", reply_to: self() };
+        print_string("cell width ");
+        a: atom <- print_int64(to_int64(cell_width(msg, cp)));
+        println();
+        _: atom <- rows(msg, cp, 0, cell_width(msg, cp))
+    produces
+        pure :ok
+    end
+}
+
+fn main() -> atom {
+    a: atom <- draw(:regular, 233);
+    b: atom <- draw(:bold, 233);
+    c: atom <- draw(:regular, 8364);
+    draw(:bold, 65533)
+}
