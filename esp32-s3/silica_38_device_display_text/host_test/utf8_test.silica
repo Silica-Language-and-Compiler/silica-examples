@@ -27,16 +27,16 @@ fn walk(label: int64, text: string, i: int64) -> atom {
     }
 }
 
-fn glyph(cp: int64, k: int64) -> atom {
+fn glyph(cp: int64, k: uint32) -> atom {
     sequence proc[device_io]
         print_string("  glyph ");
         a: atom <- print_int64(cp);
         print_string(" advance=");
         b: atom <- print_int64(to_int64(font_spleen_16@glyph_advance(cp)));
         print_string(" word");
-        c: atom <- print_int64(k);
+        c: atom <- print_int64(to_int64(k));
         print_string("=");
-        d: atom <- print_int64(to_int64(font_spleen_16@glyph_word(cp * 32 + k)));
+        d: atom <- print_int64(to_int64(font_spleen_16@glyph_word(cp, k)));
         println()
     produces
         pure :ok

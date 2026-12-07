@@ -39,10 +39,10 @@ fn f_advance(size: uint32, cp: int64) -> uint32 {
     }
 }
 
-fn f_word(size: uint32, key: int64) -> uint32 {
+fn f_word(size: uint32, cp: int64, index: uint32) -> uint32 {
     case size of {
-        16 -> font_spleen_16@glyph_word(key);
-        _: uint32 -> font_spleen_16@glyph_word(key)
+        16 -> font_spleen_16@glyph_word(cp, index);
+        _: uint32 -> font_spleen_16@glyph_word(cp, index)
     }
 }
 
@@ -77,7 +77,7 @@ fn glyph_row(size: uint32, cp: int64, r: uint32) -> uint32 {
     per: uint32 <- f_rows_per_word(size);
     bits: uint32 <- f_row_bits(size);
     index: uint32 <- r / per;
-    word: uint32 <- f_word(size, cp * 32 + to_int64(index));
+    word: uint32 <- f_word(size, cp, index);
     (word shr ((r - index * per) * bits)) band ((1 shl bits) - 1)
 }
 
