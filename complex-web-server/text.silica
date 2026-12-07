@@ -1,0 +1,220 @@
+// Byte-level string helpers: searching, slicing, numbers to text and back, trimming and JSON
+// escaping. Strings are UTF-8 bytes; everything here works on byte offsets.
+//
+// byte_at and byte_slice are transport operations (spec §9.1.1, §16.4): they are called inside a
+// sequence that declares `transport`, so the helpers stay pure for their callers.
+
+export at/2;
+export slice/3;
+export find/4;
+export find_text/3;
+export int_text/1;
+export parse_nat/1;
+export trim/1;
+export same_ci/3;
+export json_string/1;
+export html_escape/1;
+
+fn at(s: string, i: int64) -> int64 {
+    sequence proc[transport]
+        b: int64 <- byte_at(s, i)
+    produces
+        pure b
+    end
+}
+
+// s[a, b) by byte offsets.
+fn slice(s: string, a: int64, b: int64) -> string {
+    sequence proc[mem(normal), transport]
+        r: string <- byte_slice(s, a, b)
+    produces
+        pure r
+    end
+}
+
+// The index of the first byte b at or after i and before n, or -1.
+fn find(s: string, b: int64, i: int64, n: int64) -> int64 {
+    case i >= n of {
+        true -> 0 - 1;
+        false -> case at(s, i) == b of {
+            true -> i;
+            false -> find(s, b, i + 1, n)
+        }
+    }
+}
+
+// The index of the first occurrence of `needle` in s at or after i, or -1.
+fn find_text(s: string, needle: string, i: int64) -> int64 {
+    case i + length_bytes(needle) > length_bytes(s) of {
+        true -> 0 - 1;
+        false -> case slice(s, i, i + length_bytes(needle)) == needle of {
+            true -> i;
+            false -> find_text(s, needle, i + 1)
+        }
+    }
+}
+
+// ---- Numbers ----
+
+fn digit(d: int64) -> string {
+    slice("0123456789", d, d + 1)
+}
+
+fn nat_text(n: int64) -> string {
+    case n < 10 of {
+        true -> digit(n);
+        false -> concat(nat_text(n / 10), digit(n % 10))
+    }
+}
+
+// The decimal text of n: 42 -> "42", -7 -> "-7". (int_to_string is in the design but not yet in
+// the compiler, spec §22.)
+fn int_text(n: int64) -> string {
+    case n < 0 of {
+        true -> concat("-", nat_text(0 - n));
+        false -> nat_text(n)
+    }
+}
+
+fn nat_from(s: string, i: int64, n: int64, acc: int64) -> int64 {
+    case i >= n of {
+        true -> acc;
+        false -> {
+            b: int64 <- at(s, i);
+            case b >= 48 and b <= 57 and acc < 100000000000 of {
+                true -> nat_from(s, i + 1, n, acc * 10 + (b - 48));
+                false -> 0 - 1
+            }
+        }
+    }
+}
+
+// The value of a string of 1 to 12 decimal digits, or -1 for anything else ("", "12a", "-3").
+fn parse_nat(s: string) -> int64 {
+    n: int64 <- length_bytes(s);
+    case n == 0 or n > 12 of {
+        true -> 0 - 1;
+        false -> nat_from(s, 0, n, 0)
+    }
+}
+
+// ---- Trimming and comparing ----
+
+fn blank(b: int64) -> boolean {
+    b == 32 or b == 9 or b == 10 or b == 13
+}
+
+fn first_kept(s: string, i: int64, n: int64) -> int64 {
+    case i < n and blank(at(s, i)) of {
+        true -> first_kept(s, i + 1, n);
+        false -> i
+    }
+}
+
+fn last_kept(s: string, e: int64, start: int64) -> int64 {
+    case e > start and blank(at(s, e - 1)) of {
+        true -> last_kept(s, e - 1, start);
+        false -> e
+    }
+}
+
+// s without spaces, tabs and line ends at either end.
+fn trim(s: string) -> string {
+    start: int64 <- first_kept(s, 0, length_bytes(s));
+    slice(s, start, last_kept(s, length_bytes(s), start))
+}
+
+fn lower(b: int64) -> int64 {
+    case b >= 65 and b <= 90 of {
+        true -> b + 32;
+        false -> b
+    }
+}
+
+fn same_ci_from(s: string, i: int64, word: string, k: int64) -> boolean {
+    case k >= length_bytes(word) of {
+        true -> true;
+        false -> case lower(at(s, i + k)) == at(word, k) of {
+            true -> same_ci_from(s, i, word, k + 1);
+            false -> false
+        }
+    }
+}
+
+// Whether s holds `word` at byte i, ignoring ASCII case. `word` is given in lower case.
+fn same_ci(s: string, i: int64, word: string) -> boolean {
+    case i + length_bytes(word) > length_bytes(s) of {
+        true -> false;
+        false -> same_ci_from(s, i, word, 0)
+    }
+}
+
+// ---- Escaping ----
+
+// What replaces byte b inside a JSON string, or "" when b stands for itself.
+fn json_escape(b: int64) -> string {
+    case b == 34 of {
+        true -> "\\\"";
+        false -> case b == 92 of {
+            true -> "\\\\";
+            false -> case b == 10 of {
+                true -> "\\n";
+                false -> case b == 13 of {
+                    true -> "\\r";
+                    false -> case b == 9 of {
+                        true -> "\\t";
+                        false -> case b < 32 of {
+                            true -> " ";
+                            false -> ""
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn html_escape_byte(b: int64) -> string {
+    case b == 60 of {
+        true -> "&lt;";
+        false -> case b == 62 of {
+            true -> "&gt;";
+            false -> case b == 38 of {
+                true -> "&amp;";
+                false -> case b == 34 of {
+                    true -> "&quot;";
+                    false -> ""
+                }
+            }
+        }
+    }
+}
+
+// Copies s, replacing every byte for which `esc` answers a non-empty string. `start` is where the
+// run of bytes not yet copied begins; whole runs are copied at once.
+fn escape_from(s: string, i: int64, start: int64, acc: string, json: boolean) -> string {
+    case i >= length_bytes(s) of {
+        true -> concat(acc, slice(s, start, i));
+        false -> {
+            b: int64 <- at(s, i);
+            r: string <- case json of {
+                true -> json_escape(b);
+                false -> html_escape_byte(b)
+            };
+            case length_bytes(r) == 0 of {
+                true -> escape_from(s, i + 1, start, acc, json);
+                false -> escape_from(s, i + 1, i + 1, concat(acc, concat(slice(s, start, i), r)), json)
+            }
+        }
+    }
+}
+
+// s as a JSON string literal, quotes included.
+fn json_string(s: string) -> string {
+    concat("\"", concat(escape_from(s, 0, 0, "", true), "\""))
+}
+
+// s with <, >, & and " replaced by HTML entities.
+fn html_escape(s: string) -> string {
+    escape_from(s, 0, 0, "", false)
+}

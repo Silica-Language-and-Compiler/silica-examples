@@ -1,0 +1,117 @@
+// The in-memory database: a table of to-do items { id, title, done }, newest first, and the
+// queries the API needs. Everything is pure; the `db` actor in dangerous_complex_web_server holds
+// the table in its state and is the only one that changes it, one message at a time, so there are
+// no locks and no lost updates.
+
+use text;
+
+export none/0;
+export seed/0;
+export add/3;
+export lookup/2;
+export toggle/2;
+export remove/2;
+export count/1;
+export count_done/1;
+export item_json/1;
+export list_json/1;
+
+fn none() -> List[{ id: int64, title: string, done: boolean }, mem(normal)] {
+    sequence proc[mem(normal)]
+        out: List[{ id: int64, title: string, done: boolean }, mem(normal)] <- empty[{ id: int64, title: string, done: boolean }, mem(normal)]()
+    produces
+        pure out
+    end
+}
+
+fn cons(t: { id: int64, title: string, done: boolean }, rest: List[{ id: int64, title: string, done: boolean }, mem(normal)]) -> List[{ id: int64, title: string, done: boolean }, mem(normal)] {
+    sequence proc[mem(normal)]
+        out: List[{ id: int64, title: string, done: boolean }, mem(normal)] <- prepend[{ id: int64, title: string, done: boolean }, mem(normal)](t, rest)
+    produces
+        pure out
+    end
+}
+
+// What the server starts with: ids 1 to 3, newest (3) first.
+fn seed() -> List[{ id: int64, title: string, done: boolean }, mem(normal)] {
+    cons({ id: 3, title: "Edit public/index.html and reload the page", done: false },
+        cons({ id: 2, title: "Run pack_public.py --watch", done: false },
+            cons({ id: 1, title: "Start the server", done: true }, none())))
+}
+
+// Adds a new item with the given id at the front.
+fn add(items: List[{ id: int64, title: string, done: boolean }, mem(normal)], id: int64, title: string) -> List[{ id: int64, title: string, done: boolean }, mem(normal)] {
+    cons({ id: id, title: title, done: false }, items)
+}
+
+fn lookup(items: List[{ id: int64, title: string, done: boolean }, mem(normal)], id: int64) -> (:found, { id: int64, title: string, done: boolean }) | :missing {
+    case items of {
+        []: List[{ id: int64, title: string, done: boolean }, mem(normal)] -> :missing;
+        [t: { id: int64, title: string, done: boolean }, rest: List[{ id: int64, title: string, done: boolean }, mem(normal)]] -> case t.id == id of {
+            true -> (:found, t);
+            false -> lookup(rest, id)
+        }
+    }
+}
+
+// The table with item `id` marked done if it was open, open if it was done.
+fn toggle(items: List[{ id: int64, title: string, done: boolean }, mem(normal)], id: int64) -> List[{ id: int64, title: string, done: boolean }, mem(normal)] {
+    case items of {
+        []: List[{ id: int64, title: string, done: boolean }, mem(normal)] -> items;
+        [t: { id: int64, title: string, done: boolean }, rest: List[{ id: int64, title: string, done: boolean }, mem(normal)]] -> case t.id == id of {
+            true -> cons({ id: t.id, title: t.title, done: not t.done }, rest);
+            false -> cons(t, toggle(rest, id))
+        }
+    }
+}
+
+fn remove(items: List[{ id: int64, title: string, done: boolean }, mem(normal)], id: int64) -> List[{ id: int64, title: string, done: boolean }, mem(normal)] {
+    case items of {
+        []: List[{ id: int64, title: string, done: boolean }, mem(normal)] -> items;
+        [t: { id: int64, title: string, done: boolean }, rest: List[{ id: int64, title: string, done: boolean }, mem(normal)]] -> case t.id == id of {
+            true -> rest;
+            false -> cons(t, remove(rest, id))
+        }
+    }
+}
+
+fn count(items: List[{ id: int64, title: string, done: boolean }, mem(normal)]) -> int64 {
+    case items of {
+        []: List[{ id: int64, title: string, done: boolean }, mem(normal)] -> 0;
+        [_t: { id: int64, title: string, done: boolean }, rest: List[{ id: int64, title: string, done: boolean }, mem(normal)]] -> 1 + count(rest)
+    }
+}
+
+fn count_done(items: List[{ id: int64, title: string, done: boolean }, mem(normal)]) -> int64 {
+    case items of {
+        []: List[{ id: int64, title: string, done: boolean }, mem(normal)] -> 0;
+        [t: { id: int64, title: string, done: boolean }, rest: List[{ id: int64, title: string, done: boolean }, mem(normal)]] -> case t.done of {
+            true -> 1 + count_done(rest);
+            false -> count_done(rest)
+        }
+    }
+}
+
+// {"id":1,"title":"...","done":false}
+fn item_json(t: { id: int64, title: string, done: boolean }) -> string {
+    done: string <- case t.done of {
+        true -> "true";
+        false -> "false"
+    };
+    concat("{\"id\":", concat(text@int_text(t.id), concat(",\"title\":", concat(text@json_string(t.title), concat(",\"done\":", concat(done, "}"))))))
+}
+
+fn items_json(items: List[{ id: int64, title: string, done: boolean }, mem(normal)], acc: string) -> string {
+    case items of {
+        []: List[{ id: int64, title: string, done: boolean }, mem(normal)] -> acc;
+        [t: { id: int64, title: string, done: boolean }, rest: List[{ id: int64, title: string, done: boolean }, mem(normal)]] -> items_json(rest, case length_bytes(acc) == 0 of {
+            true -> item_json(t);
+            false -> concat(acc, concat(",", item_json(t)))
+        })
+    }
+}
+
+// The whole table as a JSON array, newest first.
+fn list_json(items: List[{ id: int64, title: string, done: boolean }, mem(normal)]) -> string {
+    concat("[", concat(items_json(items, ""), "]"))
+}

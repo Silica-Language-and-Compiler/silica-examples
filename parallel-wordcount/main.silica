@@ -1,7 +1,7 @@
 // Parallel word count: a map-reduce across the CPU cores.
 //
 //   cores used: 8
-//   mapper 3 on core 3 counted 10 words
+//   mapper 3 on core 3 counted 12 words
 //   ...
 //   total words: 91
 //   distinct words: 32
@@ -402,10 +402,10 @@ fn initial_reducer(expected: int64) -> { table: List[{ w: string, n: int64 }, me
 // How many logical cores the runtime reports, kept between 1 and 8 (the corpus has 8 lines).
 fn core_count() -> int64 {
     sequence proc[concurrency, mem(normal)]
-        pc: List[int64, mem(normal)] <- get_performance_cores();
-        ec: List[int64, mem(normal)] <- get_efficiency_cores();
-        p: int64 <- length[int64, mem(normal)](pc);
-        e: int64 <- length[int64, mem(normal)](ec);
+        pc: List[uint64, mem(normal)] <- get_performance_cores();
+        ec: List[uint64, mem(normal)] <- get_efficiency_cores();
+        p: int64 <- length[uint64, mem(normal)](pc);
+        e: int64 <- length[uint64, mem(normal)](ec);
         tot: int64 <- p + e
     produces
         pure case tot < 1 of {

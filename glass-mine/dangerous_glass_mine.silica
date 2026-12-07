@@ -497,8 +497,20 @@ fn on_link_up(info: string, st: { car: dangerous_actor_ref, rx: { mode: atom, ex
     with_echo(st, piped)
 }
 
+// The last line of an input that ended without a newline (wireframe@finish) is answered like any other.
+fn last_line(r: (:frame, string) | :empty, st: { car: dangerous_actor_ref, rx: { mode: atom, expected: int64, pending: string }, scene: int64, lantern: boolean, crystals: int64, turns: int64, echo: boolean, done: boolean }) -> { car: dangerous_actor_ref, rx: { mode: atom, expected: int64, pending: string }, scene: int64, lantern: boolean, crystals: int64, turns: int64, echo: boolean, done: boolean } {
+    case r of {
+        (:frame, line: string) -> on_line(line, with_rx(st, wireframe@fresh(:lines)));
+        :empty -> st
+    }
+}
+
 // The keyboard is closed: by an ending or quit (done), or by the end of input mid-story.
-fn on_link_down(st: { car: dangerous_actor_ref, rx: { mode: atom, expected: int64, pending: string }, scene: int64, lantern: boolean, crystals: int64, turns: int64, echo: boolean, done: boolean }) -> { car: dangerous_actor_ref, rx: { mode: atom, expected: int64, pending: string }, scene: int64, lantern: boolean, crystals: int64, turns: int64, echo: boolean, done: boolean } {
+fn on_link_down(st0: { car: dangerous_actor_ref, rx: { mode: atom, expected: int64, pending: string }, scene: int64, lantern: boolean, crystals: int64, turns: int64, echo: boolean, done: boolean }) -> { car: dangerous_actor_ref, rx: { mode: atom, expected: int64, pending: string }, scene: int64, lantern: boolean, crystals: int64, turns: int64, echo: boolean, done: boolean } {
+    st: { car: dangerous_actor_ref, rx: { mode: atom, expected: int64, pending: string }, scene: int64, lantern: boolean, crystals: int64, turns: int64, echo: boolean, done: boolean } <- case st0.done of {
+        true -> st0;
+        false -> last_line(wireframe@finish(st0.rx), st0)
+    };
     _: atom <- case st.done of {
         true -> :ok;
         false -> {

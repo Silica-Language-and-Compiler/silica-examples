@@ -5,9 +5,10 @@
 //   Hello Web Server
 //
 // It is built on the standard library's (:tcp) carrier (dangerous_tcp_carrier), a dangerous actor
-// over the Fifi socket wrappers. The listening carrier hands each accepted connection to a carrier
-// of its own; a session actor opens that connection, waits for the request bytes, writes one fixed
-// HTTP/1.1 response and closes it. The module is named dangerous_* because it depends on FFI
+// over the Fifi socket wrappers. The listening carrier hands over each accepted connection's
+// descriptor; the server starts a connection carrier for it, and a session actor opens that
+// connection, collects the request until its headers end, writes one fixed HTTP/1.1 response and
+// closes it. The module is named dangerous_* because it depends on FFI
 // wrappers (dangerous FFI security model).
 //
 // SECURITY: plain TCP, no TLS. The listener binds loopback only ("listen:5173"), so only this
@@ -35,11 +36,40 @@ fn reporter(_report: string, state: { seen: int64 }) -> (:no_reply, { seen: int6
     (:no_reply, { seen: state.seen + 1 })
 }
 
-// One connection: grant receive credit when it opens, answer the first bytes received, close, and
-// end when the carrier reports the link down.
+// byte_at and byte_slice are transport operations (spec §9.1.1, §16.4): they are called inside a
+// sequence that declares `transport`, so the request scanner stays pure.
+fn at(s: string, i: int64) -> int64 {
+    sequence proc[transport]
+        b: int64 <- byte_at(s, i)
+    produces
+        pure b
+    end
+}
+
+// True when s holds the blank line ("\r\n\r\n", or a bare "\n\n") that ends an HTTP request's
+// headers, looking from byte i on.
+fn headers_end_from(s: string, i: int64, n: int64) -> boolean {
+    case i + 1 >= n of {
+        true -> false;
+        false -> case at(s, i) == 10 and (at(s, i + 1) == 10 or (i + 2 < n and at(s, i + 1) == 13 and at(s, i + 2) == 10)) of {
+            true -> true;
+            false -> headers_end_from(s, i + 1, n)
+        }
+    }
+}
+
+// A request whose headers never end is answered anyway once 16 KiB have arrived.
+fn request_complete(s: string) -> boolean {
+    length_bytes(s) > 16384 or headers_end_from(s, 0, length_bytes(s))
+}
+
+// One connection: grant receive credit when it opens, collect the request until its headers end
+// (a browser or a slow client may send them in several pieces), answer once, close, and end when
+// the carrier reports the link down. Each :rx uses up one credit, so a partial request grants one
+// more.
 fn session(msg: (:link_up, string) | (:rx, string) | (:tx_credit, int64) | (:tx_failed, atom) | (:link_down, atom),
-           state: { car: dangerous_actor_ref, answered: boolean })
-    -> (:no_reply, { car: dangerous_actor_ref, answered: boolean }) {
+           state: { car: dangerous_actor_ref, request: string, answered: boolean })
+    -> (:no_reply, { car: dangerous_actor_ref, request: string, answered: boolean }) {
     case msg of {
         (:link_up, _info: string) -> {
             sequence proc[concurrency]
@@ -48,15 +78,27 @@ fn session(msg: (:link_up, string) | (:rx, string) | (:tx_credit, int64) | (:tx_
                 pure (:no_reply, state)
             end
         };
-        (:rx, _request: string) -> case state.answered of {
+        (:rx, segment: string) -> case state.answered of {
             true -> (:no_reply, state);
             false -> {
-                sequence proc[concurrency]
-                    _: boolean <- cast(state.car, (:tx, response(), self()) impl ActorMessage {});
-                    _: boolean <- cast(state.car, :close impl ActorMessage {})
-                produces
-                    pure (:no_reply, { car: state.car, answered: true })
-                end
+                request: string <- concat(state.request, segment);
+                case request_complete(request) of {
+                    true -> {
+                        sequence proc[concurrency]
+                            _: boolean <- cast(state.car, (:tx, response(), self()) impl ActorMessage {});
+                            _: boolean <- cast(state.car, :close impl ActorMessage {})
+                        produces
+                            pure (:no_reply, { car: state.car, request: "", answered: true })
+                        end
+                    };
+                    false -> {
+                        sequence proc[concurrency]
+                            _: boolean <- cast(state.car, (:credit, 1) impl ActorMessage {})
+                        produces
+                            pure (:no_reply, { car: state.car, request: request, answered: false })
+                        end
+                    }
+                }
             }
         };
         (:tx_credit, _n: int64) -> (:no_reply, state);
@@ -72,7 +114,7 @@ fn session(msg: (:link_up, string) | (:rx, string) | (:tx_credit, int64) | (:tx_
 }
 
 // The listener's owner: announces the port once bound, and gives each accepted connection a session.
-fn server(msg: (:link_up, string) | (:accepted, dangerous_actor_ref, string) | (:rx, string) | (:tx_credit, int64) | (:tx_failed, atom) | (:link_down, atom),
+fn server(msg: (:link_up, string) | (:accepted, int64, string) | (:rx, string) | (:tx_credit, int64) | (:tx_failed, atom) | (:link_down, atom),
           state: { car: dangerous_actor_ref })
     -> (:no_reply, { car: dangerous_actor_ref }) {
     case msg of {
@@ -84,9 +126,14 @@ fn server(msg: (:link_up, string) | (:accepted, dangerous_actor_ref, string) | (
                 pure (:no_reply, state)
             end
         };
-        (:accepted, conn: dangerous_actor_ref, _peer: string) -> {
+        // The listener hands over the accepted connection's descriptor and starts no actor for it
+        // (stdlib change of 2026-11-20): the connection carrier is started here, from the carrier's
+        // initial state with the descriptor in place of -1, and then opened with the session as its
+        // owner.
+        (:accepted, fd: int64, _peer: string) -> {
             sequence proc[concurrency]
-                ses: actor_ref <- spawn({ car: conn, answered: false }, session, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+                conn: dangerous_actor_ref <- spawn_dangerous({ owner: actor_ref_of_word(0), fd: fd, rx_credit: 0, up: false, listening: false, link_spec: "" }, dangerous_tcp_carrier@carrier, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+                ses: actor_ref <- spawn({ car: conn, request: "", answered: false }, session, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
                 _: boolean <- cast(conn, (:open, ses, "") impl ActorMessage {})
             produces
                 pure (:no_reply, state)

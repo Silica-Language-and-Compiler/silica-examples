@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>API · Silica to-dos</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header>
+    <h1>API</h1>
+    <nav><a href="/">App</a> <a href="/about.html">About</a> <a href="/docs/">API</a></nav>
+  </header>
+
+  <main>
+    <p>The to-do table lives in memory, in the <code>db</code> actor. It starts with three items and resets when the server restarts.</p>
+
+    <table>
+      <tr><th>Request</th><th>Answer</th></tr>
+      <tr><td><code>GET /api/todos</code></td><td>200, the list as a JSON array, newest first. <code>X-Cache</code> says whether the rendered list was reused.</td></tr>
+      <tr><td><code>POST /api/todos</code></td><td>201 and the new item. The body is the title as plain text, 1 to 200 bytes.</td></tr>
+      <tr><td><code>GET /api/todos/&lt;id&gt;</code></td><td>200 and the item, or 404.</td></tr>
+      <tr><td><code>POST /api/todos/&lt;id&gt;/toggle</code></td><td>200 and the item, done or not done.</td></tr>
+      <tr><td><code>DELETE /api/todos/&lt;id&gt;</code></td><td>204, or 404.</td></tr>
+      <tr><td><code>GET /api/stats</code></td><td>200, the cache, site and database counters.</td></tr>
+    </table>
+
+    <h2 style="margin-top:1.5rem">Try it</h2>
+<pre>curl -s localhost:8080/api/todos
+curl -s -X POST --data 'Water the plants' localhost:8080/api/todos
+curl -s -X POST localhost:8080/api/todos/4/toggle
+curl -s -X DELETE -o /dev/null -w '%{http_code}\n' localhost:8080/api/todos/4
+curl -s localhost:8080/api/stats</pre>
+
+    <h2 style="margin-top:1.5rem">Static files</h2>
+    <p>Everything else is a file from <code>public/</code>. Each response carries an <code>ETag</code> (a hash of the file) and <code>X-Cache: HIT</code>, <code>MISS</code> or <code>COALESCED</code>. A request with a matching <code>If-None-Match</code> gets <code>304 Not Modified</code>.</p>
+<pre>curl -si localhost:8080/about.html | head -8</pre>
+  </main>
+</body>
+</html>

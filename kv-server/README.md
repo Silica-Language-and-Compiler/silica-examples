@@ -4,7 +4,7 @@ A mini Redis-like key-value server. It speaks a line protocol over TCP on `127.0
 
 ## What it shows
 
-- The standard library's `(:tcp)` carrier (`dangerous_tcp_carrier`) as a listener, one **session actor per connection** (as in [`simple-web-server`](../simple-web-server)). A session reassembles lines from the received bytes, parses the command and asks the owner for it. Several commands in one packet, and a command split across packets, both work.
+- The standard library's `(:tcp)` carrier (`dangerous_tcp_carrier`) as a listener. The listener hands over each accepted connection as a descriptor, `(:accepted, fd, peer)`; the server starts a connection carrier for it and gives it a **session actor** (as in [`simple-web-server`](../simple-web-server)). A session reassembles lines from the received bytes, parses the command and asks the owner for it. Several commands in one packet, and a command split across packets, both work.
 - A single **owner actor** that holds the data. Sessions never touch it directly: they send `(:set, ...)`, `(:get, ...)`, `(:del, ...)` and `(:keys, ...)` messages and get a `(:reply, text)` back.
 - **Persistence** with a `(:store)` carrier on a `(:backing, ...)` file (as in [`local-persistence`](../local-persistence)). Every `SET` and `DEL` is appended as one record (`S <key> <value>` or `D <key>`) and synced. On start-up the owner replays the whole log to rebuild the data and only then opens the listener.
 - Byte-level string parsing with `byte_at` and `byte_slice` (as in [`read-log-file`](../read-log-file)).
@@ -20,7 +20,10 @@ From the `silica-examples` root:
 $ silica run kv-server
 replaying log records: ...      (only when there is a log)
 kv-server listening on 127.0.0.1, port:6380
+[silica] root actor exited (no supervisor)      (two per closed connection)
 ```
+
+Each connection is a connection carrier plus a session actor, both started unsupervised; when the client hangs up both end normally and the runtime prints one `root actor exited` line for each. That is expected.
 
 (`silica run .` from inside this folder also works; the log path falls back to the local one.)
 

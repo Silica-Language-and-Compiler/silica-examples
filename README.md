@@ -5,16 +5,11 @@ Small, runnable programs written in [Silica](https://github.com/Silica-Language-
 | Example | Shows |
 | ------- | ----- |
 | [`hello-world`](hello-world/) | Printing a line: the `device_io` effect inside a `sequence proc` block |
-| [`fizzbuzz`](fizzbuzz/) | Recursion instead of loops, and `case` on booleans instead of if/else |
 | [`list-pipeline`](list-pipeline/) | `List[int64, mem(normal)]`, list patterns, and `map`/`filter`/`fold` with function literals |
 | [`shapes`](shapes/) | A sum type of tagged tuples, matched with `case`, with `float64` arithmetic |
-| [`ping-pong`](ping-pong/) | Two actors trading messages with `cast`, each carrying its own state |
 | [`countdown`](countdown/) | Timers: an actor that schedules its own messages with `send_after` and measures elapsed time |
-| [`tic-tac-toe`](tic-tac-toe/) | A minimax player against a random one, with the board as `uint64` bitmasks and a hand-rolled random number generator |
-| [`game-of-life`](game-of-life/) | Conway's Game of Life on a wrapping 8x8 grid packed into one `uint64`, animated in the terminal by a timer-driven actor |
-| [`dice-race`](dice-race/) | A board race in which each die is an actor answering `call`, and a referee actor keeps the players in a list of records |
 | [`simple-web-server`](simple-web-server/) | An HTTP server on `127.0.0.1:5173` that answers every request with one fixed response, built from actors and the standard library's `(:tcp)` carrier |
-| [`web-server-from-static-files`](web-server-from-static-files/) | An HTTP server that keeps its files in a Silica store (`(:store)` carrier, `site.sildat`): `PUT` stores a file, `GET` streams it back in chunks |
+| [`complex-web-server`](complex-web-server/) | A web server on `127.0.0.1:8080` with a static site read from `public/` at request time, through `(:store)` carriers started for each file, an LRU page cache with ETags, `304 Not Modified` and coalesced reads, and a JSON to-do API over an in-memory database |
 | [`ml-linear-regression`](ml-linear-regression/) | Least-squares linear regression over a CSV file, replayed from a `(:store)` storage carrier: records unframed, `decode`d and parsed, with flat memory however long the file is |
 | [`read-log-file`](read-log-file/) | Reading a text log through a `(:store)` storage carrier and printing its `[ERROR]` rows, with a byte-level parser and per-level counts |
 | [`local-persistence`](local-persistence/) | A log that survives between runs: each run appends to a `(:store)` carrier on a `(:backing)` file, syncs it to disk and replays everything stored so far |
@@ -23,9 +18,9 @@ Small, runnable programs written in [Silica](https://github.com/Silica-Language-
 | [`route-planner`](route-planner/) | Dijkstra shortest paths and Prim's minimum spanning tree over a European road network, using the standard library's weighted graph and Brodal–Okasaki priority queue |
 | [`sensor-telemetry`](sensor-telemetry/) | Timer-driven sensor actors send `wire_etf`-encoded readings over the `(:udp)` carrier to a collector that prints a live min/max/mean dashboard |
 | [`parallel-wordcount`](parallel-wordcount/) | Map-reduce word count: one mapper actor pinned to each CPU core, merged by a reducer into totals and a top-10 list |
-| [`glass-mine`](glass-mine/) | A choose-your-own-adventure played from the keyboard: standard input through the `(:serial) (:stdin)` carrier, put back into lines with `wireframe`'s `:lines` framing (needs a compiler with standard input; see its README) |
+| [`glass-mine`](glass-mine/) | A choose-your-own-adventure played from the keyboard: standard input through the `(:serial) (:stdin)` carrier, put back into lines with `wireframe`'s `:lines` framing (needs a compiler from `compiler-84b6e087` on; see its README) |
 
-Most games play themselves. `glass-mine` is the one you play: it reads the keyboard through the new standard-input carrier, which is not in a released compiler yet. `dice-race` compiles with warning W2300, which says the referee's state is copied after every message. That's fine at this size.
+`glass-mine` is the one example you play yourself: it reads the keyboard through the standard-input carrier.
 
 ## Install the CLI
 
@@ -69,7 +64,7 @@ Hello, world!
 
 A Silica `main` that returns an atom exits with that atom's index. `hello-world` returns `:ok`, so its exit status is **2**, not 0.
 
-To try a web server, run it in one terminal and query it from another:
+To try the web server, run it in one terminal and query it from another:
 
 ```console
 $ silica run simple-web-server
@@ -77,7 +72,12 @@ $ curl http://localhost:5173
 Hello Web Server
 ```
 
-`web-server-from-static-files` serves files you store in it. Run it from its folder, upload the sample site with `curl -T public/index.html http://localhost:5173/` (and the other files under `public/`), then open <http://localhost:5173> in a browser.
+`complex-web-server` serves the files in `complex-web-server/public/`, so pack them first. Then open <http://localhost:8080>:
+
+```console
+$ python3 complex-web-server/pack_public.py
+$ silica run complex-web-server
+```
 
 `ml-linear-regression` reads its CSV through a storage log, so convert the CSV first, from the repository root:
 
@@ -95,7 +95,7 @@ $ silica run read-log-file
 
 `local-persistence` creates its own log file on the first run, so there is nothing to convert. Run it a few times to watch the log grow, and delete `local-persistence/__ignore__journal.sildat` to start over.
 
-See [`simple-web-server/README.md`](simple-web-server/README.md) and [`web-server-from-static-files/README.md`](web-server-from-static-files/README.md) for how they work.
+See [`simple-web-server/README.md`](simple-web-server/README.md) for how the web server works.
 
 ## Adding an example
 

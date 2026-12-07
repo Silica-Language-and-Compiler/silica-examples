@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>About · Silica to-dos</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header>
+    <h1>About</h1>
+    <nav><a href="/">App</a> <a href="/about.html">About</a> <a href="/docs/">API</a></nav>
+  </header>
+
+  <main>
+    <p>This site is served by a web server written in <a href="https://github.com/Silica-Language-and-Compiler/silica">Silica</a>, a memory-safe, functional systems language built on actors.</p>
+
+    <p>Each part of the server is an actor that owns its own state:</p>
+    <ul>
+      <li><strong>server</strong> accepts TCP connections;</li>
+      <li><strong>session</strong>, one per connection, parses the HTTP request and routes it;</li>
+      <li><strong>files</strong> owns the site's manifest and the page cache;</li>
+      <li><strong>loader</strong>, one per read, reads a page from disk through a storage carrier;</li>
+      <li><strong>db</strong> owns the in-memory to-do table behind <code>/api</code>.</li>
+    </ul>
+
+    <p>Nothing is shared and nothing is locked: actors only exchange messages. This page was read from <code>public/about.html</code> the first time someone asked for it. After that it comes from the cache, until the file changes on disk.</p>
+  </main>
+</body>
+</html>
