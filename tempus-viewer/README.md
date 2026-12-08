@@ -10,6 +10,25 @@ macOS.
 > - **[Cryptographic bill of materials (CBOM)](cbom.cdx.json)**: the same facts in machine-readable form (CycloneDX 1.6).
 > - **[The test network's nodes (PDF)](testnet-nodes.pdf)**: a diagram of the local test network and one page per node, with footnotes on what each node does and is responsible for.
 
+## ⚠️ The test network is deliberately simple: not a production layout
+
+The test network runs one node for each job: one bridge, one sentinel, and one TRUST node each for content, data and
+the authority, all on one machine. That keeps it easy to build, run and read. It also makes every one of those nodes a
+single point of failure: if the bridge stops, no viewer can reach the network, and if the data node stops, none of the
+names it serves can be answered.
+
+Inside each node, Silica's supervised actors already give high uptime: an actor that fails is restarted by its
+supervisor, and the rest of the node keeps running. Supervision cannot help when the whole node, or the machine it runs
+on, is lost. A production network would add redundancy across nodes to raise uptime beyond what supervision gives
+within one node:
+
+- **Several bridges**, so a viewer can turn to another when one is down. The network file already lists bridges and
+  sentinels as lists.
+- **Several sentinels**, so nodes can still join and gossip when one is unreachable.
+- **More than one TRUST node for each set of names**, with the bridges routing to whichever is up.
+- **Nodes on separate machines and, ideally, separate sites**, so one hardware, power or network failure does not
+  take down every copy.
+
 Status (2026-12-07): phase 1 is built: the viewer visits places on a TEMPUS network, with tabs, history, kept
 copies, forms, images and the full window (`viewer/`), against a local test network (`testnet/`). Phase 2, messages,
 is under way: sending and receiving are built and checked against the test network's messenger. See
