@@ -8,6 +8,7 @@ macOS.
 > - **[Running the viewer](RUNNING.md)**: build it, start the local test network, add the network, browse, and send and receive messages.
 > - **[Cryptography in the TEMPUS viewer](cryptography.md)**: every algorithm, protocol, key, token and certificate the viewer uses, with parameters and source locations.
 > - **[Cryptographic bill of materials (CBOM)](cbom.cdx.json)**: the same facts in machine-readable form (CycloneDX 1.6).
+> - **[The test network's nodes (PDF)](testnet-nodes.pdf)**: a diagram of the local test network and one page per node, with footnotes on what each node does and is responsible for.
 
 Status (2026-12-07): phase 1 is built: the viewer visits places on a TEMPUS network, with tabs, history, kept
 copies, forms, images and the full window (`viewer/`), against a local test network (`testnet/`). Phase 2, messages,
