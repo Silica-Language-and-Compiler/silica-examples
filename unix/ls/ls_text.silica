@@ -1,0 +1,213 @@
+// ls_text: the text ls prints, built from numbers and bytes. Everything here is pure.
+//
+// Silica has no int_to_string, no string ordering and no date formatting yet, so this module
+// writes them: decimal/1, name_before/2 (byte order, as `LC_ALL=C ls` sorts), human_size/1
+// (ls -h) and clock/3 (the date column of ls -l).
+module ls_text;
+
+export decimal/1;
+export spaces/1;
+export pad_left/2;
+export pad_right/2;
+export name_before/2;
+export human_size/1;
+export blocks_text/2;
+export clock/3;
+
+// ---- numbers --------------------------------------------------------------------------------
+
+fn digit_codes(n: int64, acc: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
+    sequence proc[mem(normal)]
+        more: List[int64, mem(normal)] <- prepend[int64, mem(normal)](48 + n % 10, acc)
+    produces
+        pure case n < 10 of {
+            true -> more;
+            false -> digit_codes(n / 10, more)
+        }
+    end
+}
+
+fn magnitude(n: int64) -> string {
+    sequence proc[mem(normal), transport]
+        none: List[int64, mem(normal)] <- empty[int64, mem(normal)]();
+        codes: List[int64, mem(normal)] <- digit_codes(n, none);
+        out: string <- bytes_of(codes)
+    produces
+        pure out
+    end
+}
+
+// n in decimal, with a '-' when it is negative.
+fn decimal(n: int64) -> string {
+    case n < 0 of {
+        true -> concat("-", magnitude(0 - n));
+        false -> magnitude(n)
+    }
+}
+
+// ---- padding --------------------------------------------------------------------------------
+
+fn spaces(n: int64) -> string {
+    case n <= 0 of {
+        true -> "";
+        false -> concat(" ", spaces(n - 1))
+    }
+}
+
+// s right-aligned in width characters (never cut).
+fn pad_left(s: string, width: int64) -> string {
+    concat(spaces(width - length_chars(s)), s)
+}
+
+// s left-aligned in width characters (never cut).
+fn pad_right(s: string, width: int64) -> string {
+    concat(s, spaces(width - length_chars(s)))
+}
+
+// ---- ordering -------------------------------------------------------------------------------
+
+fn at(s: string, i: int64) -> int64 {
+    sequence proc[transport]
+        b: int64 <- byte_at(s, i)
+    produces
+        pure b
+    end
+}
+
+fn before_from(a: string, b: string, i: int64, la: int64, lb: int64) -> boolean {
+    case i >= la of {
+        true -> lb > i;
+        false -> case i >= lb of {
+            true -> false;
+            false -> {
+                x: int64 <- at(a, i);
+                y: int64 <- at(b, i);
+                case x == y of {
+                    true -> before_from(a, b, i + 1, la, lb);
+                    false -> x < y
+                }
+            }
+        }
+    }
+}
+
+// true when a sorts strictly before b in byte order (strcmp's order, the C locale's).
+fn name_before(a: string, b: string) -> boolean {
+    before_from(a, b, 0, length_bytes(a), length_bytes(b))
+}
+
+// ---- sizes ----------------------------------------------------------------------------------
+
+fn unit_letter(k: int64) -> string {
+    case k of {
+        1 -> "K";
+        2 -> "M";
+        3 -> "G";
+        4 -> "T";
+        _: int64 -> "P"
+    }
+}
+
+// n >= u = 1024^k: one decimal below 10 (rounded up), whole units from 10 on (rounded up).
+fn human_at(n: int64, u: int64, k: int64) -> string {
+    case n / u >= 1024 and k < 5 of {
+        true -> human_at(n, u * 1024, k + 1);
+        false -> {
+            whole: int64 <- n / u;
+            rest: int64 <- n % u;
+            tenths: int64 <- whole * 10 + (rest * 10 + u - 1) / u;
+            case tenths < 100 of {
+                true -> concat(concat(concat(decimal(tenths / 10), "."), decimal(tenths % 10)), unit_letter(k));
+                false -> {
+                    up: int64 <- whole + case rest > 0 of { true -> 1; false -> 0 };
+                    case up >= 1024 and k < 5 of {
+                        true -> concat("1.0", unit_letter(k + 1));
+                        false -> concat(decimal(up), unit_letter(k))
+                    }
+                }
+            }
+        }
+    }
+}
+
+// A size as ls -h shows it: bytes below 1024 ("512"), then K, M, G, T, P in powers of 1024,
+// rounded up ("1.0K", "1.5K", "10K", "1.1M").
+fn human_size(n: int64) -> string {
+    case n < 1024 of {
+        true -> decimal(n);
+        false -> human_at(n, 1024, 1)
+    }
+}
+
+// The "total" of ls -l from a count of 512-byte blocks: in 1024-byte blocks rounded up, or
+// with human set, as human_size gives the bytes.
+fn blocks_text(blocks: int64, human: boolean) -> string {
+    case human of {
+        true -> human_size(blocks * 512);
+        false -> decimal((blocks + 1) / 2)
+    }
+}
+
+// ---- dates ----------------------------------------------------------------------------------
+
+fn month_name(m: int64) -> string {
+    case m of {
+        1 -> "Jan";
+        2 -> "Feb";
+        3 -> "Mar";
+        4 -> "Apr";
+        5 -> "May";
+        6 -> "Jun";
+        7 -> "Jul";
+        8 -> "Aug";
+        9 -> "Sep";
+        10 -> "Oct";
+        11 -> "Nov";
+        _: int64 -> "Dec"
+    }
+}
+
+fn two(n: int64) -> string {
+    case n < 10 of {
+        true -> concat("0", decimal(n));
+        false -> decimal(n)
+    }
+}
+
+// Floor division, for times before 1970.
+fn floor_div(a: int64, b: int64) -> int64 {
+    case a >= 0 of {
+        true -> a / b;
+        false -> (a - b + 1) / b
+    }
+}
+
+// Seconds since the epoch, already shifted to local time, as { year, month, day, hour, minute }
+// (days to civil date: H. Hinnant's algorithm).
+fn civil(secs: int64) -> { year: int64, month: int64, day: int64, hour: int64, minute: int64 } {
+    days: int64 <- floor_div(secs, 86400);
+    rest: int64 <- secs - days * 86400;
+    z: int64 <- days + 719468;
+    era: int64 <- floor_div(z, 146097);
+    doe: int64 <- z - era * 146097;
+    yoe: int64 <- (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    doy: int64 <- doe - (365 * yoe + yoe / 4 - yoe / 100);
+    mp: int64 <- (5 * doy + 2) / 153;
+    day: int64 <- doy - (153 * mp + 2) / 5 + 1;
+    month: int64 <- case mp < 10 of { true -> mp + 3; false -> mp - 9 };
+    year: int64 <- yoe + era * 400 + case month <= 2 of { true -> 1; false -> 0 };
+    { year: year, month: month, day: day, hour: rest / 3600, minute: (rest % 3600) / 60 }
+}
+
+// The date column of ls -l. mtime is seconds since the epoch, zone the local offset from UTC at
+// that time (seconds east), now the current time. A time in the last six months shows the
+// clock ("Dec  9 14:05"); an older or future one shows the year ("Mar  3  2024").
+fn clock(mtime: int64, zone: int64, now: int64) -> string {
+    c: { year: int64, month: int64, day: int64, hour: int64, minute: int64 } <- civil(mtime + zone);
+    date: string <- concat(concat(month_name(c.month), " "), pad_left(decimal(c.day), 2));
+    recent: boolean <- mtime > now - 15778476 and mtime <= now;
+    case recent of {
+        true -> concat(concat(concat(date, " "), concat(two(c.hour), ":")), two(c.minute));
+        false -> concat(concat(date, "  "), decimal(c.year))
+    }
+}

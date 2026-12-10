@@ -1,0 +1,134 @@
+// ls_options: the command line of ls. Pure.
+//
+//   ls [-aAlCr1tSFhdR] [--] [file ...]
+//
+// Flags may be grouped ("-la"). "--" ends the flags; "-" alone is a file name. When flags
+// disagree the last one wins: -l, -1 and -C choose the format; -t and -S the sort; -a and -A
+// which hidden names show.
+//
+// The options are one record (Silica has no type aliases, so its type is written out where it
+// is used):
+//   all        :none (skip names starting with '.'), :almost (-A: all but . and ..), :all (-a)
+//   format     :auto (columns on a terminal, one per line otherwise), :long (-l), :lines (-1),
+//              :columns (-C)
+//   sort       :name, :time (-t, newest first), :size (-S, largest first)
+//   reverse    -r      human   -h      classify   -F      dirs   -d      recursive  -R
+module ls_options;
+
+export defaults/0;
+export parse/1;
+
+fn defaults() -> { all: atom, format: atom, sort: atom, reverse: boolean, human: boolean, classify: boolean, dirs: boolean, recursive: boolean } {
+    { all: :none, format: :auto, sort: :name, reverse: false, human: false, classify: false, dirs: false, recursive: false }
+}
+
+fn at(s: string, i: int64) -> int64 {
+    sequence proc[transport]
+        b: int64 <- byte_at(s, i)
+    produces
+        pure b
+    end
+}
+
+fn slice(s: string, start: int64, stop: int64) -> string {
+    sequence proc[mem(normal), transport]
+        out: string <- byte_slice(s, start, stop)
+    produces
+        pure out
+    end
+}
+
+fn known(c: int64) -> boolean {
+    c == 97 or c == 65 or c == 108 or c == 49 or c == 67 or c == 114 or c == 116 or c == 83 or c == 104 or c == 70 or c == 100 or c == 82
+}
+
+// o with the flag letter c applied (c is known).
+fn apply(o: { all: atom, format: atom, sort: atom, reverse: boolean, human: boolean, classify: boolean, dirs: boolean, recursive: boolean }, c: int64) -> { all: atom, format: atom, sort: atom, reverse: boolean, human: boolean, classify: boolean, dirs: boolean, recursive: boolean } {
+    all: atom <- case c of { 97 -> :all; 65 -> :almost; _: int64 -> o.all };
+    format: atom <- case c of { 108 -> :long; 49 -> :lines; 67 -> :columns; _: int64 -> o.format };
+    sort: atom <- case c of { 116 -> :time; 83 -> :size; _: int64 -> o.sort };
+    {
+        all: all,
+        format: format,
+        sort: sort,
+        reverse: o.reverse or c == 114,
+        human: o.human or c == 104,
+        classify: o.classify or c == 70,
+        dirs: o.dirs or c == 100,
+        recursive: o.recursive or c == 82
+    }
+}
+
+// The letters of a flag group from index i; bad is the first unknown letter ("" when none).
+fn letters(arg: string, i: int64, n: int64, o: { all: atom, format: atom, sort: atom, reverse: boolean, human: boolean, classify: boolean, dirs: boolean, recursive: boolean }) -> { opts: { all: atom, format: atom, sort: atom, reverse: boolean, human: boolean, classify: boolean, dirs: boolean, recursive: boolean }, bad: string } {
+    case i >= n of {
+        true -> { opts: o, bad: "" };
+        false -> {
+            c: int64 <- at(arg, i);
+            case known(c) of {
+                true -> letters(arg, i + 1, n, apply(o, c));
+                false -> { opts: o, bad: concat(concat("invalid option -- '", slice(arg, i, i + 1)), "'") }
+            }
+        }
+    }
+}
+
+fn reverse_strings(xs: List[string, mem(normal)], acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case xs of {
+        []: List[string, mem(normal)] -> acc;
+        [h: string, t: List[string, mem(normal)]] -> {
+            sequence proc[mem(normal)]
+                more: List[string, mem(normal)] <- prepend[string, mem(normal)](h, acc)
+            produces
+                pure reverse_strings(t, more)
+            end
+        }
+    }
+}
+
+fn no_strings() -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        xs: List[string, mem(normal)] <- empty[string, mem(normal)]()
+    produces
+        pure xs
+    end
+}
+
+fn push(s: string, xs: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        more: List[string, mem(normal)] <- prepend[string, mem(normal)](s, xs)
+    produces
+        pure more
+    end
+}
+
+fn walk(args: List[string, mem(normal)], flags: boolean, o: { all: atom, format: atom, sort: atom, reverse: boolean, human: boolean, classify: boolean, dirs: boolean, recursive: boolean }, files: List[string, mem(normal)]) -> { opts: { all: atom, format: atom, sort: atom, reverse: boolean, human: boolean, classify: boolean, dirs: boolean, recursive: boolean }, files: List[string, mem(normal)], bad: string } {
+    case args of {
+        []: List[string, mem(normal)] -> { opts: o, files: reverse_strings(files, no_strings()), bad: "" };
+        [h: string, t: List[string, mem(normal)]] -> {
+            n: int64 <- length_bytes(h);
+            case flags and h == "--" of {
+                true -> walk(t, false, o, files);
+                false -> case flags and n > 1 and starts_with(h, "-") of {
+                    false -> walk(t, flags, o, push(h, files));
+                    true -> case starts_with(h, "--") of {
+                        true -> { opts: o, files: files, bad: concat(concat("unrecognized option '", h), "'") };
+                        false -> {
+                            r: { opts: { all: atom, format: atom, sort: atom, reverse: boolean, human: boolean, classify: boolean, dirs: boolean, recursive: boolean }, bad: string } <- letters(h, 1, n, o);
+                            case r.bad == "" of {
+                                true -> walk(t, flags, r.opts, files);
+                                false -> { opts: o, files: files, bad: r.bad }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The options and file operands of a command line (program_args(), without the program's
+// name). bad is "" when every flag was understood, else the message after "ls: ".
+fn parse(args: List[string, mem(normal)]) -> { opts: { all: atom, format: atom, sort: atom, reverse: boolean, human: boolean, classify: boolean, dirs: boolean, recursive: boolean }, files: List[string, mem(normal)], bad: string } {
+    walk(args, true, defaults(), no_strings())
+}
