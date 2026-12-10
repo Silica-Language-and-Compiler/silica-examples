@@ -23,11 +23,10 @@ something could not be or the command line was wrong.
 ## Run it
 
 The program reads and writes through
-[`extension-io`](https://github.com/Silica-Language-and-Compiler/extension-io), so install it
-into `ext/` first. From the `silica-examples` root:
+[`extension-io`](https://github.com/Silica-Language-and-Compiler/extension-io), which
+the first build installs into `ext/` (see [`silica.bom`](silica.bom)). From the `silica-examples` root:
 
 ```console
-$ bash unix/cat/ci-setup.sh          # silica install io -v v0.1.0, into unix/cat/ext/io
 $ printf 'one\n\n\ntwo\n' | silica run unix/cat -- -nsE
      1	one$
      2	$
@@ -43,7 +42,8 @@ The program itself is `unix/cat/.silica-build/cat/cat`, which you can run direct
 | [`dangerous_cat.silica`](dangerous_cat.silica) | `main`, and the `printer` actor that goes through the files |
 | [`cat_options.silica`](cat_options.silica) | The command line |
 | [`cat_format.silica`](cat_format.silica) | What `-n`, `-b`, `-s`, `-E`, `-T` and `-v` do to the text |
-| [`ci-setup.sh`](ci-setup.sh), [`ci.sh`](ci.sh) | Install the extension; then print files and check output, messages and exit statuses |
+| [`silica.bom`](silica.bom) | The extension, which a build installs |
+| [`ci.sh`](ci.sh) | Prints files and checks output, messages and exit statuses |
 
 Silica cannot read files by itself. `extension-io` does it, in an FFI worker actor with a C
 wrapper, so this example has no C of its own. Its main module is named `dangerous_cat` because

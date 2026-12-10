@@ -14,7 +14,7 @@ silica.shapes
 silica.link
 __silica_runtime.*
 
-# Extensions installed with `silica install` (an example's ci-setup.sh installs them)
+# Extensions installed with `silica install` (a build installs those that silica.bom lists)
 ext/
 
 # Silica storage backings (generated, e.g. by ml-linear-regression/csv_to_sildat.py)

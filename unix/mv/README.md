@@ -19,11 +19,10 @@ could not be or the command line was wrong.
 
 ## Run it
 
-The program reaches the operating system through four extensions, so install them into `ext/`
-first. From the `silica-examples` root:
+The program reaches the operating system through four extensions, which the first build
+installs into `ext/` (see [`silica.bom`](silica.bom)). From the `silica-examples` root:
 
 ```console
-$ bash unix/mv/ci-setup.sh          # silica install fs, path, process and io, into unix/mv/ext
 $ touch a b && mkdir d
 $ silica run unix/mv -- -v a b d
 renamed 'a' -> 'd/a'
@@ -56,7 +55,7 @@ source and target are as they were. If `mv` is killed then, a `.mv-<number>.tmp`
 | [`mv_copy.silica`](mv_copy.silica) | The move between file systems |
 | [`mv_sys.silica`](mv_sys.silica) | The extensions' operations as plain functions |
 | [`mv_text.silica`](mv_text.silica) | Strings, paths and numbers |
-| [`ci-setup.sh`](ci-setup.sh) | Installs the extensions |
+| [`silica.bom`](silica.bom) | The extensions, which a build installs |
 | [`ci.sh`](ci.sh) | Moves files about and checks where they end up |
 
 The example has no C of its own. It uses the FFI worker of each extension:

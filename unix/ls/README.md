@@ -23,14 +23,12 @@ operand it lists `.`.
 
 ## Run it
 
-The program reads the file system through the [`path` extension](https://github.com/Silica-Language-and-Compiler/extension-path), and uses the [`io` extension](https://github.com/Silica-Language-and-Compiler/extension-io) to leave standard input alone, so install both into `ext/` first. From the `silica-examples` root:
+The program reads the file system through the [`path` extension](https://github.com/Silica-Language-and-Compiler/extension-path), and uses the [`io` extension](https://github.com/Silica-Language-and-Compiler/extension-io) to leave standard input alone, both of which the first build installs into `ext/` (see [`silica.bom`](silica.bom)). From the `silica-examples` root:
 
 ```console
-$ bash unix/ls/ci-setup.sh          # silica install path and io, into unix/ls/ext
 $ silica run unix/ls -- -lh unix/ls
 total 132K
 -rw-r--r-- 1 you staff 7.0K Dec 10 09:22 README.md
--rwxr-xr-x 1 you staff  559 Dec 10 09:20 ci-setup.sh
 -rwxr-xr-x 1 you staff 4.7K Dec 10 09:21 ci.sh
 drwxr-xr-x 3 you staff   96 Dec 10 09:15 dangerous_exposure_source
 -rw-r--r-- 1 you staff  59K Dec 10 09:19 dangerous_ls.silica
@@ -74,7 +72,8 @@ comparison, `-h` sizes, and days-to-date conversion for the date column.
 | [`ls_options.silica`](ls_options.silica) | The command line: grouped flags, `--`, and the error for an unknown flag |
 | [`ls_format.silica`](ls_format.silica) | Hidden names, a stable merge sort by name, time or size, the `-l` lines, and the column layout |
 | [`ls_text.silica`](ls_text.silica) | Numbers, padding, byte-order comparison, `-h` sizes and dates |
-| [`ci-setup.sh`](ci-setup.sh), [`ci.sh`](ci.sh) | Install the extensions; then build a folder with known names, sizes and times and check what `ls` prints for each flag |
+| [`silica.bom`](silica.bom) | The extensions, which a build installs |
+| [`ci.sh`](ci.sh) | Builds a folder with known names, sizes and times and checks what `ls` prints for each flag |
 
 The C wrappers are the extensions': they arrive with `silica install` in
 `ext/*/dangerous_exposure_source/`, and the `silica` CLI builds them from there. This example

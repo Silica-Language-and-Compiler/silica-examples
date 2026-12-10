@@ -27,11 +27,10 @@ them. The exit status is 0 when everything was copied, else 1.
 
 ## Run it
 
-The program uses four extensions, so install them into `ext/` first. From the `silica-examples`
-root:
+The program uses four extensions, which the first build installs into `ext/` (see
+[`silica.bom`](silica.bom)). From the `silica-examples` root:
 
 ```console
-$ bash unix/cp/ci-setup.sh          # silica install fs, path, process and io, into unix/cp/ext
 $ silica run unix/cp -- -rv .github/scripts /tmp/copy
 '.github/scripts' -> '/tmp/copy'
 '.github/scripts/run-examples.sh' -> '/tmp/copy/run-examples.sh'
@@ -49,7 +48,7 @@ The program itself is `unix/cp/.silica-build/cp/cp`, which you can run directly.
 | [`cp_options.silica`](cp_options.silica) | The command line |
 | [`cp_sys.silica`](cp_sys.silica) | What it asks of the system, as plain functions |
 | [`cp_text.silica`](cp_text.silica) | Bytes, numbers, lists and path names |
-| [`ci-setup.sh`](ci-setup.sh) | Installs the extensions |
+| [`silica.bom`](silica.bom) | The extensions, which a build installs |
 | [`ci.sh`](ci.sh) | Copies files and checks the copies, messages and exit statuses |
 
 There is no C here. Four extensions make the system calls, each in an FFI worker of its own:

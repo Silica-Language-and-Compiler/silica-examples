@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # CI check for unix/grep. .github/scripts/run-examples.sh runs it from the repository root
-# after ci-setup.sh and `silica build unix/grep`. It searches small files in a scratch folder and checks the
+# after `silica build unix/grep`. It searches small files in a scratch folder and checks the
 # output, the messages and the exit statuses.
 set -uo pipefail
 

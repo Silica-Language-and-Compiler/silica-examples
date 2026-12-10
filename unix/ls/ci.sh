@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # CI check for unix/ls. .github/scripts/run-examples.sh runs it from the repository root after
-# ci-setup.sh and `silica build unix/ls`. It builds a small folder with known names, sizes and
+# `silica build unix/ls`. It builds a small folder with known names, sizes and
 # times, lists it with different flags and compares what ls prints with what it should print.
 set -euo pipefail
 

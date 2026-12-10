@@ -24,11 +24,10 @@ may be shortened (`--rec`), options may follow the files, and `--` ends them. Th
 
 ## Run it
 
-The system calls come from four extensions, so install them into `ext/` first. From the
-`silica-examples` root:
+The system calls come from four extensions, which the first build installs into `ext/`
+(see [`silica.bom`](silica.bom)). From the `silica-examples` root:
 
 ```console
-$ bash unix/chmod/ci-setup.sh       # silica install fs, path, process and io
 $ touch notes
 $ silica run unix/chmod -- -v 600 notes
 mode of 'notes' changed from 0644 (rw-r--r--) to 0600 (rw-------)
@@ -43,7 +42,8 @@ The program itself is `unix/chmod/.silica-build/chmod/chmod`, which you can run 
 | [`dangerous_chmod.silica`](dangerous_chmod.silica) | `main`, and the `changer` actor that walks the files |
 | [`chmod_options.silica`](chmod_options.silica) | The command line |
 | [`chmod_mode.silica`](chmod_mode.silica) | Modes: from text, and back to text |
-| [`ci-setup.sh`](ci-setup.sh), [`ci.sh`](ci.sh) | Install the extensions; then change modes in a scratch folder and check them, the messages and the exit statuses |
+| [`silica.bom`](silica.bom) | The extensions, which a build installs |
+| [`ci.sh`](ci.sh) | Changes modes in a scratch folder and checks them, the messages and the exit statuses |
 
 This example has no C of its own. Each extension runs its C wrapper in an FFI worker:
 

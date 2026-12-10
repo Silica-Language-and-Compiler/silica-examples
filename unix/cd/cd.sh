@@ -1,6 +1,6 @@
 # cd.sh: makes the cd of this shell the one in Silica. For bash and zsh:
 #
-#   bash unix/cd/ci-setup.sh && silica build unix/cd
+#   silica build unix/cd
 #   . unix/cd/cd.sh          # `unset -f cd` goes back
 #
 # The program finds the folder and checks that it can go there; only the shell can move itself,

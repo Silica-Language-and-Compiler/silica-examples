@@ -18,11 +18,10 @@ The exit status is 0 when a line was selected, 1 when none was, and 2 when there
 
 ## Run it
 
-The program reads files and folders through three extensions, so install them into `ext/` first.
-From the `silica-examples` root:
+The program reads files and folders through three extensions, which the first build installs into
+`ext/` (see [`silica.bom`](silica.bom)). From the `silica-examples` root:
 
 ```console
-$ bash unix/grep/ci-setup.sh        # silica install path, io and process, into unix/grep/ext
 $ silica run unix/grep -- -nE 'fn (span|scan)\(' unix/grep/grep_match.silica
 ```
 
@@ -56,7 +55,7 @@ backtracker decides, which some patterns can make very slow.
 | [`grep_cells.silica`](grep_cells.silica) | The matcher's working memory, and the map of it |
 | [`grep_text.silica`](grep_text.silica) | Bytes, UTF-8 and numbers |
 | [`grep_glob.silica`](grep_glob.silica) | `--include` and `--exclude` |
-| [`ci-setup.sh`](ci-setup.sh) | Installs the extensions |
+| [`silica.bom`](silica.bom) | The extensions, which a build installs |
 | [`ci.sh`](ci.sh) | Searches small files and checks output, messages and exit statuses |
 
 `grep` has no C of its own. Three extensions, each with a worker actor, make the system calls:
