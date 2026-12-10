@@ -1,0 +1,462 @@
+// ls: list folders and files, in Silica.
+//
+//   silica run unix/ls -- [-aAlCr1tSFhdR] [file ...]
+//
+// It does what `LC_ALL=C ls` does for these flags: -a, -A, -l, -1, -C, -r, -t, -S, -h, -F, -d
+// and -R. See README.md for what it leaves out.
+//
+// Silica has no built-in for reading folders or file metadata, so the operating system is asked
+// through the extension-path worker (ext/path, installed with `silica install path`). The worker
+// is an FFI actor on its own thread: the lister actor below casts it a request, and the answer
+// comes back later as a (:path_reply, raw) message. One worker answers in the order it was
+// asked, so the lister runs as a small state machine:
+//
+//   :operands  stat each file operand (lstat, and stat to follow a link), and ask whether
+//              standard output is a terminal and how wide it is
+//   :listing   read one folder (and, with -a, "." and "..")
+//   :zones     for ls -l, ask the local time zone's offset at each time it will print
+//
+// Exit status: 0 when everything was listed, 1 when a folder found by -R could not be read,
+// 2 when a file operand could not be found or read, or the command line was wrong.
+module dangerous_ls;
+
+use path;
+use path_fs;
+use dangerous_path_fs;
+use ls_text;
+use ls_options;
+use ls_format;
+
+// ---- output ---------------------------------------------------------------------------------
+
+fn say(s: string) -> atom {
+    sequence proc[device_io]
+        o: atom <- println(s)
+    produces
+        pure o
+    end
+}
+
+fn warn(s: string) -> atom {
+    sequence proc[device_io]
+        o: atom <- println_stderr(s)
+    produces
+        pure o
+    end
+}
+
+fn say_all(xs: List[string, mem(normal)]) -> int64 {
+    case xs of {
+        []: List[string, mem(normal)] -> 0;
+        [h: string, t: List[string, mem(normal)]] -> {
+            _: atom <- say(h);
+            1 + say_all(t)
+        }
+    }
+}
+
+fn quoted(s: string) -> string {
+    concat(concat("'", s), "'")
+}
+
+// ---- small lists ----------------------------------------------------------------------------
+
+fn no_items() -> List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)] {
+    sequence proc[mem(normal)]
+        xs: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)] <- empty[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)]()
+    produces
+        pure xs
+    end
+}
+
+fn push_item(x: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, xs: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)]) -> List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)] {
+    sequence proc[mem(normal)]
+        more: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)] <- prepend[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)](x, xs)
+    produces
+        pure more
+    end
+}
+
+fn no_dirs() -> List[{ path: string, top: boolean }, mem(normal)] {
+    sequence proc[mem(normal)]
+        xs: List[{ path: string, top: boolean }, mem(normal)] <- empty[{ path: string, top: boolean }, mem(normal)]()
+    produces
+        pure xs
+    end
+}
+
+fn dirs_of(xs: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)]) -> List[{ path: string, top: boolean }, mem(normal)] {
+    case xs of {
+        []: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)] -> no_dirs();
+        [h: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, t: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)]] -> {
+            rest: List[{ path: string, top: boolean }, mem(normal)] <- dirs_of(t);
+            sequence proc[mem(normal)]
+                more: List[{ path: string, top: boolean }, mem(normal)] <- prepend[{ path: string, top: boolean }, mem(normal)]({ path: h.name, top: true }, rest)
+            produces
+                pure more
+            end
+        }
+    }
+}
+
+fn strs_tail(xs: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case xs of {
+        []: List[string, mem(normal)] -> xs;
+        [_h: string, t: List[string, mem(normal)]] -> t
+    }
+}
+
+fn strs_head(xs: List[string, mem(normal)]) -> string {
+    case xs of {
+        []: List[string, mem(normal)] -> "";
+        [h: string, _t: List[string, mem(normal)]] -> h
+    }
+}
+
+fn strs_count(xs: List[string, mem(normal)]) -> int64 {
+    case xs of {
+        []: List[string, mem(normal)] -> 0;
+        [_h: string, t: List[string, mem(normal)]] -> 1 + strs_count(t)
+    }
+}
+
+fn is_empty(xs: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)]) -> boolean {
+    case xs of {
+        []: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)] -> true;
+        [_h: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, _t: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)]] -> false
+    }
+}
+
+fn max(a: int64, b: int64) -> int64 {
+    case a > b of { true -> a; false -> b }
+}
+
+fn blank_item() -> { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string } {
+    { name: "", kind: :unknown, mode: 0, size: 0, links: 0, user: "", group: "", mtime: 0, zone: 0, blocks: 0, target: "" }
+}
+
+// ---- the lister's state ---------------------------------------------------------------------
+//
+// o        the options
+// term     is standard output a terminal, and its width
+// now      the time ls started, in seconds since the epoch (for the date column)
+// run      phase, replies still awaited in it, exit status, whether anything was printed yet
+//          (a blank line goes between sections) and whether folders get a "name:" header
+// operand  :operands: the operands not answered yet (names, the current one first), and the
+//          lstat of the current one (ok, error, item), held until its stat arrives
+// items    what the phase is gathering: the operands (:operands), a folder's items
+//          (:listing), or the section waiting for its time zone offsets (:zones)
+// stack    the folders still to list, next first; top is true for an operand
+// cur      the section: its folder (path, top), whether it could be read (ok, error), and
+//          whether it is a folder at all (dir is false for the file operands)
+
+fn mk(o: { all: atom, format: atom, sort: atom, reverse: boolean, human: boolean, classify: boolean, dirs: boolean, recursive: boolean }, term: { tty: boolean, width: int64 }, now: int64, run: { phase: atom, left: int64, status: int64, printed: boolean, headers: boolean }, operand: { names: List[string, mem(normal)], ok: boolean, error: string, item: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string } }, items: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)], stack: List[{ path: string, top: boolean }, mem(normal)], cur: { path: string, top: boolean, ok: boolean, error: string, dir: boolean }) -> { o: { all: atom, format: atom, sort: atom, reverse: boolean, human: boolean, classify: boolean, dirs: boolean, recursive: boolean }, term: { tty: boolean, width: int64 }, now: int64, run: { phase: atom, left: int64, status: int64, printed: boolean, headers: boolean }, operand: { names: List[string, mem(normal)], ok: boolean, error: string, item: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string } }, items: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)], stack: List[{ path: string, top: boolean }, mem(normal)], cur: { path: string, top: boolean, ok: boolean, error: string, dir: boolean } } {
+    { o: o, term: term, now: now, run: run, operand: operand, items: items, stack: stack, cur: cur }
+}
+
+fn with_run(st: { o: { all: atom, format: atom, sort: atom, reverse: boolean, human: boolean, classify: boolean, dirs: boolean, recursive: boolean }, term: { tty: boolean, width: int64 }, now: int64, run: { phase: atom, left: int64, status: int64, printed: boolean, headers: boolean }, operand: { names: List[string, mem(normal)], ok: boolean, error: string, item: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string } }, items: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)], stack: List[{ path: string, top: boolean }, mem(normal)], cur: { path: string, top: boolean, ok: boolean, error: string, dir: boolean } }, phase: atom, left: int64, status: int64, printed: boolean) -> { o: { all: atom, format: atom, sort: atom, reverse: boolean, human: boolean, classify: boolean, dirs: boolean, recursive: boolean }, term: { tty: boolean, width: int64 }, now: int64, run: { phase: atom, left: int64, status: int64, printed: boolean, headers: boolean }, operand: { names: List[string, mem(normal)], ok: boolean, error: string, item: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string } }, items: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)], stack: List[{ path: string, top: boolean }, mem(normal)], cur: { path: string, top: boolean, ok: boolean, error: string, dir: boolean } } {
+    mk(st.o, st.term, st.now, { phase: phase, left: left, status: status, printed: printed, headers: st.run.headers }, st.operand, st.items, st.stack, st.cur)
+}
+
+fn with_left(st: { o: { all: atom, format: atom, sort: atom, reverse: boolean, human: boolean, classify: boolean, dirs: boolean, recursive: boolean }, term: { tty: boolean, width: int64 }, now: int64, run: { phase: atom, left: int64, status: int64, printed: boolean, headers: boolean }, operand: { names: List[string, mem(normal)], ok: boolean, error: string, item: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string } }, items: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)], stack: List[{ path: string, top: boolean }, mem(normal)], cur: { path: string, top: boolean, ok: boolean, error: string, dir: boolean } }, left: int64) -> { o: { all: atom, format: atom, sort: atom, reverse: boolean, human: boolean, classify: boolean, dirs: boolean, recursive: boolean }, term: { tty: boolean, width: int64 }, now: int64, run: { phase: atom, left: int64, status: int64, printed: boolean, headers: boolean }, operand: { names: List[string, mem(normal)], ok: boolean, error: string, item: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string } }, items: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)], stack: List[{ path: string, top: boolean }, mem(normal)], cur: { path: string, top: boolean, ok: boolean, error: string, dir: boolean } } {
+    with_run(st, st.run.phase, left, st.run.status, st.run.printed)
+}
+
+fn with_items(st: { o: { all: atom, format: atom, sort: atom, reverse: boolean, human: boolean, classify: boolean, dirs: boolean, recursive: boolean }, term: { tty: boolean, width: int64 }, now: int64, run: { phase: atom, left: int64, status: int64, printed: boolean, headers: boolean }, operand: { names: List[string, mem(normal)], ok: boolean, error: string, item: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string } }, items: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)], stack: List[{ path: string, top: boolean }, mem(normal)], cur: { path: string, top: boolean, ok: boolean, error: string, dir: boolean } }, items: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)]) -> { o: { all: atom, format: atom, sort: atom, reverse: boolean, human: boolean, classify: boolean, dirs: boolean, recursive: boolean }, term: { tty: boolean, width: int64 }, now: int64, run: { phase: atom, left: int64, status: int64, printed: boolean, headers: boolean }, operand: { names: List[string, mem(normal)], ok: boolean, error: string, item: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string } }, items: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)], stack: List[{ path: string, top: boolean }, mem(normal)], cur: { path: string, top: boolean, ok: boolean, error: string, dir: boolean } } {
+    mk(st.o, st.term, st.now, st.run, st.operand, items, st.stack, st.cur)
+}
+
+fn with_cur(st: { o: { all: atom, format: atom, sort: atom, reverse: boolean, human: boolean, classify: boolean, dirs: boolean, recursive: boolean }, term: { tty: boolean, width: int64 }, now: int64, run: { phase: atom, left: int64, status: int64, printed: boolean, headers: boolean }, operand: { names: List[string, mem(normal)], ok: boolean, error: string, item: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string } }, items: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)], stack: List[{ path: string, top: boolean }, mem(normal)], cur: { path: string, top: boolean, ok: boolean, error: string, dir: boolean } }, path: string, top: boolean, ok: boolean, error: string, dir: boolean) -> { o: { all: atom, format: atom, sort: atom, reverse: boolean, human: boolean, classify: boolean, dirs: boolean, recursive: boolean }, term: { tty: boolean, width: int64 }, now: int64, run: { phase: atom, left: int64, status: int64, printed: boolean, headers: boolean }, operand: { names: List[string, mem(normal)], ok: boolean, error: string, item: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string } }, items: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)], stack: List[{ path: string, top: boolean }, mem(normal)], cur: { path: string, top: boolean, ok: boolean, error: string, dir: boolean } } {
+    mk(st.o, st.term, st.now, st.run, st.operand, st.items, st.stack, { path: path, top: top, ok: ok, error: error, dir: dir })
+}
+
+fn first_state(o: { all: atom, format: atom, sort: atom, reverse: boolean, human: boolean, classify: boolean, dirs: boolean, recursive: boolean }, files: List[string, mem(normal)], now: int64) -> { o: { all: atom, format: atom, sort: atom, reverse: boolean, human: boolean, classify: boolean, dirs: boolean, recursive: boolean }, term: { tty: boolean, width: int64 }, now: int64, run: { phase: atom, left: int64, status: int64, printed: boolean, headers: boolean }, operand: { names: List[string, mem(normal)], ok: boolean, error: string, item: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string } }, items: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)], stack: List[{ path: string, top: boolean }, mem(normal)], cur: { path: string, top: boolean, ok: boolean, error: string, dir: boolean } } {
+    mk(o,
+       { tty: false, width: 80 },
+       now,
+       { phase: :operands, left: 1 + 2 * strs_count(files), status: 0, printed: false, headers: strs_count(files) > 1 or o.recursive },
+       { names: files, ok: false, error: "", item: blank_item() },
+       no_items(),
+       no_dirs(),
+       { path: "", top: false, ok: true, error: "", dir: false })
+}
+
+// ---- sections -------------------------------------------------------------------------------
+
+fn columns_wanted(st: { o: { all: atom, format: atom, sort: atom, reverse: boolean, human: boolean, classify: boolean, dirs: boolean, recursive: boolean }, term: { tty: boolean, width: int64 }, now: int64, run: { phase: atom, left: int64, status: int64, printed: boolean, headers: boolean }, operand: { names: List[string, mem(normal)], ok: boolean, error: string, item: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string } }, items: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)], stack: List[{ path: string, top: boolean }, mem(normal)], cur: { path: string, top: boolean, ok: boolean, error: string, dir: boolean } }) -> boolean {
+    st.o.format == :columns or (st.o.format == :auto and st.term.tty)
+}
+
+fn body_lines(st: { o: { all: atom, format: atom, sort: atom, reverse: boolean, human: boolean, classify: boolean, dirs: boolean, recursive: boolean }, term: { tty: boolean, width: int64 }, now: int64, run: { phase: atom, left: int64, status: int64, printed: boolean, headers: boolean }, operand: { names: List[string, mem(normal)], ok: boolean, error: string, item: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string } }, items: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)], stack: List[{ path: string, top: boolean }, mem(normal)], cur: { path: string, top: boolean, ok: boolean, error: string, dir: boolean } }) -> List[string, mem(normal)] {
+    case st.o.format == :long of {
+        true -> ls_format@long_lines(st.items, st.o, st.now);
+        false -> case columns_wanted(st) of {
+            true -> ls_format@column_lines(st.items, st.o.classify, st.term.width);
+            false -> ls_format@name_lines(st.items, st.o.classify)
+        }
+    }
+}
+
+// Prints the section in items: the file operands, or a folder's items under its header. Then,
+// with -R, the folder's subfolders go on the stack, and the next folder is read.
+fn print_section(st: { o: { all: atom, format: atom, sort: atom, reverse: boolean, human: boolean, classify: boolean, dirs: boolean, recursive: boolean }, term: { tty: boolean, width: int64 }, now: int64, run: { phase: atom, left: int64, status: int64, printed: boolean, headers: boolean }, operand: { names: List[string, mem(normal)], ok: boolean, error: string, item: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string } }, items: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)], stack: List[{ path: string, top: boolean }, mem(normal)], cur: { path: string, top: boolean, ok: boolean, error: string, dir: boolean } }, me: actor_ref) -> { o: { all: atom, format: atom, sort: atom, reverse: boolean, human: boolean, classify: boolean, dirs: boolean, recursive: boolean }, term: { tty: boolean, width: int64 }, now: int64, run: { phase: atom, left: int64, status: int64, printed: boolean, headers: boolean }, operand: { names: List[string, mem(normal)], ok: boolean, error: string, item: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string } }, items: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)], stack: List[{ path: string, top: boolean }, mem(normal)], cur: { path: string, top: boolean, ok: boolean, error: string, dir: boolean } } {
+    dir: boolean <- st.cur.dir;
+    _gap: atom <- case dir and st.run.printed of { true -> say(""); false -> :ok };
+    _head: atom <- case dir and st.run.headers of { true -> say(concat(st.cur.path, ":")); false -> :ok };
+    _total: atom <- case dir and st.o.format == :long of {
+        true -> say(concat("total ", ls_text@blocks_text(ls_format@total_blocks(st.items), st.o.human)));
+        false -> :ok
+    };
+    _n: int64 <- say_all(body_lines(st));
+    stack: List[{ path: string, top: boolean }, mem(normal)] <- case dir and st.o.recursive of {
+        true -> ls_format@subdirs(st.items, st.cur.path, st.stack);
+        false -> st.stack
+    };
+    printed: { o: { all: atom, format: atom, sort: atom, reverse: boolean, human: boolean, classify: boolean, dirs: boolean, recursive: boolean }, term: { tty: boolean, width: int64 }, now: int64, run: { phase: atom, left: int64, status: int64, printed: boolean, headers: boolean }, operand: { names: List[string, mem(normal)], ok: boolean, error: string, item: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string } }, items: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)], stack: List[{ path: string, top: boolean }, mem(normal)], cur: { path: string, top: boolean, ok: boolean, error: string, dir: boolean } } <- mk(st.o, st.term, st.now, st.run, st.operand, no_items(), stack, st.cur);
+    next_dir(with_run(printed, st.run.phase, 0, st.run.status, true), me)
+}
+
+// Shows the section in items: at once, or for ls -l after asking for the time zone offsets of
+// its times.
+fn show(st: { o: { all: atom, format: atom, sort: atom, reverse: boolean, human: boolean, classify: boolean, dirs: boolean, recursive: boolean }, term: { tty: boolean, width: int64 }, now: int64, run: { phase: atom, left: int64, status: int64, printed: boolean, headers: boolean }, operand: { names: List[string, mem(normal)], ok: boolean, error: string, item: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string } }, items: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)], stack: List[{ path: string, top: boolean }, mem(normal)], cur: { path: string, top: boolean, ok: boolean, error: string, dir: boolean } }, me: actor_ref) -> { o: { all: atom, format: atom, sort: atom, reverse: boolean, human: boolean, classify: boolean, dirs: boolean, recursive: boolean }, term: { tty: boolean, width: int64 }, now: int64, run: { phase: atom, left: int64, status: int64, printed: boolean, headers: boolean }, operand: { names: List[string, mem(normal)], ok: boolean, error: string, item: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string } }, items: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)], stack: List[{ path: string, top: boolean }, mem(normal)], cur: { path: string, top: boolean, ok: boolean, error: string, dir: boolean } } {
+    case st.o.format == :long of {
+        true -> {
+            _: boolean <- path_fs@request(:utc_offsets, me, 20, path_fs@times_arg(ls_format@mtimes(st.items)));
+            with_run(st, :zones, 1, st.run.status, st.run.printed)
+        };
+        false -> print_section(st, me)
+    }
+}
+
+fn finish(st: { o: { all: atom, format: atom, sort: atom, reverse: boolean, human: boolean, classify: boolean, dirs: boolean, recursive: boolean }, term: { tty: boolean, width: int64 }, now: int64, run: { phase: atom, left: int64, status: int64, printed: boolean, headers: boolean }, operand: { names: List[string, mem(normal)], ok: boolean, error: string, item: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string } }, items: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)], stack: List[{ path: string, top: boolean }, mem(normal)], cur: { path: string, top: boolean, ok: boolean, error: string, dir: boolean } }) -> { o: { all: atom, format: atom, sort: atom, reverse: boolean, human: boolean, classify: boolean, dirs: boolean, recursive: boolean }, term: { tty: boolean, width: int64 }, now: int64, run: { phase: atom, left: int64, status: int64, printed: boolean, headers: boolean }, operand: { names: List[string, mem(normal)], ok: boolean, error: string, item: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string } }, items: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)], stack: List[{ path: string, top: boolean }, mem(normal)], cur: { path: string, top: boolean, ok: boolean, error: string, dir: boolean } } {
+    sequence proc[concurrency]
+        _: boolean <- cast_exit(st.run.status)
+    produces
+        pure with_run(st, :done, 0, st.run.status, st.run.printed)
+    end
+}
+
+// Starts reading the next folder on the stack, or ends the program when there is none.
+fn next_dir(st: { o: { all: atom, format: atom, sort: atom, reverse: boolean, human: boolean, classify: boolean, dirs: boolean, recursive: boolean }, term: { tty: boolean, width: int64 }, now: int64, run: { phase: atom, left: int64, status: int64, printed: boolean, headers: boolean }, operand: { names: List[string, mem(normal)], ok: boolean, error: string, item: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string } }, items: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)], stack: List[{ path: string, top: boolean }, mem(normal)], cur: { path: string, top: boolean, ok: boolean, error: string, dir: boolean } }, me: actor_ref) -> { o: { all: atom, format: atom, sort: atom, reverse: boolean, human: boolean, classify: boolean, dirs: boolean, recursive: boolean }, term: { tty: boolean, width: int64 }, now: int64, run: { phase: atom, left: int64, status: int64, printed: boolean, headers: boolean }, operand: { names: List[string, mem(normal)], ok: boolean, error: string, item: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string } }, items: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)], stack: List[{ path: string, top: boolean }, mem(normal)], cur: { path: string, top: boolean, ok: boolean, error: string, dir: boolean } } {
+    case st.stack of {
+        []: List[{ path: string, top: boolean }, mem(normal)] -> finish(st);
+        [d: { path: string, top: boolean }, rest: List[{ path: string, top: boolean }, mem(normal)]] -> {
+            dots: boolean <- st.o.all == :all;
+            _l: boolean <- path_fs@request(:list_info, me, 10, d.path);
+            _d: boolean <- case dots of { true -> path_fs@request(:info, me, 11, d.path); false -> true };
+            _dd: boolean <- case dots of { true -> path_fs@request(:info, me, 12, path@join(d.path, "..")); false -> true };
+            reading: { o: { all: atom, format: atom, sort: atom, reverse: boolean, human: boolean, classify: boolean, dirs: boolean, recursive: boolean }, term: { tty: boolean, width: int64 }, now: int64, run: { phase: atom, left: int64, status: int64, printed: boolean, headers: boolean }, operand: { names: List[string, mem(normal)], ok: boolean, error: string, item: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string } }, items: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)], stack: List[{ path: string, top: boolean }, mem(normal)], cur: { path: string, top: boolean, ok: boolean, error: string, dir: boolean } } <- mk(st.o, st.term, st.now, st.run, st.operand, no_items(), rest, { path: d.path, top: d.top, ok: true, error: "", dir: true });
+            with_run(reading, :listing, case dots of { true -> 3; false -> 1 }, st.run.status, st.run.printed)
+        }
+    }
+}
+
+// ---- :operands ------------------------------------------------------------------------------
+
+// The operands that are folders to list (want true), or the others (want false). With -d
+// every operand is shown as it is.
+fn operands_kind(xs: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)], want: boolean, o: { all: atom, format: atom, sort: atom, reverse: boolean, human: boolean, classify: boolean, dirs: boolean, recursive: boolean }, acc: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)]) -> List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)] {
+    case xs of {
+        []: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)] -> acc;
+        [h: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, t: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)]] -> case (h.kind == :dir and not o.dirs) == want of {
+            true -> operands_kind(t, want, o, push_item(h, acc));
+            false -> operands_kind(t, want, o, acc)
+        }
+    }
+}
+
+// Every operand has been answered: show the files, then list the folders.
+fn operands_done(st: { o: { all: atom, format: atom, sort: atom, reverse: boolean, human: boolean, classify: boolean, dirs: boolean, recursive: boolean }, term: { tty: boolean, width: int64 }, now: int64, run: { phase: atom, left: int64, status: int64, printed: boolean, headers: boolean }, operand: { names: List[string, mem(normal)], ok: boolean, error: string, item: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string } }, items: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)], stack: List[{ path: string, top: boolean }, mem(normal)], cur: { path: string, top: boolean, ok: boolean, error: string, dir: boolean } }, me: actor_ref) -> { o: { all: atom, format: atom, sort: atom, reverse: boolean, human: boolean, classify: boolean, dirs: boolean, recursive: boolean }, term: { tty: boolean, width: int64 }, now: int64, run: { phase: atom, left: int64, status: int64, printed: boolean, headers: boolean }, operand: { names: List[string, mem(normal)], ok: boolean, error: string, item: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string } }, items: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)], stack: List[{ path: string, top: boolean }, mem(normal)], cur: { path: string, top: boolean, ok: boolean, error: string, dir: boolean } } {
+    files: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)] <- ls_format@sort(operands_kind(st.items, false, st.o, no_items()), st.o);
+    stack: List[{ path: string, top: boolean }, mem(normal)] <- dirs_of(ls_format@sort(operands_kind(st.items, true, st.o, no_items()), st.o));
+    ready: { o: { all: atom, format: atom, sort: atom, reverse: boolean, human: boolean, classify: boolean, dirs: boolean, recursive: boolean }, term: { tty: boolean, width: int64 }, now: int64, run: { phase: atom, left: int64, status: int64, printed: boolean, headers: boolean }, operand: { names: List[string, mem(normal)], ok: boolean, error: string, item: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string } }, items: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)], stack: List[{ path: string, top: boolean }, mem(normal)], cur: { path: string, top: boolean, ok: boolean, error: string, dir: boolean } } <- mk(st.o, st.term, st.now, st.run, st.operand, files, stack, { path: "", top: true, ok: true, error: "", dir: false });
+    case is_empty(files) of {
+        true -> next_dir(ready, me);
+        false -> show(ready, me)
+    }
+}
+
+// The stat (id 2) of an operand whose lstat (id 1) is held: the operand joins the items, or its
+// error is printed. A link is followed unless -l, -d or -F is given.
+fn place_operand(r: { id: int64, op: atom, ok: boolean, error_code: int64, error_text: string, value: int64, body: string }, st: { o: { all: atom, format: atom, sort: atom, reverse: boolean, human: boolean, classify: boolean, dirs: boolean, recursive: boolean }, term: { tty: boolean, width: int64 }, now: int64, run: { phase: atom, left: int64, status: int64, printed: boolean, headers: boolean }, operand: { names: List[string, mem(normal)], ok: boolean, error: string, item: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string } }, items: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)], stack: List[{ path: string, top: boolean }, mem(normal)], cur: { path: string, top: boolean, ok: boolean, error: string, dir: boolean } }) -> { o: { all: atom, format: atom, sort: atom, reverse: boolean, human: boolean, classify: boolean, dirs: boolean, recursive: boolean }, term: { tty: boolean, width: int64 }, now: int64, run: { phase: atom, left: int64, status: int64, printed: boolean, headers: boolean }, operand: { names: List[string, mem(normal)], ok: boolean, error: string, item: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string } }, items: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)], stack: List[{ path: string, top: boolean }, mem(normal)], cur: { path: string, top: boolean, ok: boolean, error: string, dir: boolean } } {
+    name: string <- strs_head(st.operand.names);
+    o: { all: atom, format: atom, sort: atom, reverse: boolean, human: boolean, classify: boolean, dirs: boolean, recursive: boolean } <- st.o;
+    rest: { names: List[string, mem(normal)], ok: boolean, error: string, item: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string } } <- { names: strs_tail(st.operand.names), ok: false, error: "", item: st.operand.item };
+    case st.operand.ok of {
+        false -> {
+            _: atom <- warn(concat(concat(concat("ls: cannot access ", quoted(name)), ": "), st.operand.error));
+            moved: { o: { all: atom, format: atom, sort: atom, reverse: boolean, human: boolean, classify: boolean, dirs: boolean, recursive: boolean }, term: { tty: boolean, width: int64 }, now: int64, run: { phase: atom, left: int64, status: int64, printed: boolean, headers: boolean }, operand: { names: List[string, mem(normal)], ok: boolean, error: string, item: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string } }, items: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)], stack: List[{ path: string, top: boolean }, mem(normal)], cur: { path: string, top: boolean, ok: boolean, error: string, dir: boolean } } <- mk(o, st.term, st.now, st.run, rest, st.items, st.stack, st.cur);
+            with_run(moved, st.run.phase, st.run.left, 2, st.run.printed)
+        };
+        true -> {
+            follow: boolean <- not (o.format == :long or o.dirs or o.classify) and r.ok;
+            chosen: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string } <- case follow of {
+                true -> ls_format@item(path_fs@entry(r.body), name);
+                false -> st.operand.item
+            };
+            mk(o, st.term, st.now, st.run, rest, push_item(chosen, st.items), st.stack, st.cur)
+        }
+    }
+}
+
+fn on_operand(r: { id: int64, op: atom, ok: boolean, error_code: int64, error_text: string, value: int64, body: string }, st: { o: { all: atom, format: atom, sort: atom, reverse: boolean, human: boolean, classify: boolean, dirs: boolean, recursive: boolean }, term: { tty: boolean, width: int64 }, now: int64, run: { phase: atom, left: int64, status: int64, printed: boolean, headers: boolean }, operand: { names: List[string, mem(normal)], ok: boolean, error: string, item: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string } }, items: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)], stack: List[{ path: string, top: boolean }, mem(normal)], cur: { path: string, top: boolean, ok: boolean, error: string, dir: boolean } }) -> { o: { all: atom, format: atom, sort: atom, reverse: boolean, human: boolean, classify: boolean, dirs: boolean, recursive: boolean }, term: { tty: boolean, width: int64 }, now: int64, run: { phase: atom, left: int64, status: int64, printed: boolean, headers: boolean }, operand: { names: List[string, mem(normal)], ok: boolean, error: string, item: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string } }, items: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)], stack: List[{ path: string, top: boolean }, mem(normal)], cur: { path: string, top: boolean, ok: boolean, error: string, dir: boolean } } {
+    case r.id of {
+        0 -> {
+            n: int64 <- path_fs@number(r.body);
+            mk(st.o, { tty: r.ok and r.value == 1, width: case n > 0 of { true -> n; false -> 80 } }, st.now, st.run, st.operand, st.items, st.stack, st.cur)
+        };
+        1 -> {
+            names: List[string, mem(normal)] <- st.operand.names;
+            mk(st.o, st.term, st.now, st.run, { names: names, ok: r.ok, error: r.error_text, item: ls_format@item(path_fs@entry(r.body), strs_head(names)) }, st.items, st.stack, st.cur)
+        };
+        _: int64 -> place_operand(r, st)
+    }
+}
+
+// ---- :listing -------------------------------------------------------------------------------
+
+fn listing_done(st: { o: { all: atom, format: atom, sort: atom, reverse: boolean, human: boolean, classify: boolean, dirs: boolean, recursive: boolean }, term: { tty: boolean, width: int64 }, now: int64, run: { phase: atom, left: int64, status: int64, printed: boolean, headers: boolean }, operand: { names: List[string, mem(normal)], ok: boolean, error: string, item: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string } }, items: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)], stack: List[{ path: string, top: boolean }, mem(normal)], cur: { path: string, top: boolean, ok: boolean, error: string, dir: boolean } }, me: actor_ref) -> { o: { all: atom, format: atom, sort: atom, reverse: boolean, human: boolean, classify: boolean, dirs: boolean, recursive: boolean }, term: { tty: boolean, width: int64 }, now: int64, run: { phase: atom, left: int64, status: int64, printed: boolean, headers: boolean }, operand: { names: List[string, mem(normal)], ok: boolean, error: string, item: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string } }, items: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)], stack: List[{ path: string, top: boolean }, mem(normal)], cur: { path: string, top: boolean, ok: boolean, error: string, dir: boolean } } {
+    case st.cur.ok of {
+        false -> {
+            _: atom <- warn(concat(concat(concat("ls: cannot open directory ", quoted(st.cur.path)), ": "), st.cur.error));
+            status: int64 <- max(st.run.status, case st.cur.top of { true -> 2; false -> 1 });
+            next_dir(with_run(st, st.run.phase, 0, status, st.run.printed), me)
+        };
+        true -> show(with_items(st, ls_format@sort(st.items, st.o)), me)
+    }
+}
+
+// The folder's entries (id 10) come first, then with -a its "." (11) and ".." (12).
+fn on_listing(r: { id: int64, op: atom, ok: boolean, error_code: int64, error_text: string, value: int64, body: string }, st: { o: { all: atom, format: atom, sort: atom, reverse: boolean, human: boolean, classify: boolean, dirs: boolean, recursive: boolean }, term: { tty: boolean, width: int64 }, now: int64, run: { phase: atom, left: int64, status: int64, printed: boolean, headers: boolean }, operand: { names: List[string, mem(normal)], ok: boolean, error: string, item: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string } }, items: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)], stack: List[{ path: string, top: boolean }, mem(normal)], cur: { path: string, top: boolean, ok: boolean, error: string, dir: boolean } }) -> { o: { all: atom, format: atom, sort: atom, reverse: boolean, human: boolean, classify: boolean, dirs: boolean, recursive: boolean }, term: { tty: boolean, width: int64 }, now: int64, run: { phase: atom, left: int64, status: int64, printed: boolean, headers: boolean }, operand: { names: List[string, mem(normal)], ok: boolean, error: string, item: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string } }, items: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)], stack: List[{ path: string, top: boolean }, mem(normal)], cur: { path: string, top: boolean, ok: boolean, error: string, dir: boolean } } {
+    c: { path: string, top: boolean, ok: boolean, error: string, dir: boolean } <- st.cur;
+    case r.id == 11 or r.id == 12 of {
+        true -> case r.ok of {
+            true -> with_items(st, push_item(ls_format@item(path_fs@entry(r.body), case r.id == 11 of { true -> "."; false -> ".." }), st.items));
+            false -> st
+        };
+        false -> case r.ok of {
+            true -> with_items(st, ls_format@items(path_fs@entries(r.body), st.o.all));
+            false -> with_cur(st, c.path, c.top, false, r.error_text, c.dir)
+        }
+    }
+}
+
+// ---- :zones ---------------------------------------------------------------------------------
+
+fn on_zones(r: { id: int64, op: atom, ok: boolean, error_code: int64, error_text: string, value: int64, body: string }, st: { o: { all: atom, format: atom, sort: atom, reverse: boolean, human: boolean, classify: boolean, dirs: boolean, recursive: boolean }, term: { tty: boolean, width: int64 }, now: int64, run: { phase: atom, left: int64, status: int64, printed: boolean, headers: boolean }, operand: { names: List[string, mem(normal)], ok: boolean, error: string, item: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string } }, items: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)], stack: List[{ path: string, top: boolean }, mem(normal)], cur: { path: string, top: boolean, ok: boolean, error: string, dir: boolean } }, me: actor_ref) -> { o: { all: atom, format: atom, sort: atom, reverse: boolean, human: boolean, classify: boolean, dirs: boolean, recursive: boolean }, term: { tty: boolean, width: int64 }, now: int64, run: { phase: atom, left: int64, status: int64, printed: boolean, headers: boolean }, operand: { names: List[string, mem(normal)], ok: boolean, error: string, item: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string } }, items: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)], stack: List[{ path: string, top: boolean }, mem(normal)], cur: { path: string, top: boolean, ok: boolean, error: string, dir: boolean } } {
+    print_section(with_items(st, ls_format@with_zones(st.items, path_fs@numbers(r.body))), me)
+}
+
+// ---- the actor ------------------------------------------------------------------------------
+
+// One reply: counted, recorded, and when the phase has all its replies, acted on.
+fn step(r: { id: int64, op: atom, ok: boolean, error_code: int64, error_text: string, value: int64, body: string }, st: { o: { all: atom, format: atom, sort: atom, reverse: boolean, human: boolean, classify: boolean, dirs: boolean, recursive: boolean }, term: { tty: boolean, width: int64 }, now: int64, run: { phase: atom, left: int64, status: int64, printed: boolean, headers: boolean }, operand: { names: List[string, mem(normal)], ok: boolean, error: string, item: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string } }, items: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)], stack: List[{ path: string, top: boolean }, mem(normal)], cur: { path: string, top: boolean, ok: boolean, error: string, dir: boolean } }, me: actor_ref) -> { o: { all: atom, format: atom, sort: atom, reverse: boolean, human: boolean, classify: boolean, dirs: boolean, recursive: boolean }, term: { tty: boolean, width: int64 }, now: int64, run: { phase: atom, left: int64, status: int64, printed: boolean, headers: boolean }, operand: { names: List[string, mem(normal)], ok: boolean, error: string, item: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string } }, items: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)], stack: List[{ path: string, top: boolean }, mem(normal)], cur: { path: string, top: boolean, ok: boolean, error: string, dir: boolean } } {
+    left: int64 <- st.run.left - 1;
+    case st.run.phase of {
+        :operands -> {
+            got: { o: { all: atom, format: atom, sort: atom, reverse: boolean, human: boolean, classify: boolean, dirs: boolean, recursive: boolean }, term: { tty: boolean, width: int64 }, now: int64, run: { phase: atom, left: int64, status: int64, printed: boolean, headers: boolean }, operand: { names: List[string, mem(normal)], ok: boolean, error: string, item: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string } }, items: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)], stack: List[{ path: string, top: boolean }, mem(normal)], cur: { path: string, top: boolean, ok: boolean, error: string, dir: boolean } } <- with_left(on_operand(r, st), left);
+            case left == 0 of { true -> operands_done(got, me); false -> got }
+        };
+        :listing -> {
+            got: { o: { all: atom, format: atom, sort: atom, reverse: boolean, human: boolean, classify: boolean, dirs: boolean, recursive: boolean }, term: { tty: boolean, width: int64 }, now: int64, run: { phase: atom, left: int64, status: int64, printed: boolean, headers: boolean }, operand: { names: List[string, mem(normal)], ok: boolean, error: string, item: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string } }, items: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)], stack: List[{ path: string, top: boolean }, mem(normal)], cur: { path: string, top: boolean, ok: boolean, error: string, dir: boolean } } <- with_left(on_listing(r, st), left);
+            case left == 0 of { true -> listing_done(got, me); false -> got }
+        };
+        :zones -> on_zones(r, st, me);
+        _: atom -> st
+    }
+}
+
+fn too_large() -> { id: int64, op: atom, ok: boolean, error_code: int64, error_text: string, value: int64, body: string } {
+    { id: 0 - 1, op: :unknown, ok: false, error_code: 0 - 1, error_text: "reply too large", value: 0, body: "" }
+}
+
+// The reply's bytes come from the C wrapper, so they are external-danger-touched: they are
+// re-created here, in the handler that receives them, before anything reads them.
+fn lister(msg: (:path_reply, string), st: { o: { all: atom, format: atom, sort: atom, reverse: boolean, human: boolean, classify: boolean, dirs: boolean, recursive: boolean }, term: { tty: boolean, width: int64 }, now: int64, run: { phase: atom, left: int64, status: int64, printed: boolean, headers: boolean }, operand: { names: List[string, mem(normal)], ok: boolean, error: string, item: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string } }, items: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)], stack: List[{ path: string, top: boolean }, mem(normal)], cur: { path: string, top: boolean, ok: boolean, error: string, dir: boolean } }) -> (:no_reply, { o: { all: atom, format: atom, sort: atom, reverse: boolean, human: boolean, classify: boolean, dirs: boolean, recursive: boolean }, term: { tty: boolean, width: int64 }, now: int64, run: { phase: atom, left: int64, status: int64, printed: boolean, headers: boolean }, operand: { names: List[string, mem(normal)], ok: boolean, error: string, item: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string } }, items: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)], stack: List[{ path: string, top: boolean }, mem(normal)], cur: { path: string, top: boolean, ok: boolean, error: string, dir: boolean } }) {
+    case msg of {
+        (:path_reply, raw: string) -> {
+            sequence proc[transport, concurrency]
+                me: actor_ref <- self();
+                rc: (:ok, string) | (:rejected, atom) <- recreate(raw, { max_bytes: 67108864 });
+                next: { o: { all: atom, format: atom, sort: atom, reverse: boolean, human: boolean, classify: boolean, dirs: boolean, recursive: boolean }, term: { tty: boolean, width: int64 }, now: int64, run: { phase: atom, left: int64, status: int64, printed: boolean, headers: boolean }, operand: { names: List[string, mem(normal)], ok: boolean, error: string, item: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string } }, items: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)], stack: List[{ path: string, top: boolean }, mem(normal)], cur: { path: string, top: boolean, ok: boolean, error: string, dir: boolean } } <- case rc of {
+                    (:ok, text: string) -> step(path_fs@decode(text), st, me);
+                    (:rejected, _why: atom) -> step(too_large(), st, me)
+                }
+            produces
+                pure (:no_reply, next)
+            end
+        }
+    }
+}
+
+// ---- main -----------------------------------------------------------------------------------
+
+fn ask_operands(files: List[string, mem(normal)], me: actor_ref) -> boolean {
+    case files of {
+        []: List[string, mem(normal)] -> true;
+        [h: string, t: List[string, mem(normal)]] -> {
+            _i: boolean <- path_fs@request(:info, me, 1, h);
+            _f: boolean <- path_fs@request(:info_follow, me, 2, h);
+            ask_operands(t, me)
+        }
+    }
+}
+
+fn operands_or_dot(files: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case files of {
+        []: List[string, mem(normal)] -> {
+            sequence proc[mem(normal)]
+                dot: List[string, mem(normal)] <- ["."]
+            produces
+                pure dot
+            end
+        };
+        [_h: string, _t: List[string, mem(normal)]] -> files
+    }
+}
+
+fn usage_error(message: string) -> boolean {
+    _m: atom <- warn(concat("ls: ", message));
+    _u: atom <- warn("usage: ls [-aAlCr1tSFhdR] [file ...]");
+    false
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+fn reporter(_report: string, state: int64) -> (:no_reply, int64) {
+    (:no_reply, state)
+}
+
+// Starts the worker and the lister and asks the first questions; the lister ends the program.
+fn start(o: { all: atom, format: atom, sort: atom, reverse: boolean, human: boolean, classify: boolean, dirs: boolean, recursive: boolean }, files: List[string, mem(normal)]) -> boolean {
+    sequence proc[concurrency]
+        rep: actor_ref <- spawn(0, reporter, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _: atom <- register_failure_reporter(rep);
+        _w: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_path_fs@worker, :dangerous_path_worker, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        now: int64 <- current_time() / 1000;
+        me: actor_ref <- spawn(first_state(o, files, now), lister, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _t: boolean <- path_fs@request(:terminal, me, 0, "1");
+        _o: boolean <- ask_operands(files, me)
+    produces
+        pure true
+    end
+}
+
+fn main() -> int64 {
+    sequence proc[device_io, concurrency]
+        args: List[string, mem(normal)] <- program_args();
+        p: { opts: { all: atom, format: atom, sort: atom, reverse: boolean, human: boolean, classify: boolean, dirs: boolean, recursive: boolean }, files: List[string, mem(normal)], bad: string } <- ls_options@parse(args);
+        started: boolean <- case p.bad == "" of {
+            true -> start(p.opts, operands_or_dot(p.files));
+            false -> usage_error(p.bad)
+        };
+        code: int64 <- case started of {
+            true -> wait_for_exit();
+            false -> 2
+        }
+    produces
+        pure code
+    end
+}

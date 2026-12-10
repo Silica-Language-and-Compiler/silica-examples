@@ -1,0 +1,493 @@
+// ls_format: what ls does with the entries once it has them: which to show, in what order, and
+// the lines it prints for them. Pure; the program prints the lines.
+//
+// An item is one thing to show, a smaller record than path_fs's entry:
+//   { name, kind, mode, size, links, user, group, mtime, zone, blocks, target }
+// name is what ls prints (a name in a folder, or a file operand as it was typed). user and
+// group fall back to the numeric id. zone is the local time zone's offset from UTC at mtime,
+// filled in by with_zones/2 before an ls -l listing is printed.
+module ls_format;
+
+use path;
+use path_fs;
+use ls_text;
+
+export item/2;
+export items/2;
+export sort/2;
+export mtimes/1;
+export with_zones/2;
+export total_blocks/1;
+export subdirs/3;
+export long_lines/3;
+export name_lines/2;
+export column_lines/3;
+
+// ---- items ----------------------------------------------------------------------------------
+
+fn id_name(name: string, id: int64) -> string {
+    case name == "" of {
+        true -> ls_text@decimal(id);
+        false -> name
+    }
+}
+
+// The item of a path_fs entry, shown under name.
+fn item(e: { name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, user: string, group: string, modified: int64, accessed: int64, changed: int64, inode: int64, blocks: int64, target: string }, name: string) -> { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string } {
+    {
+        name: name,
+        kind: e.kind,
+        mode: e.mode,
+        size: e.size,
+        links: e.links,
+        user: id_name(e.user, e.uid),
+        group: id_name(e.group, e.gid),
+        mtime: e.modified,
+        zone: 0,
+        blocks: e.blocks,
+        target: e.target
+    }
+}
+
+fn push(x: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, xs: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)]) -> List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)] {
+    sequence proc[mem(normal)]
+        more: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)] <- prepend[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)](x, xs)
+    produces
+        pure more
+    end
+}
+
+fn no_items() -> List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)] {
+    sequence proc[mem(normal)]
+        xs: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)] <- empty[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)]()
+    produces
+        pure xs
+    end
+}
+
+fn reverse(xs: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)], acc: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)]) -> List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)] {
+    case xs of {
+        []: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)] -> acc;
+        [h: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, t: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)]] -> reverse(t, push(h, acc))
+    }
+}
+
+fn shown(name: string, all: atom) -> boolean {
+    all != :none or not path_fs@is_hidden(name)
+}
+
+fn items_from(es: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, user: string, group: string, modified: int64, accessed: int64, changed: int64, inode: int64, blocks: int64, target: string }, mem(normal)], all: atom, acc: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)]) -> List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)] {
+    case es of {
+        []: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, user: string, group: string, modified: int64, accessed: int64, changed: int64, inode: int64, blocks: int64, target: string }, mem(normal)] -> reverse(acc, no_items());
+        [h: { name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, user: string, group: string, modified: int64, accessed: int64, changed: int64, inode: int64, blocks: int64, target: string }, t: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, user: string, group: string, modified: int64, accessed: int64, changed: int64, inode: int64, blocks: int64, target: string }, mem(normal)]] -> case shown(h.name, all) of {
+            true -> items_from(t, all, push(item(h, h.name), acc));
+            false -> items_from(t, all, acc)
+        }
+    }
+}
+
+// The items of a folder's entries (path_fs@entries), without hidden names unless all is :all or
+// :almost. Order is kept.
+fn items(es: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, user: string, group: string, modified: int64, accessed: int64, changed: int64, inode: int64, blocks: int64, target: string }, mem(normal)], all: atom) -> List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)] {
+    items_from(es, all, no_items())
+}
+
+// ---- order ----------------------------------------------------------------------------------
+
+// true when x goes before y. Newest first for :time, largest first for :size, ties by name.
+fn before(x: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, y: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, key: atom) -> boolean {
+    case key of {
+        :time -> x.mtime > y.mtime or (x.mtime == y.mtime and ls_text@name_before(x.name, y.name));
+        :size -> x.size > y.size or (x.size == y.size and ls_text@name_before(x.name, y.name));
+        _: atom -> ls_text@name_before(x.name, y.name)
+    }
+}
+
+fn halves(xs: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)], a: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)], b: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)]) -> { a: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)], b: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)] } {
+    case xs of {
+        []: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)] -> { a: a, b: b };
+        [h: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, t: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)]] -> halves(t, b, push(h, a))
+    }
+}
+
+// Merges two sorted lists; acc holds the result backwards.
+fn merge(a: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)], b: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)], key: atom, acc: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)]) -> List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)] {
+    case a of {
+        []: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)] -> reverse(acc, b);
+        [x: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, xt: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)]] -> case b of {
+            []: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)] -> reverse(acc, a);
+            [y: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, yt: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)]] -> case before(y, x, key) of {
+                true -> merge(a, yt, key, push(y, acc));
+                false -> merge(xt, b, key, push(x, acc))
+            }
+        }
+    }
+}
+
+fn merge_sort(xs: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)], key: atom) -> List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)] {
+    case xs of {
+        []: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)] -> xs;
+        [_h: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, t: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)]] -> case t of {
+            []: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)] -> xs;
+            [_h2: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, _t2: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)]] -> {
+                parts: { a: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)], b: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)] } <- halves(xs, no_items(), no_items());
+                merge(merge_sort(parts.a, key), merge_sort(parts.b, key), key, no_items())
+            }
+        }
+    }
+}
+
+// xs in the order the options ask for: sort is :name, :time or :size; reversed with -r.
+fn sort(xs: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)], o: { all: atom, format: atom, sort: atom, reverse: boolean, human: boolean, classify: boolean, dirs: boolean, recursive: boolean }) -> List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)] {
+    sorted: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)] <- merge_sort(xs, o.sort);
+    case o.reverse of {
+        true -> reverse(sorted, no_items());
+        false -> sorted
+    }
+}
+
+// ---- times ----------------------------------------------------------------------------------
+
+fn push_int(x: int64, xs: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
+    sequence proc[mem(normal)]
+        more: List[int64, mem(normal)] <- prepend[int64, mem(normal)](x, xs)
+    produces
+        pure more
+    end
+}
+
+fn no_ints() -> List[int64, mem(normal)] {
+    sequence proc[mem(normal)]
+        xs: List[int64, mem(normal)] <- empty[int64, mem(normal)]()
+    produces
+        pure xs
+    end
+}
+
+fn mtimes_from(xs: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)], acc: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
+    case xs of {
+        []: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)] -> acc;
+        [h: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, t: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)]] -> mtimes_from(t, push_int(h.mtime, acc))
+    }
+}
+
+fn reverse_ints(xs: List[int64, mem(normal)], acc: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
+    case xs of {
+        []: List[int64, mem(normal)] -> acc;
+        [h: int64, t: List[int64, mem(normal)]] -> reverse_ints(t, push_int(h, acc))
+    }
+}
+
+// The mtime of each item, in order: what :utc_offsets is asked about.
+fn mtimes(xs: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)]) -> List[int64, mem(normal)] {
+    reverse_ints(mtimes_from(xs, no_ints()), no_ints())
+}
+
+fn zoned(x: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, zone: int64) -> { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string } {
+    { name: x.name, kind: x.kind, mode: x.mode, size: x.size, links: x.links, user: x.user, group: x.group, mtime: x.mtime, zone: zone, blocks: x.blocks, target: x.target }
+}
+
+fn zones_from(xs: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)], zs: List[int64, mem(normal)], acc: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)]) -> List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)] {
+    case xs of {
+        []: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)] -> reverse(acc, no_items());
+        [h: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, t: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)]] -> case zs of {
+            []: List[int64, mem(normal)] -> zones_from(t, zs, push(h, acc));
+            [z: int64, zt: List[int64, mem(normal)]] -> zones_from(t, zt, push(zoned(h, z), acc))
+        }
+    }
+}
+
+// The items with their zone set from the offsets of a :utc_offsets reply (same order). Items
+// past the end of zones keep zone 0 (UTC).
+fn with_zones(xs: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)], zones: List[int64, mem(normal)]) -> List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)] {
+    zones_from(xs, zones, no_items())
+}
+
+// ---- folders --------------------------------------------------------------------------------
+
+// The sum of the items' 512-byte blocks, for the "total" line of ls -l.
+fn total_blocks(xs: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)]) -> int64 {
+    case xs of {
+        []: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)] -> 0;
+        [h: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, t: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)]] -> h.blocks + total_blocks(t)
+    }
+}
+
+fn push_dir(d: { path: string, top: boolean }, xs: List[{ path: string, top: boolean }, mem(normal)]) -> List[{ path: string, top: boolean }, mem(normal)] {
+    sequence proc[mem(normal)]
+        more: List[{ path: string, top: boolean }, mem(normal)] <- prepend[{ path: string, top: boolean }, mem(normal)](d, xs)
+    produces
+        pure more
+    end
+}
+
+fn subdirs_from(xs: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)], folder: string, acc: List[{ path: string, top: boolean }, mem(normal)]) -> List[{ path: string, top: boolean }, mem(normal)] {
+    case xs of {
+        []: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)] -> acc;
+        [h: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, t: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)]] -> case h.kind == :dir and h.name != "." and h.name != ".." of {
+            true -> subdirs_from(t, folder, push_dir({ path: path@join(folder, h.name), top: false }, acc));
+            false -> subdirs_from(t, folder, acc)
+        }
+    }
+}
+
+fn reverse_dirs(xs: List[{ path: string, top: boolean }, mem(normal)], acc: List[{ path: string, top: boolean }, mem(normal)]) -> List[{ path: string, top: boolean }, mem(normal)] {
+    case xs of {
+        []: List[{ path: string, top: boolean }, mem(normal)] -> acc;
+        [h: { path: string, top: boolean }, t: List[{ path: string, top: boolean }, mem(normal)]] -> reverse_dirs(t, push_dir(h, acc))
+    }
+}
+
+// The folders among the items, in order, as paths under folder (ls -R descends into these;
+// symbolic links are not followed, and . and .. are left out), placed in front of rest.
+fn subdirs(xs: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)], folder: string, rest: List[{ path: string, top: boolean }, mem(normal)]) -> List[{ path: string, top: boolean }, mem(normal)] {
+    reverse_dirs(subdirs_from(xs, folder, no_dirs()), rest)
+}
+
+fn no_dirs() -> List[{ path: string, top: boolean }, mem(normal)] {
+    sequence proc[mem(normal)]
+        xs: List[{ path: string, top: boolean }, mem(normal)] <- empty[{ path: string, top: boolean }, mem(normal)]()
+    produces
+        pure xs
+    end
+}
+
+// ---- lines ----------------------------------------------------------------------------------
+
+fn push_str(s: string, xs: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        more: List[string, mem(normal)] <- prepend[string, mem(normal)](s, xs)
+    produces
+        pure more
+    end
+}
+
+fn no_strs() -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        xs: List[string, mem(normal)] <- empty[string, mem(normal)]()
+    produces
+        pure xs
+    end
+}
+
+fn reverse_strs(xs: List[string, mem(normal)], acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case xs of {
+        []: List[string, mem(normal)] -> acc;
+        [h: string, t: List[string, mem(normal)]] -> reverse_strs(t, push_str(h, acc))
+    }
+}
+
+// The mark ls -F adds: / folder, @ symbolic link, | fifo, = socket, * executable file.
+fn indicator(x: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, classify: boolean) -> string {
+    case classify of {
+        false -> "";
+        true -> case x.kind of {
+            :dir -> "/";
+            :symlink -> "@";
+            :fifo -> "|";
+            :socket -> "=";
+            :file -> case (x.mode / 64) % 2 == 1 or (x.mode / 8) % 2 == 1 or x.mode % 2 == 1 of {
+                true -> "*";
+                false -> ""
+            };
+            _: atom -> ""
+        }
+    }
+}
+
+fn shown_name(x: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, classify: boolean) -> string {
+    concat(x.name, indicator(x, classify))
+}
+
+fn size_text(x: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, human: boolean) -> string {
+    case human of {
+        true -> ls_text@human_size(x.size);
+        false -> ls_text@decimal(x.size)
+    }
+}
+
+fn max(a: int64, b: int64) -> int64 {
+    case a > b of { true -> a; false -> b }
+}
+
+// The widths of the right-aligned and left-aligned columns of ls -l.
+fn widths(xs: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)], human: boolean, w: { links: int64, user: int64, group: int64, size: int64 }) -> { links: int64, user: int64, group: int64, size: int64 } {
+    case xs of {
+        []: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)] -> w;
+        [h: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, t: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)]] -> widths(t, human, {
+            links: max(w.links, length_chars(ls_text@decimal(h.links))),
+            user: max(w.user, length_chars(h.user)),
+            group: max(w.group, length_chars(h.group)),
+            size: max(w.size, length_chars(size_text(h, human)))
+        })
+    }
+}
+
+fn long_line(x: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, o: { all: atom, format: atom, sort: atom, reverse: boolean, human: boolean, classify: boolean, dirs: boolean, recursive: boolean }, now: int64, w: { links: int64, user: int64, group: int64, size: int64 }) -> string {
+    name: string <- case x.kind == :symlink of {
+        true -> concat(concat(x.name, " -> "), x.target);
+        false -> shown_name(x, o.classify)
+    };
+    sequence proc[mem(normal), transport]
+        parts: List[string, mem(normal)] <- [
+            path_fs@mode_string(x.kind, x.mode), " ",
+            ls_text@pad_left(ls_text@decimal(x.links), w.links), " ",
+            ls_text@pad_right(x.user, w.user), " ",
+            ls_text@pad_right(x.group, w.group), " ",
+            ls_text@pad_left(size_text(x, o.human), w.size), " ",
+            ls_text@clock(x.mtime, x.zone, now), " ",
+            name
+        ];
+        out: string <- join_bytes(parts)
+    produces
+        pure out
+    end
+}
+
+fn long_from(xs: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)], o: { all: atom, format: atom, sort: atom, reverse: boolean, human: boolean, classify: boolean, dirs: boolean, recursive: boolean }, now: int64, w: { links: int64, user: int64, group: int64, size: int64 }, acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case xs of {
+        []: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)] -> reverse_strs(acc, no_strs());
+        [h: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, t: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)]] -> long_from(t, o, now, w, push_str(long_line(h, o, now, w), acc))
+    }
+}
+
+// The lines of ls -l for these items (no "total" line): mode, links, owner, group, size, date
+// and name, with "-> target" for a symbolic link. now is the current time, for the date column.
+fn long_lines(xs: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)], o: { all: atom, format: atom, sort: atom, reverse: boolean, human: boolean, classify: boolean, dirs: boolean, recursive: boolean }, now: int64) -> List[string, mem(normal)] {
+    w: { links: int64, user: int64, group: int64, size: int64 } <- widths(xs, o.human, { links: 0, user: 0, group: 0, size: 0 });
+    long_from(xs, o, now, w, no_strs())
+}
+
+fn names_from(xs: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)], classify: boolean, acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case xs of {
+        []: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)] -> reverse_strs(acc, no_strs());
+        [h: { name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, t: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)]] -> names_from(t, classify, push_str(shown_name(h, classify), acc))
+    }
+}
+
+// The names as ls prints them, one per line (ls -1), with -F's mark when classify is set.
+fn name_lines(xs: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)], classify: boolean) -> List[string, mem(normal)] {
+    names_from(xs, classify, no_strs())
+}
+
+// ---- columns --------------------------------------------------------------------------------
+
+fn count(xs: List[string, mem(normal)]) -> int64 {
+    case xs of {
+        []: List[string, mem(normal)] -> 0;
+        [_h: string, t: List[string, mem(normal)]] -> 1 + count(t)
+    }
+}
+
+fn drop(xs: List[string, mem(normal)], k: int64) -> List[string, mem(normal)] {
+    case k <= 0 of {
+        true -> xs;
+        false -> case xs of {
+            []: List[string, mem(normal)] -> xs;
+            [_h: string, t: List[string, mem(normal)]] -> drop(t, k - 1)
+        }
+    }
+}
+
+// The widest of the first k names, and the names after them.
+fn chunk(xs: List[string, mem(normal)], k: int64, widest: int64) -> { widest: int64, rest: List[string, mem(normal)] } {
+    case k <= 0 of {
+        true -> { widest: widest, rest: xs };
+        false -> case xs of {
+            []: List[string, mem(normal)] -> { widest: widest, rest: xs };
+            [h: string, t: List[string, mem(normal)]] -> chunk(t, k - 1, max(widest, length_chars(h)))
+        }
+    }
+}
+
+// The width of each column when the names fill columns of rows names, top to bottom.
+fn column_widths(xs: List[string, mem(normal)], rows: int64, acc: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
+    case xs of {
+        []: List[string, mem(normal)] -> reverse_ints(acc, no_ints());
+        [_h: string, _t: List[string, mem(normal)]] -> {
+            c: { widest: int64, rest: List[string, mem(normal)] } <- chunk(xs, rows, 0);
+            column_widths(c.rest, rows, push_int(c.widest, acc))
+        }
+    }
+}
+
+fn line_width(ws: List[int64, mem(normal)]) -> int64 {
+    case ws of {
+        []: List[int64, mem(normal)] -> 0;
+        [h: int64, t: List[int64, mem(normal)]] -> case t of {
+            []: List[int64, mem(normal)] -> h;
+            [_n: int64, _r: List[int64, mem(normal)]] -> h + 2 + line_width(t)
+        }
+    }
+}
+
+// The fewest rows whose columns fit in width, trying rows = ceil(n / cols) for cols from the
+// most that could fit down to one.
+fn rows_for(xs: List[string, mem(normal)], n: int64, cols: int64, width: int64) -> int64 {
+    rows: int64 <- (n + cols - 1) / cols;
+    case cols <= 1 of {
+        true -> n;
+        false -> case line_width(column_widths(xs, rows, no_ints())) <= width of {
+            true -> rows;
+            false -> rows_for(xs, n, cols - 1, width)
+        }
+    }
+}
+
+// One row: the names from xs, each rows apart, padded to their column's width plus two spaces
+// (except the last on the line).
+fn row_cells(xs: List[string, mem(normal)], ws: List[int64, mem(normal)], rows: int64, acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case xs of {
+        []: List[string, mem(normal)] -> acc;
+        [h: string, _t: List[string, mem(normal)]] -> case ws of {
+            []: List[int64, mem(normal)] -> acc;
+            [w: int64, wt: List[int64, mem(normal)]] -> {
+                next: List[string, mem(normal)] <- drop(xs, rows);
+                last: boolean <- case next of {
+                    []: List[string, mem(normal)] -> true;
+                    [_n: string, _r: List[string, mem(normal)]] -> case wt of { []: List[int64, mem(normal)] -> true; [_v: int64, _u: List[int64, mem(normal)]] -> false }
+                };
+                cell: string <- case last of {
+                    true -> h;
+                    false -> ls_text@pad_right(h, w + 2)
+                };
+                row_cells(next, wt, rows, push_str(cell, acc))
+            }
+        }
+    }
+}
+
+fn join(cells: List[string, mem(normal)]) -> string {
+    sequence proc[mem(normal), transport]
+        out: string <- join_bytes(cells)
+    produces
+        pure out
+    end
+}
+
+fn rows_from(xs: List[string, mem(normal)], ws: List[int64, mem(normal)], rows: int64, r: int64, acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case r >= rows of {
+        true -> reverse_strs(acc, no_strs());
+        false -> {
+            cells: List[string, mem(normal)] <- reverse_strs(row_cells(drop(xs, r), ws, rows, no_strs()), no_strs());
+            rows_from(xs, ws, rows, r + 1, push_str(join(cells), acc))
+        }
+    }
+}
+
+// The names in columns, filled top to bottom and then left to right, as ls lays them out on a
+// terminal: as many columns as fit in width, two spaces between columns, each as wide as its
+// longest name.
+fn column_lines(xs: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, user: string, group: string, mtime: int64, zone: int64, blocks: int64, target: string }, mem(normal)], classify: boolean, width: int64) -> List[string, mem(normal)] {
+    names: List[string, mem(normal)] <- name_lines(xs, classify);
+    n: int64 <- count(names);
+    case n == 0 of {
+        true -> names;
+        false -> {
+            most: int64 <- max(1, width / 3);
+            cols: int64 <- case most < n of { true -> most; false -> n };
+            rows: int64 <- rows_for(names, n, cols, width);
+            rows_from(names, column_widths(names, rows, no_ints()), rows, 0, no_strs())
+        }
+    }
+}

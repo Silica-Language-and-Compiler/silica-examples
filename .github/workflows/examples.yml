@@ -1,9 +1,10 @@
 # Builds, runs and checks every example on each pull request, with the latest silica CLI and
 # the latest released Silica compiler, on each platform a compiler is released for.
 #
-# Examples are found, not listed: any top-level folder holding a .silica file is one, so adding
-# an example needs no change here. See .github/scripts/run-examples.sh for what "works" means
-# and how an example's own ci.sh adds setup or checks.
+# Examples are found, not listed: a top-level folder holding a .silica file is one, and so is
+# such a folder one level down in a folder that groups examples (unix/ls), so adding an example
+# needs no change here. See .github/scripts/run-examples.sh for what "works" means and how an
+# example's own ci-setup.sh and ci.sh add setup or checks.
 name: Examples
 
 on:

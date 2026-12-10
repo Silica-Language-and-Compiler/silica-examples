@@ -18,6 +18,7 @@ Small, runnable programs written in [Silica](https://github.com/Silica-Language-
 | [`route-planner`](route-planner/) | Dijkstra shortest paths and Prim's minimum spanning tree over a European road network, using the standard library's weighted graph and Brodal–Okasaki priority queue |
 | [`sensor-telemetry`](sensor-telemetry/) | Timer-driven sensor actors send `wire_etf`-encoded readings over the `(:udp)` carrier to a collector that prints a live min/max/mean dashboard |
 | [`parallel-wordcount`](parallel-wordcount/) | Map-reduce word count: one mapper actor pinned to each CPU core, merged by a reducer into totals and a top-10 list |
+| [`unix/ls`](unix/ls/) | `ls` rewritten from scratch: `-l`, `-a`, `-R`, `-t`, `-S`, `-h`, `-F` and terminal-width columns, reading the file system through the `path` extension's FFI worker, with an actor that runs one request at a time |
 | [`glass-mine`](glass-mine/) | A choose-your-own-adventure played from the keyboard: standard input through the `(:serial) (:stdin)` carrier, put back into lines with `wireframe`'s `:lines` framing (needs a compiler from `compiler-84b6e087` on; see its README) |
 | [`tempus-viewer`](tempus-viewer/) | A larger project: a macOS viewer for TEMPUS networks, a SwiftUI app around a Silica core of supervised actors, with a local test network of Silica nodes built on BEES. Built with its own scripts, not the `silica` CLI, and needs [project-bees](https://github.com/Silica-Language-and-Compiler/project-bees) beside this repository; see its [RUNNING.md](tempus-viewer/RUNNING.md) |
 
@@ -94,16 +95,25 @@ $ silica sildat read-log-file/app.log read-log-file/__ignore__app.sildat --capac
 $ silica run read-log-file
 ```
 
+`unix/ls` uses the [`path` extension](https://github.com/Silica-Language-and-Compiler/extension-path), so install it first. Arguments after `--` go to the program:
+
+```console
+$ bash unix/ls/ci-setup.sh
+$ silica run unix/ls -- -lah unix
+```
+
 `local-persistence` creates its own log file on the first run, so there is nothing to convert. Run it a few times to watch the log grow, and delete `local-persistence/__ignore__journal.sildat` to start over.
 
 See [`simple-web-server/README.md`](simple-web-server/README.md) for how the web server works.
 
 ## Adding an example
 
-Each pull request builds, runs and checks every example on macOS (Apple Silicon), Linux on AArch64 and Linux on x86-64. It uses the latest `silica` CLI and the latest released compiler ([`.github/workflows/examples.yml`](.github/workflows/examples.yml)). Any top-level folder with a `.silica` file in it counts as an example, so a new one is picked up without changing the workflow. An example passes when:
+Each pull request builds, runs and checks every example on macOS (Apple Silicon), Linux on AArch64 and Linux on x86-64. It uses the latest `silica` CLI and the latest released compiler ([`.github/workflows/examples.yml`](.github/workflows/examples.yml)). Any top-level folder with a `.silica` file directly in it counts as an example, and so does any folder with one directly in it inside a top-level folder that groups examples, such as `unix/ls`. A new one is picked up without changing the workflow. An example passes when:
 
 1. `silica build <folder>` succeeds, and
 2. `silica run <folder>` exits with status 0 or 2 (`:ok`) within 3 minutes.
+
+If the build needs something first, such as an extension installed with `silica install` into the example's `ext/` folder, add a `ci-setup.sh`. It runs before step 1, with `bash` from the repository root, and it must exit 0. `ext/` folders are not committed. See [`unix/ls/ci-setup.sh`](unix/ls/ci-setup.sh).
 
 If an example needs setup first, never exits on its own (like a server), or prints output worth checking, add a `ci.sh` to its folder. It then runs in place of step 2, with `bash` from the repository root, and it must exit 0. Anything it leaves running is stopped afterwards. See [`read-log-file/ci.sh`](read-log-file/ci.sh) and [`simple-web-server/ci.sh`](simple-web-server/ci.sh) for examples.
 
@@ -112,6 +122,7 @@ To run the same checks locally, from the repository root:
 ```console
 $ .github/scripts/run-examples.sh                 # every example
 $ .github/scripts/run-examples.sh hello-world     # just this one
+$ .github/scripts/run-examples.sh unix/ls         # a grouped example
 ```
 
 ## Learn more

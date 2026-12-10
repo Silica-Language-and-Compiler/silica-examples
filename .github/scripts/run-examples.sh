@@ -2,11 +2,15 @@
 # Builds and runs every example in this repository and checks that each one works.
 #
 #   .github/scripts/run-examples.sh                      every example
-#   .github/scripts/run-examples.sh hello-world shapes   only these
+#   .github/scripts/run-examples.sh hello-world unix/ls  only these
 #
-# An example is any top-level folder that holds a .silica file, so a new example is picked up
-# without changing this script or the workflow. For each example:
+# An example is a folder with a .silica file directly in it: a top-level folder, or a folder
+# one level down in a top-level folder that groups examples (unix/ls), so a new example is
+# picked up without changing this script or the workflow. For each example:
 #
+#   0. If the folder has a ci-setup.sh, it runs first, with bash from the repository root, and
+#      must exit 0. Add one when the build needs something first, such as an extension
+#      installed with `silica install` into the example's ext/ folder.
 #   1. `silica build <example>` must succeed.
 #   2. If the folder has a ci.sh, it runs with bash from the repository root and must exit 0.
 #      Add one when the example needs setup first, never exits on its own (a server), or prints
@@ -38,8 +42,9 @@ on_github=0
 logs="$(mktemp -d "${TMPDIR:-/tmp}/silica-examples.XXXXXX")"
 trap 'rm -rf "$logs"' EXIT
 
+# A folder with a .silica file directly in it.
 is_example() {
-  [ -d "$1" ] && [ -n "$(find "$1" -name '*.silica' -not -path '*/.silica-build/*' -print -quit)" ]
+  [ -d "$1" ] && [ -n "$(find "$1" -mindepth 1 -maxdepth 1 -name '*.silica' -print -quit)" ]
 }
 
 examples=()
@@ -52,7 +57,14 @@ if [ $# -gt 0 ]; then
 else
   for dir in */; do
     dir="${dir%/}"
-    is_example "$dir" && examples+=("$dir")
+    if is_example "$dir"; then
+      examples+=("$dir")
+    else
+      for sub in "$dir"/*/; do
+        sub="${sub%/}"
+        is_example "$sub" && examples+=("$sub")
+      done
+    fi
   done
 fi
 [ ${#examples[@]} -gt 0 ] || { echo "error: no examples found in $root" >&2; exit 1; }
@@ -93,15 +105,28 @@ summary_rows=""
 failures=()
 
 for example in "${examples[@]}"; do
-  log="$logs/$example.log"
+  log="$logs/$(printf '%s' "$example" | tr '/' '_').log"
   : > "$log"
   start=$SECONDS
   result="" detail=""
 
   printf '\n===== %s =====\n' "$example" >> "$log"
-  printf '$ silica build %s\n' "$example" >> "$log"
-  run_limited "$BUILD_TIMEOUT" "$log" silica build "$example"
+  RUN_STATUS=0 RUN_TIMED_OUT=0
+  if [ -f "$example/ci-setup.sh" ]; then
+    printf '$ bash %s/ci-setup.sh\n' "$example" >> "$log"
+    run_limited "$RUN_TIMEOUT" "$log" env SILICA_EXAMPLE="$example" bash "$example/ci-setup.sh"
+  fi
   if [ "$RUN_TIMED_OUT" = 1 ]; then
+    result=fail detail="ci-setup.sh timed out after ${RUN_TIMEOUT}s"
+  elif [ "$RUN_STATUS" != 0 ]; then
+    result=fail detail="ci-setup.sh failed (exit $RUN_STATUS)"
+  else
+    printf '$ silica build %s\n' "$example" >> "$log"
+    run_limited "$BUILD_TIMEOUT" "$log" silica build "$example"
+  fi
+  if [ -n "$result" ]; then
+    :
+  elif [ "$RUN_TIMED_OUT" = 1 ]; then
     result=fail detail="build timed out after ${BUILD_TIMEOUT}s"
   elif [ "$RUN_STATUS" != 0 ]; then
     result=fail detail="build failed (exit $RUN_STATUS)"
