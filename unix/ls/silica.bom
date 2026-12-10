@@ -8,5 +8,5 @@
 #   name = "https://.../x.zip"    a zip file, by URL or by path
 
 [dependencies]
-path = "v0.2.0"
-io = "v0.1.0"
+path = "v0.3.2"
+io = "v0.1.2"
