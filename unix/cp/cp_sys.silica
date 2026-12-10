@@ -1,0 +1,226 @@
+// cp_sys: what cp asks of the system, as plain functions that return their answer.
+//
+// The answers come from the FFI workers of four extensions: fs (changing files), path (looking
+// at them), process (the umask, say) and io (the user's answer to -i). A worker answers by
+// message, later. exchange/7 hides that: it has the actor :cp_desk send the request, and calls
+// the actor :cp_box until the answer is there (dangerous_cp.silica starts these actors). So
+// the rest of cp reads from top to bottom, and no step has to be a message handler.
+//
+// An answer is a string: "o" and the result, or, for a failure, a letter, the errno's name, a
+// space and the reason in words, as in "eENOENT No such file or directory".
+module cp_sys;
+
+use fs;
+use io;
+use path_fs;
+use process;
+use cp_text;
+
+export change/5;
+export change2/4;
+export copy_bytes/4;
+export read_link/1;
+export writable/1;
+export ask/1;
+export umask/0;
+export user/0;
+export variable/1;
+export ok/1;
+export code/1;
+export why/1;
+export info/2;
+export listing/1;
+
+fn post(who: atom, op: atom, a: int64, b: int64, c: int64, text: string, text2: string) -> int64 {
+    sequence proc[concurrency]
+        r: int64 <- call_registered(:cp_desk, (who, op, a, b, c, text, text2) impl ActorMessage {})
+    produces
+        pure r
+    end
+}
+
+fn take() -> string {
+    sequence proc[concurrency]
+        r: string <- call_registered(:cp_box, (:take, "") impl ActorMessage {})
+    produces
+        pure r
+    end
+}
+
+fn nap(ms: int64) -> int64 {
+    sequence proc[concurrency]
+        r: int64 <- call_registered(:cp_nap, ms impl ActorMessage {})
+    produces
+        pure r
+    end
+}
+
+// Most answers come in microseconds, so it looks often at first. For the rest, the copy of a
+// large file say, it naps between looks.
+fn wait_for(looks: int64) -> string {
+    answer: string <- take();
+    case answer == "" of {
+        false -> answer;
+        true -> {
+            _: int64 <- case looks > 500 of { true -> nap(case looks > 520 of { true -> 20; false -> 1 }); false -> 0 };
+            wait_for(looks + 1)
+        }
+    }
+}
+
+// The reply of the worker of extension who (:fs, :path, :process or :io; :fs2 is fs, for an
+// op on two paths). Only one request is ever under way, so the reply is this one's.
+fn exchange(who: atom, op: atom, a: int64, b: int64, c: int64, text: string, text2: string) -> string {
+    _: int64 <- post(who, op, a, b, c, text, text2);
+    wait_for(0)
+}
+
+// ---- answers --------------------------------------------------------------------------------
+
+fn failure(letter: string, name: string, reason: string) -> string {
+    concat(letter, cp_text@join3(name, " ", reason))
+}
+
+fn ok(answer: string) -> boolean {
+    starts_with(answer, "o")
+}
+
+fn space(s: string, i: int64) -> int64 {
+    case i >= length_bytes(s) of {
+        true -> i;
+        false -> case cp_text@at(s, i) == 32 of { true -> i; false -> space(s, i + 1) }
+    }
+}
+
+// The name of a failure's errno: "ENOENT" and so on.
+fn code(answer: string) -> string {
+    cp_text@slice(answer, 1, space(answer, 0))
+}
+
+// A failure's reason in words.
+fn why(answer: string) -> string {
+    n: int64 <- length_bytes(answer);
+    i: int64 <- space(answer, 0) + 1;
+    case i >= n of { true -> "Unknown error"; false -> cp_text@slice(answer, i, n) }
+}
+
+// ---- changing files -------------------------------------------------------------------------
+
+fn fs_answer(reply: string) -> string {
+    r: { id: int64, op: atom, ok: boolean, value: int64, error_code: int64, error_name: string, error_text: string, body: string } <- fs@decode(reply);
+    case r.ok of {
+        true -> "o";
+        false -> failure(case fs@failed_step(r.body) of { :open -> "r"; :create -> "w"; :read -> "R"; :write -> "W"; _: atom -> "e" }, r.error_name, r.error_text)
+    }
+}
+
+// Extension fs's operation op, on one path.
+fn change(op: atom, a: int64, b: int64, c: int64, path: string) -> string {
+    fs_answer(exchange(:fs, op, a, b, c, path, ""))
+}
+
+// The same on two paths.
+fn change2(op: atom, a: int64, from: string, to: string) -> string {
+    fs_answer(exchange(:fs2, op, a, 0, 0, from, to))
+}
+
+// Copies the bytes of file from to file to, flags being fs's copy flags and 1 to make to, with
+// the mode. A failure's letter tells where: r opening from, w opening to, R reading, W writing.
+fn copy_bytes(from: string, to: string, flags: int64, mode: int64) -> string {
+    source: string <- true_name(from);
+    fs_answer(case flags % 2 == 1 of {
+        true -> exchange(:fs2, :copy_new, flags - 1, mode, 0, source, to);
+        false -> exchange(:fs2, :copy_over, flags, 0, 0, source, to)
+    })
+}
+
+// ---- looking at files -----------------------------------------------------------------------
+
+// Extension io moves standard input to another descriptor: /dev/stdin is now that one.
+fn true_name(path: string) -> string {
+    case io@is_stdin_name(path) of {
+        false -> path;
+        true -> {
+            r: { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string } <- io@decode(exchange(:io, :stdin, 0, 0, 0, "", ""));
+            case r.ok of { true -> io@fd_path(r.value); false -> path }
+        }
+    }
+}
+
+// The body of a reply from path, as an answer.
+fn path_answer(reply: string) -> string {
+    r: { id: int64, op: atom, ok: boolean, error_code: int64, error_text: string, value: int64, body: string } <- path_fs@decode(reply);
+    case r.ok of {
+        true -> concat("o", r.body);
+        false -> failure("e", "OTHER", r.error_text)
+    }
+}
+
+// The names in the folder path, for cp_text@names.
+fn listing(path: string) -> string {
+    path_answer(exchange(:path, :list, 0, 0, 0, path, ""))
+}
+
+fn read_link(path: string) -> string {
+    answer: string <- path_answer(exchange(:path, :read_link, 0, 0, 0, path, ""));
+    case ok(answer) of {
+        true -> concat("o", path_fs@text(cp_text@slice(answer, 1, length_bytes(answer))));
+        false -> answer
+    }
+}
+
+fn writable(path: string) -> boolean {
+    r: { id: int64, op: atom, ok: boolean, error_code: int64, error_text: string, value: int64, body: string } <- path_fs@decode(exchange(:path, :writable, 0, 0, 0, path, ""));
+    r.ok and r.value == 1
+}
+
+fn kind(k: atom) -> atom {
+    case k of {
+        :dir -> :folder;
+        :symlink -> :link;
+        :char_device -> :char;
+        :block_device -> :block;
+        _: atom -> k
+    }
+}
+
+// What path is (after following it, when follow and it is a symbolic link). When ok is false,
+// code and why say why not.
+fn info(path: string, follow: boolean) -> { ok: boolean, code: string, why: string, kind: atom, mode: int64, size: int64, dev: int64, ino: int64, links: int64, uid: int64, gid: int64, atime: int64, mtime: int64, rdev: int64, blocks: int64 } {
+    op: atom <- case follow of { true -> :stat_follow; false -> :stat };
+    r: { id: int64, op: atom, ok: boolean, error_code: int64, error_text: string, value: int64, body: string } <- path_fs@decode(exchange(:path, op, 0, 0, 0, true_name(path), ""));
+    case r.ok of {
+        false -> { ok: false, code: path_fs@error_name(r.body), why: r.error_text, kind: :unknown, mode: 0, size: 0, dev: 0, ino: 0, links: 0, uid: 0, gid: 0, atime: 0, mtime: 0, rdev: 0, blocks: 0 };
+        true -> {
+            s: { name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, dev: int64, ino: int64, identity: string, rdev: int64, modified_ns: int64, accessed_ns: int64, changed_ns: int64, blocks: int64, error: string } <- path_fs@stat(r.body);
+            k: atom <- kind(s.kind);
+            { ok: true, code: "", why: "", kind: k, mode: s.mode, size: s.size, dev: s.dev, ino: s.ino, links: s.links, uid: s.uid, gid: s.gid, atime: s.accessed_ns, mtime: s.modified_ns, rdev: s.rdev, blocks: s.blocks }
+        }
+    }
+}
+
+// ---- the user and the process ---------------------------------------------------------------
+
+// Asks on standard error; the line typed, or "".
+fn ask(question: string) -> string {
+    r: { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string } <- io@decode(exchange(:io, :ask, 0, 0, 0, question, ""));
+    case r.ok of { true -> io@text(r.body); false -> "" }
+}
+
+fn about(op: atom, name: string) -> { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string } {
+    process@decode(exchange(:process, op, 0, 0, 0, name, ""))
+}
+
+fn umask() -> int64 {
+    about(:umask, "").value
+}
+
+// The effective user.
+fn user() -> int64 {
+    about(:ids, "").value
+}
+
+// An environment variable, or "".
+fn variable(name: string) -> string {
+    process@var(about(:env, name).body, 0).value
+}

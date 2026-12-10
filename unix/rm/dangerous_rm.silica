@@ -1,0 +1,612 @@
+// rm: remove files and folders, in Silica.
+//
+//   silica run unix/rm -- [-dfiIrv] file ...
+//
+// It does what GNU rm does, option for option; see README.md.
+//
+// Silica has no built-ins for files, so two extensions' FFI workers make the system calls:
+// extension-fs walks the folders, and extension-io asks the questions. The remover actor below
+// casts one request at a time, to one worker or the other, and goes on when the answer comes
+// back as a (:fs_reply, raw) or (:io_reply, raw) message. So nothing is removed while a question
+// is unanswered, and no request is left behind when the program ends.
+//
+// The remover walks each operand's tree depth first. The fs worker keeps the folders being
+// walked open and looks every name up in the innermost one, so the remover's stack of folders
+// and the worker's always match: :walk_enter pushes, :walk_leave pops.
+//
+// What the remover waits for is its phase:
+//
+//   :stdin    what standard input is      :start    the walk, begun
+//   :once     the answer to -I's question
+//   :operand  an operand's entry          :parent   the entry of "operand/.."
+//   :enter    a folder, opened            :descend  the answer to "descend into directory?"
+//   :batch    a folder's next entries     :remove   the answer to "remove file?"
+//   :removed  the current entry, removed
+//   :left     a folder, left, that is now the current entry, to be removed
+//   :skipped  a folder, left, that is not to be removed
+//
+// Exit status: 0 when everything was removed (or the user declined, or it was missing and -f
+// was given), else 1.
+module dangerous_rm;
+
+use dangerous_fs;
+use dangerous_io;
+use fs;
+use io;
+use rm_options;
+use rm_reply;
+use rm_rules;
+
+// ---- output ---------------------------------------------------------------------------------
+
+fn say(s: string) -> atom {
+    sequence proc[device_io]
+        o: atom <- println(s)
+    produces
+        pure o
+    end
+}
+
+fn err(s: string) -> atom {
+    sequence proc[device_io]
+        o: atom <- println_stderr(s)
+    produces
+        pure o
+    end
+}
+
+fn warn(s: string) -> atom {
+    err(concat("rm: ", s))
+}
+
+// "<before>'<path>'<after>"
+fn about(before: string, path: string, after: string) -> string {
+    concat(concat(concat(before, "'"), path), concat("'", after))
+}
+
+fn cannot(path: string, why: string) -> atom {
+    warn(about("cannot remove ", path, concat(": ", why)))
+}
+
+fn help() -> int64 {
+    _a: atom <- say("Usage: rm [OPTION]... [FILE]...");
+    _b: atom <- say("Remove (unlink) the FILE(s).");
+    _c: atom <- say("");
+    _d: atom <- say("  -f, --force           ignore nonexistent files and arguments, never prompt");
+    _e: atom <- say("  -i                    prompt before every removal");
+    _f: atom <- say("  -I                    prompt once before removing more than three files, or");
+    _g: atom <- say("                          when removing recursively");
+    _h: atom <- say("      --interactive[=WHEN]  prompt according to WHEN: never, once (-I), or");
+    _i: atom <- say("                          always (-i); without WHEN, prompt always");
+    _j: atom <- say("      --one-file-system  when removing recursively, skip any directory that is");
+    _k: atom <- say("                          on a different file system from its argument");
+    _l: atom <- say("      --no-preserve-root  do not treat '/' specially");
+    _m: atom <- say("      --preserve-root[=all]  do not remove '/' (default); with 'all', reject any");
+    _n: atom <- say("                          argument on a separate device from its parent");
+    _o: atom <- say("  -r, -R, --recursive   remove directories and their contents recursively");
+    _p: atom <- say("  -d, --dir             remove empty directories");
+    _q: atom <- say("  -v, --verbose         explain what is being done");
+    _r: atom <- say("      --help            display this help and exit");
+    _s: atom <- say("      --version         output version information and exit");
+    _t: atom <- say("");
+    _u: atom <- say("By default, rm does not remove directories.");
+    _v: atom <- say("To remove a file whose name starts with '-', use: rm -- -foo, or rm ./-foo");
+    0
+}
+
+// ---- the remover's state --------------------------------------------------------------------
+//
+//   o       the options           tty   whether standard input is a terminal
+//   root    the identity of "/"   todo  the operands left
+//   stack   the folders being walked, the innermost first: each one's own entry, the entries
+//           of it read and not handled yet, and whether something in it stays (dirty), so
+//           that it stays too
+//   cur     the entry being handled; top is whether it is an operand
+//   why     why cur, a folder, could not be read, or ""
+//   status  the exit status so far
+
+fn mk(o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64) -> { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 } {
+    { o: o, sys: sys, todo: todo, stack: stack, cur: cur, status: status }
+}
+
+fn in_phase(st: { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 }, phase: atom) -> { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 } {
+    mk(st.o, st.sys, st.todo, st.stack, { phase: phase, e: st.cur.e, top: st.cur.top, why: st.cur.why }, st.status)
+}
+
+fn with_cur(st: { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 }, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean) -> { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 } {
+    mk(st.o, st.sys, st.todo, st.stack, { phase: st.cur.phase, e: e, top: top, why: "" }, st.status)
+}
+
+fn with_why(st: { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 }, why: string) -> { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 } {
+    mk(st.o, st.sys, st.todo, st.stack, { phase: st.cur.phase, e: st.cur.e, top: st.cur.top, why: why }, st.status)
+}
+
+fn with_stack(st: { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 }, stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)]) -> { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 } {
+    mk(st.o, st.sys, st.todo, stack, st.cur, st.status)
+}
+
+fn no_frames() -> List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)] {
+    sequence proc[mem(normal)]
+        xs: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)] <- empty[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)]()
+    produces
+        pure xs
+    end
+}
+
+fn push_frame(f: { e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)]) -> List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)] {
+    sequence proc[mem(normal)]
+        more: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)] <- prepend[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)](f, stack)
+    produces
+        pure more
+    end
+}
+
+// The current entry stays, so the folder it is in stays.
+fn kept(st: { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 }) -> { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 } {
+    case st.stack of {
+        []: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)] -> st;
+        [f: { e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, t: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)]] -> with_stack(st, push_frame({ e: f.e, top: f.top, dev: f.dev, kids: f.kids, dirty: true }, t))
+    }
+}
+
+// The same, because of an error.
+fn failed(st: { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 }) -> { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 } {
+    k: { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 } <- kept(st);
+    mk(k.o, k.sys, k.todo, k.stack, k.cur, 1)
+}
+
+// ---- requests -------------------------------------------------------------------------------
+
+fn ask(op: atom, me: actor_ref, a: int64, path: string) -> boolean {
+    case op == :ask or op == :stdin of {
+        true -> io@request(op, me, 0, 0, 0, path);
+        false -> fs@request(op, me, 0, a, 0, 0, path)
+    }
+}
+
+fn request(st: { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 }, me: actor_ref, op: atom, a: int64, path: string, phase: atom) -> { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 } {
+    _: boolean <- ask(op, me, a, path);
+    in_phase(st, phase)
+}
+
+// 1 when the worker should say which entries are write-protected.
+fn access(st: { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 }) -> int64 {
+    case rm_rules@asks(st.o, true, st.sys.tty) of { true -> 1; false -> 0 }
+}
+
+fn finish(st: { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 }, status: int64) -> { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 } {
+    sequence proc[concurrency]
+        _: boolean <- cast_exit(status)
+    produces
+        pure in_phase(st, :done)
+    end
+}
+
+// ---- going on -------------------------------------------------------------------------------
+
+// Goes on to the next entry of the innermost folder, or the next operand.
+fn advance(st: { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 }, me: actor_ref) -> { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 } {
+    case st.stack of {
+        []: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)] -> next_operand(st, me);
+        [f: { e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, t: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)]] -> next_entry(st, me, f, t)
+    }
+}
+
+fn next_operand(st: { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 }, me: actor_ref) -> { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 } {
+    case st.todo of {
+        []: List[string, mem(normal)] -> finish(st, st.status);
+        [path: string, _t: List[string, mem(normal)]] -> request(st, me, :walk_stat, access(st), rm_rules@stripped(path), :operand)
+    }
+}
+
+fn next_entry(st: { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 }, me: actor_ref, f: { e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, outer: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)]) -> { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 } {
+    case f.kids of {
+        []: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)] -> request(st, me, :walk_batch, access(st), "", :batch);
+        [e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, more: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)]] -> {
+            rest: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)] <- push_frame({ e: f.e, top: f.top, dev: f.dev, kids: more, dirty: f.dirty }, outer);
+            handle(with_cur(with_stack(st, rest), e, false), me, e, f.dev)
+        }
+    }
+}
+
+// An entry that could not be looked at, removed or entered. Under -f a missing one is fine.
+fn give_up(st: { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 }, me: actor_ref, letter: string, why: string) -> { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 } {
+    case st.o.force and (letter == "n" or letter == "t") of {
+        true -> advance(st, me);
+        false -> refuse(st, me, why)
+    }
+}
+
+fn refuse(st: { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 }, me: actor_ref, why: string) -> { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 } {
+    _: atom <- cannot(st.cur.e.path, why);
+    advance(failed(st), me)
+}
+
+// Leaves the folder just entered, which is not to be removed.
+fn leave(st: { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 }, me: actor_ref) -> { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 } {
+    request(st, me, :walk_leave, 0, "", :skipped)
+}
+
+// ---- removing the current entry -------------------------------------------------------------
+
+fn write_protected(yes: boolean) -> string {
+    case yes of { true -> "write-protected "; false -> "" }
+}
+
+// Removes the current entry, after asking if need be.
+fn remove(st: { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 }, me: actor_ref) -> { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 } {
+    e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean } <- st.cur.e;
+    case rm_rules@asks(st.o, e.locked, st.sys.tty) of {
+        false -> remove_now(st, me);
+        true -> request(st, me, :ask, 0, rm_rules@question(concat(concat("remove ", write_protected(e.locked)), e.what), e.path), :remove)
+    }
+}
+
+fn remove_now(st: { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 }, me: actor_ref) -> { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 } {
+    folder: int64 <- case st.cur.e.kind == :folder of { true -> 1; false -> 0 };
+    request(st, me, :walk_remove, folder, st.cur.e.name, :removed)
+}
+
+fn on_removed(st: { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 }, me: actor_ref, letter: string, why: string) -> { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 } {
+    e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean } <- st.cur.e;
+    case letter == "k" of {
+        true -> {
+            _: atom <- case st.o.verbose of {
+                true -> say(case e.kind == :folder of { true -> about("removed directory ", e.path, ""); false -> about("removed ", e.path, "") });
+                false -> :ok
+            };
+            advance(st, me)
+        };
+        false -> case letter == "y" and not (st.cur.why == "") of {
+            true -> refuse(st, me, st.cur.why);
+            false -> give_up(st, me, letter, why)
+        }
+    }
+}
+
+// ---- an entry of a folder -------------------------------------------------------------------
+
+// The entry e of a folder on the device dev (the operand's, for --one-file-system).
+fn handle(st: { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 }, me: actor_ref, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, dev: string) -> { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 } {
+    case e.kind of {
+        :error -> give_up(st, me, e.what, e.dev);
+        :folder -> case st.o.one_system and not (e.dev == dev) of {
+            true -> {
+                _: atom <- warn(about("skipping ", e.path, ", since it's on a different device"));
+                advance(failed(st), me)
+            };
+            false -> case st.o.keep_root and e.id == st.sys.root of {
+                true -> refuse_root(st, me);
+                false -> request(st, me, :walk_enter, 0, e.name, :enter)
+            }
+        };
+        _: atom -> remove(st, me)
+    }
+}
+
+// ---- operands -------------------------------------------------------------------------------
+
+fn refuse_root(st: { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 }, me: actor_ref) -> { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 } {
+    path: string <- st.cur.e.path;
+    _d: atom <- warn(about("it is dangerous to operate recursively on ", path, case path == "/" of { true -> ""; false -> " (same as '/')" }));
+    _u: atom <- warn("use --no-preserve-root to override this failsafe");
+    advance(failed(st), me)
+}
+
+// st with the first operand taken off the list, as the current entry (blank when it could not
+// be looked at).
+fn take_operand(st: { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 }, answer: List[string, mem(normal)]) -> { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 } {
+    case st.todo of {
+        []: List[string, mem(normal)] -> st;
+        [path: string, t: List[string, mem(normal)]] -> {
+            found: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean } <- rm_reply@one_entry(answer, path);
+            e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean } <- { name: rm_rules@stripped(path), path: path, kind: found.kind, what: found.what, dev: found.dev, id: found.id, locked: found.locked };
+            with_cur(mk(st.o, st.sys, t, st.stack, st.cur, st.status), e, true)
+        }
+    }
+}
+
+fn on_operand(before: { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 }, me: actor_ref, letter: string, answer: List[string, mem(normal)]) -> { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 } {
+    st: { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 } <- take_operand(before, answer);
+    e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean } <- st.cur.e;
+    case letter == "k" of {
+        false -> give_up(st, me, letter, rm_reply@nth(answer, 1));
+        true -> case rm_rules@operand(st.o, e.path, e.kind, e.id, st.sys.root) of {
+            :remove -> remove(st, me);
+            :enter -> request(st, me, :walk_enter, 0, e.name, :enter);
+            :parent -> request(st, me, :walk_stat, 0, concat(e.name, "/.."), :parent);
+            :is_folder -> refuse(st, me, "Is a directory");
+            :linked -> refuse(st, me, "Not a directory");
+            :not_folder -> give_up(st, me, "t", "Not a directory");
+            :dots -> {
+                _: atom <- warn(about("refusing to remove '.' or '..' directory: skipping ", e.path, ""));
+                advance(failed(st), me)
+            };
+            _: atom -> refuse_root(st, me)
+        }
+    }
+}
+
+// With --preserve-root=all, an operand must be on its parent's device.
+fn on_parent(st: { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 }, me: actor_ref, letter: string, answer: List[string, mem(normal)]) -> { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 } {
+    e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean } <- st.cur.e;
+    case letter == "k" of {
+        false -> {
+            _: atom <- warn(about("failed to stat ", rm_reply@join(e.path, ".."), about(": skipping ", e.path, "")));
+            advance(failed(st), me)
+        };
+        true -> {
+            parent: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean } <- rm_reply@one_entry(answer, "");
+            case parent.dev == e.dev of {
+                true -> request(st, me, :walk_enter, 0, e.name, :enter);
+                false -> {
+                    _s: atom <- warn(about("skipping ", e.path, ", since it's on a different device"));
+                    _a: atom <- warn("and --preserve-root=all is in effect");
+                    advance(failed(st), me)
+                }
+            }
+        }
+    }
+}
+
+// ---- folders --------------------------------------------------------------------------------
+
+// The device of the operand being walked, which the folder e becomes part of.
+fn walk_device(st: { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 }, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }) -> string {
+    case st.stack of {
+        []: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)] -> e.dev;
+        [f: { e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, _t: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)]] -> f.dev
+    }
+}
+
+fn no_kids() -> List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)] {
+    rm_reply@entries(rm_reply@fields(""), "")
+}
+
+// Walks the folder just entered, the current entry.
+fn descend(st: { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 }, me: actor_ref) -> { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 } {
+    advance(with_stack(st, push_frame({ e: st.cur.e, top: st.cur.top, dev: walk_device(st, st.cur.e), kids: no_kids(), dirty: false }, st.stack)), me)
+}
+
+// The folder that was opened must be the one that was looked at: if something else has taken
+// its place since, it is not what the user named, or what was checked.
+fn on_enter(st: { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 }, me: actor_ref, letter: string, answer: List[string, mem(normal)]) -> { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 } {
+    e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean } <- st.cur.e;
+    case letter of {
+        "k" -> case rm_reply@nth(answer, 1) == e.id of {
+            false -> {
+                _: atom <- cannot(e.path, "Directory changed while being removed");
+                leave(failed(st), me)
+            };
+            true -> case rm_reply@nth(answer, 2) == "0" of {
+                true -> request(st, me, :walk_leave, 0, "", :left);
+                false -> full_folder(st, me, e)
+            }
+        };
+        "a" -> remove(with_why(st, rm_reply@nth(answer, 1)), me);
+        _: string -> give_up(st, me, letter, rm_reply@nth(answer, 1))
+    }
+}
+
+// The folder just entered, e, is not empty.
+fn full_folder(st: { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 }, me: actor_ref, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }) -> { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 } {
+    case st.o.recursive of {
+        false -> {
+            _: atom <- cannot(e.path, "Directory not empty");
+            leave(failed(st), me)
+        };
+        true -> case rm_rules@asks(st.o, e.locked, st.sys.tty) of {
+            true -> request(st, me, :ask, 0, rm_rules@question(concat(concat("descend into ", write_protected(e.locked)), "directory"), e.path), :descend);
+            false -> descend(st, me)
+        }
+    }
+}
+
+// The innermost folder f has been read to its end.
+fn folder_done(st: { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 }, me: actor_ref, f: { e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, outer: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)]) -> { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 } {
+    out: { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 } <- with_cur(with_stack(st, outer), f.e, f.top);
+    case f.dirty of {
+        true -> leave(kept(out), me);
+        false -> request(out, me, :walk_leave, 0, "", :left)
+    }
+}
+
+fn is_end(kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)]) -> boolean {
+    case kids of {
+        []: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)] -> true;
+        [_h: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, _t: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)]] -> false
+    }
+}
+
+fn on_batch(st: { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 }, me: actor_ref, answer: List[string, mem(normal)]) -> { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 } {
+    case st.stack of {
+        []: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)] -> advance(st, me);
+        [f: { e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, outer: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)]] -> {
+            kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)] <- rm_reply@entries(answer, f.e.path);
+            case is_end(kids) of {
+                true -> folder_done(st, me, f, outer);
+                false -> advance(with_stack(st, push_frame({ e: f.e, top: f.top, dev: f.dev, kids: kids, dirty: f.dirty }, outer)), me)
+            }
+        }
+    }
+}
+
+// ---- the actor ------------------------------------------------------------------------------
+
+fn count(xs: List[string, mem(normal)]) -> int64 {
+    case xs of {
+        []: List[string, mem(normal)] -> 0;
+        [_h: string, t: List[string, mem(normal)]] -> 1 + count(t)
+    }
+}
+
+fn on_stdin(st: { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 }, me: actor_ref, terminal: string) -> { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 } {
+    ready: { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 } <- mk(st.o, { tty: st.o.tty or terminal == "1", root: "" }, st.todo, st.stack, st.cur, st.status);
+    request(ready, me, :walk_start, 0, "", :start)
+}
+
+fn on_start(st: { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 }, me: actor_ref, letter: string, answer: List[string, mem(normal)]) -> { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 } {
+    case letter == "k" of {
+        false -> {
+            _w: atom <- warn(concat("failed to get attributes of '/': ", rm_reply@nth(answer, 1)));
+            finish(st, 1)
+        };
+        true -> {
+            sys: { tty: boolean, root: string } <- { tty: st.sys.tty, root: rm_reply@nth(answer, 1) };
+            ready: { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 } <- mk(st.o, sys, st.todo, st.stack, st.cur, st.status);
+            text: string <- rm_rules@once(st.o, count(st.todo));
+            case text == "" of {
+                true -> advance(ready, me);
+                false -> request(ready, me, :ask, 0, text, :once)
+            }
+        }
+    }
+}
+
+// Whether the answer to a question is yes: a line that starts with y or Y.
+fn yes(answer: List[string, mem(normal)]) -> boolean {
+    c: string <- rm_reply@nth(answer, 1);
+    c == "y" or c == "Y"
+}
+
+// One answer (rm_reply): its first field, letter, and all of them.
+fn step(st: { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 }, me: actor_ref, letter: string, answer: List[string, mem(normal)]) -> { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 } {
+    case st.cur.phase of {
+        :stdin -> on_stdin(st, me, rm_reply@nth(answer, 1));
+        :start -> on_start(st, me, letter, answer);
+        :once -> case yes(answer) of { true -> advance(st, me); false -> finish(st, 0) };
+        :operand -> on_operand(st, me, letter, answer);
+        :parent -> on_parent(st, me, letter, answer);
+        :enter -> on_enter(st, me, letter, answer);
+        :descend -> case yes(answer) of { true -> descend(st, me); false -> leave(kept(st), me) };
+        :batch -> on_batch(st, me, answer);
+        :remove -> case yes(answer) of { true -> remove_now(st, me); false -> advance(kept(st), me) };
+        :removed -> on_removed(st, me, letter, rm_reply@nth(answer, 1));
+        :left -> remove(st, me);
+        _: atom -> advance(st, me)
+    }
+}
+
+fn read_step(st: { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 }, me: actor_ref, answer: List[string, mem(normal)]) -> { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 } {
+    letter: string <- rm_reply@nth(answer, 0);
+    case letter == "" of {
+        true -> {
+            _: atom <- warn("memory exhausted");
+            finish(st, 1)
+        };
+        false -> step(st, me, letter, answer)
+    }
+}
+
+// The answers' bytes come from C, so they are external-danger-touched: they are re-created
+// here, in the handler that receives them, before anything reads them.
+fn remover(msg: (:fs_reply, string) | (:io_reply, string), st: { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 }) -> (:no_reply, { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 }) {
+    case msg of {
+        (:fs_reply, raw: string) -> {
+            sequence proc[transport, concurrency]
+                me: actor_ref <- self();
+                rc: (:ok, string) | (:rejected, atom) <- recreate(raw, { max_bytes: 4194304 });
+                after: { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 } <- case rc of {
+                    (:ok, text: string) -> read_step(st, me, rm_reply@from_fs(fs@decode(text)));
+                    (:rejected, _why: atom) -> read_step(st, me, rm_reply@fields(""))
+                }
+            produces
+                pure (:no_reply, after)
+            end
+        };
+        (:io_reply, raw: string) -> {
+            sequence proc[transport, concurrency]
+                me: actor_ref <- self();
+                rc: (:ok, string) | (:rejected, atom) <- recreate(raw, { max_bytes: 1049600 });
+                after: { o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, sys: { tty: boolean, root: string }, todo: List[string, mem(normal)], stack: List[{ e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, dev: string, kids: List[{ name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, mem(normal)], dirty: boolean }, mem(normal)], cur: { phase: atom, e: { name: string, path: string, kind: atom, what: string, dev: string, id: string, locked: boolean }, top: boolean, why: string }, status: int64 } <- case rc of {
+                    (:ok, text: string) -> read_step(st, me, rm_reply@from_io(io@decode(text)));
+                    (:rejected, _why: atom) -> read_step(st, me, rm_reply@fields(""))
+                }
+            produces
+                pure (:no_reply, after)
+            end
+        }
+    }
+}
+
+// If an actor fails, its report goes to standard error and the program ends with status 1.
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[device_io, concurrency]
+        _w: atom <- println_stderr(report);
+        _e: boolean <- cast_exit(1)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// ---- main -----------------------------------------------------------------------------------
+
+// Starts the actors and asks the first question; the remover ends the program.
+fn start(o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, files: List[string, mem(normal)]) -> boolean {
+    sequence proc[concurrency]
+        rep: actor_ref <- spawn(0, reporter, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _r: atom <- register_failure_reporter(rep);
+        _f: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_fs@worker, :dangerous_fs_worker, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _i: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_io@worker, :dangerous_io_worker, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        me: actor_ref <- spawn(mk(o, { tty: false, root: "" }, files, no_frames(), { phase: :stdin, e: rm_reply@blank(), top: true, why: "" }, 0), remover, stack_policy(0, :keep_high_water), state_policy(:keep_state_area));
+        a: boolean <- ask(:stdin, me, 0, "")
+    produces
+        pure a
+    end
+}
+
+fn usage_error(message: string, hint: boolean) -> int64 {
+    _m: atom <- warn(message);
+    _t: atom <- case hint of { true -> err("Try 'rm --help' for more information."); false -> :ok };
+    1
+}
+
+// What main does about a command line: :start, :done, or :bad.
+fn plan(p: { opts: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, files: List[string, mem(normal)], act: atom, bad: string, hint: boolean }) -> atom {
+    case p.act of {
+        :run -> case count(p.files) == 0 of {
+            false -> :start;
+            true -> case p.opts.force of {
+                true -> :done;
+                false -> {
+                    _m: int64 <- usage_error("missing operand", true);
+                    :bad
+                }
+            }
+        };
+        :help -> {
+            _h: int64 <- help();
+            :done
+        };
+        :version -> {
+            _v: atom <- say("rm (silica-examples) 1.0");
+            :done
+        };
+        _: atom -> {
+            _b: int64 <- usage_error(p.bad, p.hint);
+            :bad
+        }
+    }
+}
+
+fn main() -> int64 {
+    sequence proc[device_io, concurrency]
+        args: List[string, mem(normal)] <- program_args();
+        p: { opts: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, files: List[string, mem(normal)], act: atom, bad: string, hint: boolean } <- rm_options@parse(args);
+        what: atom <- plan(p);
+        _s: boolean <- case what of { :start -> start(p.opts, p.files); _: atom -> false };
+        // wait_for_exit reads descriptor 0, but extension-io has put /dev/null there: standard
+        // input belongs to the questions, or to the caller's `while read` loop.
+        code: int64 <- case what of {
+            :start -> wait_for_exit();
+            :done -> 0;
+            _: atom -> 1
+        }
+    produces
+        pure code
+    end
+}

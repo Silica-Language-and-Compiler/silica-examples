@@ -1,0 +1,472 @@
+// cp_options: the command line of cp. Pure.
+//
+// Reading the arguments gives a list of settings, each "key=value", the latest first; a key's
+// value is the first one found, so the last option on the command line wins. options/3 then
+// makes the one options record from them:
+//
+//   recursive -r    force -f    verbose -v    parents    strip    attr_only    one_fs -x
+//   follow     :always -L, :never -P, :named -H (only what the command line names)
+//   keep_mode, keep_owner, keep_times, keep_links   --preserve
+//   plain_mode --no-preserve=mode: new files get the default mode
+//   clobber    :yes, :ask -i, :no -n
+//   update     :all, :older -u, :none, :fail
+//   how        :copy, :hard -l, :symbolic -s
+//   backup     :none, :simple, :existing, :numbered; suffix -S
+//   into       -t's folder ("" for none); exact -T
+//   remove     --remove-destination
+//   contents   --copy-contents: read special files even when recursive
+//   sparse     :auto, :always, :never
+//   keep_dir_links   --keep-directory-symlink
+//   many       whether there is more than one file to copy
+//   umask, user      of the process
+module cp_options;
+
+use cp_text;
+
+export parse/1;
+export options/3;
+
+// ---- lists of settings ----------------------------------------------------------------------
+
+// The value of key, or otherwise.
+fn get(sets: List[string, mem(normal)], key: string, otherwise: string) -> string {
+    case sets of {
+        []: List[string, mem(normal)] -> otherwise;
+        [h: string, t: List[string, mem(normal)]] -> case starts_with(h, concat(key, "=")) of {
+            true -> cp_text@slice(h, length_bytes(key) + 1, length_bytes(h));
+            false -> get(t, key, otherwise)
+        }
+    }
+}
+
+fn on(sets: List[string, mem(normal)], key: string) -> boolean {
+    get(sets, key, "0") == "1"
+}
+
+fn word(s: string, d: atom) -> atom {
+    case s of {
+        "always" -> :always;
+        "never" -> :never;
+        "named" -> :named;
+        "ask" -> :ask;
+        "no" -> :no;
+        "older" -> :older;
+        "none" -> :none;
+        "none-fail" -> :fail;
+        "simple" -> :simple;
+        "existing" -> :existing;
+        "numbered" -> :numbered;
+        _: string -> d
+    }
+}
+
+// The kind of backup a --backup argument or $VERSION_CONTROL names; "" when it names none.
+fn control(s: string) -> string {
+    case s of {
+        "none" -> "none";
+        "off" -> "none";
+        "simple" -> "simple";
+        "never" -> "simple";
+        "existing" -> "existing";
+        "nil" -> "existing";
+        "numbered" -> "numbered";
+        "t" -> "numbered";
+        _: string -> ""
+    }
+}
+
+// What the process is: its umask and user, $VERSION_CONTROL and $SIMPLE_BACKUP_SUFFIX.
+fn options(sets: List[string, mem(normal)], many: boolean, env: { umask: int64, user: int64, control: string, suffix: string }) -> { recursive: boolean, follow: atom, keep_mode: boolean, keep_owner: boolean, keep_times: boolean, keep_links: boolean, plain_mode: boolean, force: boolean, verbose: boolean, clobber: atom, update: atom, how: atom, backup: atom, suffix: string, into: string, exact: boolean, one_fs: boolean, parents: boolean, remove: boolean, strip: boolean, attr_only: boolean, contents: boolean, sparse: atom, keep_dir_links: boolean, many: boolean, umask: int64, user: int64 } {
+    recursive: boolean <- on(sets, "recursive");
+    hard: boolean <- on(sets, "hard");
+    suffix: string <- get(sets, "suffix", env.suffix);
+    backup: string <- get(sets, "backup", case get(sets, "suffix", "") == "" of { true -> "none"; false -> "default" });
+    chosen: string <- case backup == "default" of {
+        true -> case control(env.control) == "" of { true -> "existing"; false -> control(env.control) };
+        false -> backup
+    };
+    {
+        recursive: recursive,
+        follow: word(get(sets, "follow", ""), case recursive and not hard of { true -> :never; false -> :always }),
+        keep_mode: on(sets, "mode"), keep_owner: on(sets, "ownership"),
+        keep_times: on(sets, "timestamps"), keep_links: on(sets, "links"),
+        plain_mode: on(sets, "plain"),
+        force: on(sets, "force"), verbose: on(sets, "verbose"),
+        clobber: word(get(sets, "clobber", ""), :yes),
+        update: word(get(sets, "update", ""), :all),
+        how: case hard of { true -> :hard; false -> case on(sets, "symbolic") of { true -> :symbolic; false -> :copy } },
+        backup: word(chosen, :none), suffix: case suffix == "" of { true -> "~"; false -> suffix },
+        into: get(sets, "into", ""), exact: on(sets, "exact"),
+        one_fs: on(sets, "one_fs"), parents: on(sets, "parents"), remove: on(sets, "remove"),
+        strip: on(sets, "strip"), attr_only: on(sets, "attr_only"), contents: on(sets, "contents"),
+        sparse: word(get(sets, "sparse", ""), :auto), keep_dir_links: on(sets, "keep_dir_links"),
+        many: many, umask: env.umask, user: env.user
+    }
+}
+
+// ---- results --------------------------------------------------------------------------------
+
+fn result(sets: List[string, mem(normal)], files: List[string, mem(normal)], act: atom, bad: string) -> { sets: List[string, mem(normal)], files: List[string, mem(normal)], act: atom, bad: string } {
+    { sets: sets, files: cp_text@reverse(files), act: act, bad: bad }
+}
+
+// The end of the command line: the options that cannot go together are wrong.
+fn finished(sets: List[string, mem(normal)], files: List[string, mem(normal)]) -> { sets: List[string, mem(normal)], files: List[string, mem(normal)], act: atom, bad: string } {
+    bad: string <- case on(sets, "hard") and on(sets, "symbolic") of {
+        true -> "cannot make both hard and symbolic links";
+        false -> case (get(sets, "clobber", "") == "no" or get(sets, "update", "") == "none-fail") and not (get(sets, "backup", "none") == "none") of {
+            true -> "--backup is mutually exclusive with -n or --update=none-fail";
+            false -> case on(sets, "exact") and not (get(sets, "into", "") == "") of {
+                true -> "cannot combine --target-directory (-t) and --no-target-directory (-T)";
+                false -> ""
+            }
+        }
+    };
+    result(sets, files, case bad == "" of { true -> :run; false -> :bad }, bad)
+}
+
+// ---- what each option sets ------------------------------------------------------------------
+
+fn set(sets: List[string, mem(normal)], a: string) -> List[string, mem(normal)] {
+    cp_text@push(a, sets)
+}
+
+fn keep(sets: List[string, mem(normal)], name: string, value: string) -> List[string, mem(normal)] {
+    case name of {
+        "all" -> keep(keep(keep(keep(sets, "mode", value), "ownership", value), "timestamps", value), "links", value);
+        "mode" -> set(set(sets, concat("mode=", value)), concat("plain=", case value of { "1" -> "0"; _: string -> "1" }));
+        "context" -> sets;
+        "xattr" -> sets;
+        _: string -> set(sets, cp_text@join3(name, "=", value))
+    }
+}
+
+fn usual(sets: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    keep(keep(keep(sets, "mode", "1"), "ownership", "1"), "timestamps", "1")
+}
+
+fn archive(sets: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    keep(set(set(sets, "recursive=1"), "follow=never"), "all", "1")
+}
+
+fn known(c: int64) -> boolean {
+    case c of {
+        97 -> true;
+        98 -> true;
+        100 -> true;
+        102 -> true;
+        105 -> true;
+        108 -> true;
+        110 -> true;
+        112 -> true;
+        114 -> true;
+        115 -> true;
+        117 -> true;
+        118 -> true;
+        120 -> true;
+        72 -> true;
+        76 -> true;
+        80 -> true;
+        82 -> true;
+        84 -> true;
+        90 -> true;
+        _: int64 -> false
+    }
+}
+
+// The settings of a known option letter c that has no argument.
+fn short(sets: List[string, mem(normal)], c: int64) -> List[string, mem(normal)] {
+    case c of {
+        97 -> archive(sets);
+        98 -> set(sets, "backup=default");
+        100 -> set(set(sets, "follow=never"), "links=1");
+        102 -> set(sets, "force=1");
+        105 -> set(sets, "clobber=ask");
+        108 -> set(sets, "hard=1");
+        110 -> set(sets, "clobber=no");
+        112 -> usual(sets);
+        114 -> set(sets, "recursive=1");
+        82 -> set(sets, "recursive=1");
+        115 -> set(sets, "symbolic=1");
+        117 -> set(sets, "update=older");
+        118 -> set(sets, "verbose=1");
+        120 -> set(sets, "one_fs=1");
+        72 -> set(sets, "follow=named");
+        76 -> set(sets, "follow=always");
+        80 -> set(sets, "follow=never");
+        84 -> set(sets, "exact=1");
+        _: int64 -> sets
+    }
+}
+
+// ---- short options --------------------------------------------------------------------------
+
+// The setting that the option letter c (t or S) gives value.
+fn valued_short(c: int64, value: string) -> string {
+    concat(case c of { 116 -> "into="; _: int64 -> "suffix=" }, value)
+}
+
+fn next_value(args: List[string, mem(normal)], sets: List[string, mem(normal)], files: List[string, mem(normal)], key: string, missing: string) -> { sets: List[string, mem(normal)], files: List[string, mem(normal)], act: atom, bad: string } {
+    case args of {
+        []: List[string, mem(normal)] -> result(sets, files, :bad, missing);
+        [h: string, t: List[string, mem(normal)]] -> walk(t, set(sets, concat(key, h)), files)
+    }
+}
+
+fn letters(arg: string, i: int64, rest: List[string, mem(normal)], sets: List[string, mem(normal)], files: List[string, mem(normal)]) -> { sets: List[string, mem(normal)], files: List[string, mem(normal)], act: atom, bad: string } {
+    n: int64 <- length_bytes(arg);
+    case i >= n of {
+        true -> walk(rest, sets, files);
+        false -> {
+            c: int64 <- cp_text@at(arg, i);
+            text: string <- cp_text@slice(arg, i, i + 1);
+            case c == 116 or c == 83 of {
+                true -> case i + 1 < n of {
+                    true -> walk(rest, set(sets, valued_short(c, cp_text@slice(arg, i + 1, n))), files);
+                    false -> next_value(rest, sets, files, valued_short(c, ""), cp_text@join3("option requires an argument -- '", text, "'"))
+                };
+                false -> case known(c) of {
+                    true -> letters(arg, i + 1, rest, short(sets, c), files);
+                    false -> result(sets, files, :bad, cp_text@join3("invalid option -- '", text, "'"))
+                }
+            }
+        }
+    }
+}
+
+// ---- long options ---------------------------------------------------------------------------
+
+// The long options, each after the kind of its argument: 0 none, 1 required, 2 optional.
+fn table() -> List[string, mem(normal)] {
+    words("0archive 0attributes-only 2backup 2context 0copy-contents 0debug 0dereference 0force 0help 0interactive 0keep-directory-symlink 0link 0no-clobber 0no-dereference 1no-preserve 0no-target-directory 0one-file-system 0parents 2preserve 0recursive 2reflink 0remove-destination 1sparse 0strip-trailing-slashes 1suffix 0symbolic-link 1target-directory 2update 0verbose 0version", 0, 0, 32)
+}
+
+// The pieces of s between the separator bytes sep, from i on; the current one starts at start.
+fn words(s: string, start: int64, i: int64, sep: int64) -> List[string, mem(normal)] {
+    case i >= length_bytes(s) of {
+        true -> cp_text@push(cp_text@slice(s, start, i), cp_text@none());
+        false -> case cp_text@at(s, i) == sep of {
+            true -> cp_text@push(cp_text@slice(s, start, i), words(s, i + 1, i + 1, sep));
+            false -> words(s, start, i + 1, sep)
+        }
+    }
+}
+
+fn name_of(entry: string) -> string {
+    cp_text@slice(entry, 1, length_bytes(entry))
+}
+
+// The entries of table that given is a prefix of; only the exact one when there is one.
+fn matching(given: string, entries: List[string, mem(normal)], acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case entries of {
+        []: List[string, mem(normal)] -> cp_text@reverse(acc);
+        [h: string, t: List[string, mem(normal)]] -> case name_of(h) == given of {
+            true -> cp_text@push(h, cp_text@none());
+            false -> matching(given, t, case starts_with(name_of(h), given) of { true -> cp_text@push(h, acc); false -> acc })
+        }
+    }
+}
+
+fn listed(entries: List[string, mem(normal)]) -> string {
+    case entries of {
+        []: List[string, mem(normal)] -> "";
+        [h: string, t: List[string, mem(normal)]] -> concat(cp_text@join3(" '--", name_of(h), "'"), listed(t))
+    }
+}
+
+fn one_per_line(names: List[string, mem(normal)]) -> string {
+    case names of {
+        []: List[string, mem(normal)] -> "";
+        [h: string, t: List[string, mem(normal)]] -> concat(cp_text@join3("\n  - '", h, "'"), one_per_line(t))
+    }
+}
+
+// The word of choices (separated by '|') that s is or starts, "" when none or several.
+fn choose(s: string, choices: List[string, mem(normal)], found: string) -> string {
+    case choices of {
+        []: List[string, mem(normal)] -> found;
+        [h: string, t: List[string, mem(normal)]] -> case h == s of {
+            true -> h;
+            false -> case starts_with(h, s) of {
+                true -> case found == "" of { true -> choose(s, t, h); false -> "" };
+                false -> choose(s, t, found)
+            }
+        }
+    }
+}
+
+fn bad_choice(s: string, option: string, choices: string) -> string {
+    concat(cp_text@join3(cp_text@join3("invalid argument '", s, "' for '"), option, "'\nValid arguments are:"), one_per_line(words(choices, 0, 0, 124)))
+}
+
+// --preserve and --no-preserve: each name of list, separated by commas.
+fn keep_all(names: List[string, mem(normal)], value: string, sets: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case names of {
+        []: List[string, mem(normal)] -> sets;
+        [h: string, t: List[string, mem(normal)]] -> keep_all(t, value, keep(sets, choose(h, words(attributes(), 0, 0, 124), ""), value))
+    }
+}
+
+fn attributes() -> string {
+    "mode|timestamps|ownership|links|context|xattr|all"
+}
+
+fn first_wrong(names: List[string, mem(normal)]) -> string {
+    case names of {
+        []: List[string, mem(normal)] -> "";
+        [h: string, t: List[string, mem(normal)]] -> case choose(h, words(attributes(), 0, 0, 124), "") == "" of {
+            true -> concat("=", h);
+            false -> first_wrong(t)
+        }
+    }
+}
+
+fn preserve(list: string, value: string, option: string, rest: List[string, mem(normal)], sets: List[string, mem(normal)], files: List[string, mem(normal)]) -> { sets: List[string, mem(normal)], files: List[string, mem(normal)], act: atom, bad: string } {
+    names: List[string, mem(normal)] <- words(list, 0, 0, 44);
+    wrong: string <- first_wrong(names);
+    case wrong == "" of {
+        true -> walk(rest, keep_all(names, value, sets), files);
+        false -> result(sets, files, :bad, bad_choice(cp_text@slice(wrong, 1, length_bytes(wrong)), option, attributes()))
+    }
+}
+
+// An option whose value is one of choices, and sets key.
+fn choice(value: string, key: string, option: string, choices: string, rest: List[string, mem(normal)], sets: List[string, mem(normal)], files: List[string, mem(normal)]) -> { sets: List[string, mem(normal)], files: List[string, mem(normal)], act: atom, bad: string } {
+    found: string <- choose(value, words(choices, 0, 0, 124), "");
+    case found == "" of {
+        true -> result(sets, files, :bad, bad_choice(value, option, choices));
+        false -> walk(rest, set(sets, cp_text@join3(key, "=", case key of { "backup" -> control(found); _: string -> found })), files)
+    }
+}
+
+fn flag(name: string) -> string {
+    case name of {
+        "attributes-only" -> "attr_only=1";
+        "copy-contents" -> "contents=1";
+        "debug" -> "verbose=1";
+        "dereference" -> "follow=always";
+        "force" -> "force=1";
+        "interactive" -> "clobber=ask";
+        "keep-directory-symlink" -> "keep_dir_links=1";
+        "link" -> "hard=1";
+        "no-clobber" -> "clobber=no";
+        "no-dereference" -> "follow=never";
+        "no-target-directory" -> "exact=1";
+        "one-file-system" -> "one_fs=1";
+        "parents" -> "parents=1";
+        "recursive" -> "recursive=1";
+        "remove-destination" -> "remove=1";
+        "strip-trailing-slashes" -> "strip=1";
+        "symbolic-link" -> "symbolic=1";
+        "verbose" -> "verbose=1";
+        _: string -> "ignored=1"
+    }
+}
+
+// A long option with the value that came with it ("" for none).
+fn long_option(name: string, valued: boolean, value: string, rest: List[string, mem(normal)], sets: List[string, mem(normal)], files: List[string, mem(normal)]) -> { sets: List[string, mem(normal)], files: List[string, mem(normal)], act: atom, bad: string } {
+    case name of {
+        "help" -> result(sets, files, :help, "");
+        "version" -> result(sets, files, :version, "");
+        "archive" -> walk(rest, archive(sets), files);
+        "target-directory" -> walk(rest, set(sets, concat("into=", value)), files);
+        "suffix" -> walk(rest, set(sets, concat("suffix=", value)), files);
+        "backup" -> case valued of {
+            true -> choice(value, "backup", "backup type", "none|off|simple|never|existing|nil|numbered|t", rest, sets, files);
+            false -> walk(rest, set(sets, "backup=default"), files)
+        };
+        "preserve" -> case valued of {
+            true -> preserve(value, "1", "--preserve", rest, sets, files);
+            false -> walk(rest, usual(sets), files)
+        };
+        "no-preserve" -> preserve(value, "0", "--no-preserve", rest, sets, files);
+        "sparse" -> choice(value, "sparse", "--sparse", "auto|never|always", rest, sets, files);
+        "update" -> case valued of {
+            true -> choice(value, "update", "--update", "all|none|none-fail|older", rest, sets, files);
+            false -> walk(rest, set(sets, "update=older"), files)
+        };
+        "reflink" -> case valued and starts_with("always", value) and length_bytes(value) > 1 of {
+            true -> result(sets, files, :bad, "--reflink=always is not supported");
+            false -> case valued of {
+                true -> choice(value, "reflink", "--reflink", "auto|always|never", rest, sets, files);
+                false -> result(sets, files, :bad, "--reflink=always is not supported")
+            }
+        };
+        _: string -> walk(rest, set(sets, flag(name)), files)
+    }
+}
+
+// A long option that entry of table names.
+fn long_entry(entry: string, valued: boolean, value: string, rest: List[string, mem(normal)], sets: List[string, mem(normal)], files: List[string, mem(normal)]) -> { sets: List[string, mem(normal)], files: List[string, mem(normal)], act: atom, bad: string } {
+    name: string <- name_of(entry);
+    takes: int64 <- cp_text@at(entry, 0);
+    case takes == 48 and valued of {
+        true -> result(sets, files, :bad, cp_text@join3("option '--", name, "' doesn't allow an argument"));
+        false -> case takes == 49 and not valued of {
+            true -> case cp_text@count(rest) == 0 of {
+                true -> result(sets, files, :bad, cp_text@join3("option '--", name, "' requires an argument"));
+                false -> long_option(name, true, cp_text@first(rest), without_first(rest), sets, files)
+            };
+            false -> long_option(name, valued, value, rest, sets, files)
+        }
+    }
+}
+
+fn without_first(xs: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case xs of {
+        []: List[string, mem(normal)] -> xs;
+        [_h: string, t: List[string, mem(normal)]] -> t
+    }
+}
+
+fn equals_at(s: string, i: int64) -> int64 {
+    case i >= length_bytes(s) of {
+        true -> i;
+        false -> case cp_text@at(s, i) == 61 of { true -> i; false -> equals_at(s, i + 1) }
+    }
+}
+
+fn long(arg: string, rest: List[string, mem(normal)], sets: List[string, mem(normal)], files: List[string, mem(normal)]) -> { sets: List[string, mem(normal)], files: List[string, mem(normal)], act: atom, bad: string } {
+    n: int64 <- length_bytes(arg);
+    eq: int64 <- equals_at(arg, 2);
+    valued: boolean <- eq < n;
+    value: string <- case valued of { true -> cp_text@slice(arg, eq + 1, n); false -> "" };
+    found: List[string, mem(normal)] <- matching(cp_text@slice(arg, 2, eq), table(), cp_text@none());
+    case cp_text@count(found) of {
+        0 -> result(sets, files, :bad, cp_text@join3("unrecognized option '", arg, "'"));
+        1 -> long_entry(cp_text@first(found), valued, value, rest, sets, files);
+        _: int64 -> result(sets, files, :bad, concat(cp_text@join3("option '", arg, "' is ambiguous; possibilities:"), listed(found)))
+    }
+}
+
+// ---- the command line -----------------------------------------------------------------------
+
+fn all_files(args: List[string, mem(normal)], sets: List[string, mem(normal)], files: List[string, mem(normal)]) -> { sets: List[string, mem(normal)], files: List[string, mem(normal)], act: atom, bad: string } {
+    case args of {
+        []: List[string, mem(normal)] -> finished(sets, files);
+        [h: string, t: List[string, mem(normal)]] -> all_files(t, sets, cp_text@push(h, files))
+    }
+}
+
+// files holds the operands so far, the last first.
+fn walk(args: List[string, mem(normal)], sets: List[string, mem(normal)], files: List[string, mem(normal)]) -> { sets: List[string, mem(normal)], files: List[string, mem(normal)], act: atom, bad: string } {
+    case args of {
+        []: List[string, mem(normal)] -> finished(sets, files);
+        [h: string, t: List[string, mem(normal)]] -> case starts_with(h, "-") and length_bytes(h) > 1 of {
+            false -> walk(t, sets, cp_text@push(h, files));
+            true -> case h == "--" of {
+                true -> all_files(t, sets, files);
+                false -> case starts_with(h, "--") of {
+                    true -> long(h, t, sets, files);
+                    false -> letters(h, 1, t, sets, files)
+                }
+            }
+        }
+    }
+}
+
+// The settings and operands of a command line (program_args()). act is :run, :help, :version,
+// or :bad with the message (after "cp: ") in bad.
+fn parse(args: List[string, mem(normal)]) -> { sets: List[string, mem(normal)], files: List[string, mem(normal)], act: atom, bad: string } {
+    walk(args, cp_text@none(), cp_text@none())
+}

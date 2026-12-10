@@ -1,0 +1,97 @@
+// cd_options: the command line of cd. Pure.
+//
+//   cd [--shell] [-L | -P [-e]] [--] [directory]
+//
+// -L and -P may be repeated and grouped; the last one wins. --shell counts only as the very
+// first argument: cd.sh passes it, so nobody typing `cd --shell` can.
+//
+// The options are one record (Silica has no type aliases, so its type is written out):
+//   shell     print the folder for cd.sh      physical  -P      strict  -P with -e
+//   named     whether a directory was given, and dir is it
+//
+// The result's act is :run; :help; :usage with the message (after "cd: ") in bad, which the
+// usage line follows; or :bad with just the message.
+module cd_options;
+
+export parse/1;
+
+fn at(s: string, i: int64) -> int64 {
+    sequence proc[transport]
+        b: int64 <- byte_at(s, i)
+    produces
+        pure b
+    end
+}
+
+fn slice(s: string, start: int64, stop: int64) -> string {
+    sequence proc[mem(normal), transport]
+        out: string <- byte_slice(s, start, stop)
+    produces
+        pure out
+    end
+}
+
+fn result(o: { shell: boolean, physical: boolean, strict: boolean, named: boolean, dir: string }, act: atom, bad: string) -> { opts: { shell: boolean, physical: boolean, strict: boolean, named: boolean, dir: string }, act: atom, bad: string } {
+    { opts: o, act: act, bad: bad }
+}
+
+// o with a flag letter: 76 is L, 80 is P, 101 is e.
+fn with_flag(o: { shell: boolean, physical: boolean, strict: boolean, named: boolean, dir: string }, c: int64) -> { shell: boolean, physical: boolean, strict: boolean, named: boolean, dir: string } {
+    { shell: o.shell, physical: c == 80 or (o.physical and c == 101), strict: o.strict or c == 101, named: false, dir: "" }
+}
+
+fn letters(arg: string, i: int64, rest: List[string, mem(normal)], o: { shell: boolean, physical: boolean, strict: boolean, named: boolean, dir: string }) -> { opts: { shell: boolean, physical: boolean, strict: boolean, named: boolean, dir: string }, act: atom, bad: string } {
+    case i >= length_bytes(arg) of {
+        true -> options(rest, o);
+        false -> {
+            c: int64 <- at(arg, i);
+            case c == 76 or c == 80 or c == 101 of {
+                true -> letters(arg, i + 1, rest, with_flag(o, c));
+                false -> result(o, :usage, concat(concat("-", slice(arg, i, i + 1)), ": invalid option"))
+            }
+        }
+    }
+}
+
+fn operand(dir: string, more: List[string, mem(normal)], o: { shell: boolean, physical: boolean, strict: boolean, named: boolean, dir: string }) -> { opts: { shell: boolean, physical: boolean, strict: boolean, named: boolean, dir: string }, act: atom, bad: string } {
+    case more of {
+        []: List[string, mem(normal)] -> result({ shell: o.shell, physical: o.physical, strict: o.strict and o.physical, named: true, dir: dir }, :run, "");
+        [_h: string, _t: List[string, mem(normal)]] -> result(o, :bad, "too many arguments")
+    }
+}
+
+fn operands(args: List[string, mem(normal)], o: { shell: boolean, physical: boolean, strict: boolean, named: boolean, dir: string }) -> { opts: { shell: boolean, physical: boolean, strict: boolean, named: boolean, dir: string }, act: atom, bad: string } {
+    case args of {
+        []: List[string, mem(normal)] -> result({ shell: o.shell, physical: o.physical, strict: o.strict and o.physical, named: false, dir: "" }, :run, "");
+        [h: string, t: List[string, mem(normal)]] -> operand(h, t, o)
+    }
+}
+
+fn options(args: List[string, mem(normal)], o: { shell: boolean, physical: boolean, strict: boolean, named: boolean, dir: string }) -> { opts: { shell: boolean, physical: boolean, strict: boolean, named: boolean, dir: string }, act: atom, bad: string } {
+    case args of {
+        []: List[string, mem(normal)] -> operands(args, o);
+        [h: string, t: List[string, mem(normal)]] -> case h of {
+            "--" -> operands(t, o);
+            "--help" -> result(o, :help, "");
+            _: string -> case starts_with(h, "-") and length_bytes(h) > 1 of {
+                true -> letters(h, 1, t, o);
+                false -> operands(args, o)
+            }
+        }
+    }
+}
+
+fn plain(shell: boolean) -> { shell: boolean, physical: boolean, strict: boolean, named: boolean, dir: string } {
+    { shell: shell, physical: false, strict: false, named: false, dir: "" }
+}
+
+// The options and folder of a command line (program_args()).
+fn parse(args: List[string, mem(normal)]) -> { opts: { shell: boolean, physical: boolean, strict: boolean, named: boolean, dir: string }, act: atom, bad: string } {
+    case args of {
+        []: List[string, mem(normal)] -> options(args, plain(false));
+        [h: string, t: List[string, mem(normal)]] -> case h == "--shell" of {
+            true -> options(t, plain(true));
+            false -> options(args, plain(false))
+        }
+    }
+}

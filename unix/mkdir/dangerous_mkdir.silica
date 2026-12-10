@@ -1,0 +1,338 @@
+// mkdir: make folders, in Silica.
+//
+//   silica run unix/mkdir -- [-pvZ] [-m mode] directory ...
+//
+// It does what GNU mkdir does, option for option; see README.md.
+//
+// Silica has no built-in for making a folder, so the FFI workers of two extensions (in ext/,
+// see ci-setup.sh) make the system calls. The maker actor below asks them for one thing at a
+// time and goes on when the answer comes back as a (:process_reply, raw) or (:fs_reply, raw)
+// message:
+//
+//   :umask   the umask, which -p and a symbolic -m mode need (extension-process)
+//   :make    make the first of the steps left, mkdir_path@steps (extension-fs)
+//   :chmod   with -m, after :make: give the folder the mode's exact bits
+//
+// Exit status: 0 when every folder was made (or, with -p, was there), else 1.
+module dangerous_mkdir;
+
+use fs;
+use dangerous_fs;
+use process;
+use dangerous_process;
+use mkdir_options;
+use mkdir_mode;
+use mkdir_path;
+
+// ---- output ---------------------------------------------------------------------------------
+
+fn say(s: string) -> atom {
+    sequence proc[device_io]
+        o: atom <- println(s)
+    produces
+        pure o
+    end
+}
+
+fn warn(s: string) -> atom {
+    sequence proc[device_io]
+        o: atom <- println_stderr(concat("mkdir: ", s))
+    produces
+        pure o
+    end
+}
+
+fn try_help() -> atom {
+    sequence proc[device_io]
+        o: atom <- println_stderr("Try 'mkdir --help' for more information.")
+    produces
+        pure o
+    end
+}
+
+// "<what> '<path>': <why>"
+fn complain(what: string, path: string, why: string) -> atom {
+    warn(concat(concat(concat(what, concat(" '", path)), "': "), why))
+}
+
+fn help() -> int64 {
+    _a: atom <- say("Usage: mkdir [OPTION]... DIRECTORY...");
+    _b: atom <- say("Create the DIRECTORY(ies), if they do not already exist.");
+    _c: atom <- say("");
+    _d: atom <- say("  -m, --mode=MODE   set file mode (as in chmod), not a=rwx - umask");
+    _e: atom <- say("  -p, --parents     no error if existing, make parent directories as needed,");
+    _f: atom <- say("                    with their file modes unaffected by any -m option");
+    _g: atom <- say("  -v, --verbose     print a message for each created directory");
+    _h: atom <- say("  -Z, --context[=CTX]  accepted for compatibility, and ignored");
+    _i: atom <- say("      --help        display this help and exit");
+    _j: atom <- say("      --version     output version information and exit");
+    0
+}
+
+// ---- the maker ------------------------------------------------------------------------------
+//
+// Its state:
+//   o      the options            steps  the steps left, the one being made first
+//   phase  what it waits for      mask   the umask
+//   mode, bits  -m's mode, and the bits of it to set (mkdir_mode)
+//   status the exit status so far
+//   outcome     the actor that main asks for the exit status
+
+fn with(st: { o: { parents: boolean, verbose: boolean, moded: boolean, mode: string, context: boolean }, steps: List[{ path: string, last: boolean }, mem(normal)], phase: atom, mask: int64, mode: int64, bits: int64, status: int64, outcome: actor_ref }, phase: atom, steps: List[{ path: string, last: boolean }, mem(normal)], status: int64) -> { o: { parents: boolean, verbose: boolean, moded: boolean, mode: string, context: boolean }, steps: List[{ path: string, last: boolean }, mem(normal)], phase: atom, mask: int64, mode: int64, bits: int64, status: int64, outcome: actor_ref } {
+    { o: st.o, steps: steps, phase: phase, mask: st.mask, mode: st.mode, bits: st.bits, status: status, outcome: st.outcome }
+}
+
+// Records the exit status, which main is waiting for.
+fn settle(outcome: actor_ref, status: int64) -> int64 {
+    sequence proc[concurrency]
+        r: int64 <- call(outcome, status impl ActorMessage {})
+    produces
+        pure r
+    end
+}
+
+fn finish(st: { o: { parents: boolean, verbose: boolean, moded: boolean, mode: string, context: boolean }, steps: List[{ path: string, last: boolean }, mem(normal)], phase: atom, mask: int64, mode: int64, bits: int64, status: int64, outcome: actor_ref }, status: int64) -> { o: { parents: boolean, verbose: boolean, moded: boolean, mode: string, context: boolean }, steps: List[{ path: string, last: boolean }, mem(normal)], phase: atom, mask: int64, mode: int64, bits: int64, status: int64, outcome: actor_ref } {
+    _: int64 <- settle(st.outcome, status);
+    with(st, :done, st.steps, status)
+}
+
+// The umask with the owner's write and search bits let through, so that -p can make a folder
+// inside each parent it makes.
+fn parent_mask(mask: int64) -> int64 {
+    to_int64(to_uint64(mask) band bnot to_uint64(192))
+}
+
+// Starts the first of steps, or ends the program when there are none.
+fn next(st: { o: { parents: boolean, verbose: boolean, moded: boolean, mode: string, context: boolean }, steps: List[{ path: string, last: boolean }, mem(normal)], phase: atom, mask: int64, mode: int64, bits: int64, status: int64, outcome: actor_ref }, me: actor_ref, steps: List[{ path: string, last: boolean }, mem(normal)], status: int64) -> { o: { parents: boolean, verbose: boolean, moded: boolean, mode: string, context: boolean }, steps: List[{ path: string, last: boolean }, mem(normal)], phase: atom, mask: int64, mode: int64, bits: int64, status: int64, outcome: actor_ref } {
+    case steps of {
+        []: List[{ path: string, last: boolean }, mem(normal)] -> finish(st, status);
+        [s: { path: string, last: boolean }, _t: List[{ path: string, last: boolean }, mem(normal)]] -> {
+            _: boolean <- case s.last of {
+                false -> fs@request(:make_dir, me, 0, 511, parent_mask(st.mask), 0, s.path);
+                true -> case st.o.moded of {
+                    true -> fs@request(:make_dir, me, 0, st.mode % 512, 0, 0, s.path);
+                    false -> fs@request(:make_dir, me, 0, 511, 0 - 1, 0, s.path)
+                }
+            };
+            with(st, :make, steps, status)
+        }
+    }
+}
+
+// The steps after s's operand: the rest of it cannot be made.
+fn skip(s: { path: string, last: boolean }, rest: List[{ path: string, last: boolean }, mem(normal)]) -> List[{ path: string, last: boolean }, mem(normal)] {
+    case s.last of {
+        true -> rest;
+        false -> case rest of {
+            []: List[{ path: string, last: boolean }, mem(normal)] -> rest;
+            [h: { path: string, last: boolean }, t: List[{ path: string, last: boolean }, mem(normal)]] -> skip(h, t)
+        }
+    }
+}
+
+fn on_umask(mask: int64, st: { o: { parents: boolean, verbose: boolean, moded: boolean, mode: string, context: boolean }, steps: List[{ path: string, last: boolean }, mem(normal)], phase: atom, mask: int64, mode: int64, bits: int64, status: int64, outcome: actor_ref }, me: actor_ref) -> { o: { parents: boolean, verbose: boolean, moded: boolean, mode: string, context: boolean }, steps: List[{ path: string, last: boolean }, mem(normal)], phase: atom, mask: int64, mode: int64, bits: int64, status: int64, outcome: actor_ref } {
+    m: { ok: boolean, mode: int64, bits: int64 } <- case st.o.moded of {
+        true -> mkdir_mode@parse(st.o.mode, mask);
+        false -> { ok: true, mode: 511, bits: 0 }
+    };
+    case m.ok of {
+        true -> next({ o: st.o, steps: st.steps, phase: :make, mask: mask, mode: m.mode, bits: m.bits, status: 0, outcome: st.outcome }, me, st.steps, 0);
+        false -> {
+            _: atom <- warn(concat(concat("invalid mode '", st.o.mode), "'"));
+            finish(st, 1)
+        }
+    }
+}
+
+fn made(st: { o: { parents: boolean, verbose: boolean, moded: boolean, mode: string, context: boolean }, steps: List[{ path: string, last: boolean }, mem(normal)], phase: atom, mask: int64, mode: int64, bits: int64, status: int64, outcome: actor_ref }, me: actor_ref, s: { path: string, last: boolean }, rest: List[{ path: string, last: boolean }, mem(normal)]) -> { o: { parents: boolean, verbose: boolean, moded: boolean, mode: string, context: boolean }, steps: List[{ path: string, last: boolean }, mem(normal)], phase: atom, mask: int64, mode: int64, bits: int64, status: int64, outcome: actor_ref } {
+    _v: atom <- case st.o.verbose of {
+        true -> say(concat(concat("mkdir: created directory '", s.path), "'"));
+        false -> :ok
+    };
+    case s.last and st.o.moded of {
+        true -> {
+            _: boolean <- fs@request(:chmod, me, 0, st.mode, st.bits, 3, s.path);
+            with(st, :chmod, st.steps, st.status)
+        };
+        false -> next(st, me, rest, st.status)
+    }
+}
+
+fn not_made(st: { o: { parents: boolean, verbose: boolean, moded: boolean, mode: string, context: boolean }, steps: List[{ path: string, last: boolean }, mem(normal)], phase: atom, mask: int64, mode: int64, bits: int64, status: int64, outcome: actor_ref }, me: actor_ref, s: { path: string, last: boolean }, rest: List[{ path: string, last: boolean }, mem(normal)], why: string) -> { o: { parents: boolean, verbose: boolean, moded: boolean, mode: string, context: boolean }, steps: List[{ path: string, last: boolean }, mem(normal)], phase: atom, mask: int64, mode: int64, bits: int64, status: int64, outcome: actor_ref } {
+    _: atom <- complain("cannot create directory", s.path, why);
+    next(st, me, skip(s, rest), 1)
+}
+
+fn on_made(r: { id: int64, op: atom, ok: boolean, value: int64, error_code: int64, error_name: string, error_text: string, body: string }, st: { o: { parents: boolean, verbose: boolean, moded: boolean, mode: string, context: boolean }, steps: List[{ path: string, last: boolean }, mem(normal)], phase: atom, mask: int64, mode: int64, bits: int64, status: int64, outcome: actor_ref }, me: actor_ref, s: { path: string, last: boolean }, rest: List[{ path: string, last: boolean }, mem(normal)]) -> { o: { parents: boolean, verbose: boolean, moded: boolean, mode: string, context: boolean }, steps: List[{ path: string, last: boolean }, mem(normal)], phase: atom, mask: int64, mode: int64, bits: int64, status: int64, outcome: actor_ref } {
+    case r.ok of {
+        true -> made(st, me, s, rest);
+        // The value says whether the folder is there already.
+        false -> case r.value == 1 and st.o.parents of {
+            true -> next(st, me, rest, st.status);
+            false -> not_made(st, me, s, rest, case not s.last and r.error_name == "EEXIST" of {
+                true -> "Not a directory";
+                false -> r.error_text
+            })
+        }
+    }
+}
+
+fn on_chmod(r: { id: int64, op: atom, ok: boolean, value: int64, error_code: int64, error_name: string, error_text: string, body: string }, st: { o: { parents: boolean, verbose: boolean, moded: boolean, mode: string, context: boolean }, steps: List[{ path: string, last: boolean }, mem(normal)], phase: atom, mask: int64, mode: int64, bits: int64, status: int64, outcome: actor_ref }, me: actor_ref, s: { path: string, last: boolean }, rest: List[{ path: string, last: boolean }, mem(normal)]) -> { o: { parents: boolean, verbose: boolean, moded: boolean, mode: string, context: boolean }, steps: List[{ path: string, last: boolean }, mem(normal)], phase: atom, mask: int64, mode: int64, bits: int64, status: int64, outcome: actor_ref } {
+    case r.ok of {
+        true -> next(st, me, rest, st.status);
+        false -> {
+            _: atom <- complain("cannot change permissions of", s.path, r.error_text);
+            next(st, me, rest, 1)
+        }
+    }
+}
+
+// An answer from extension-process: the umask.
+fn step_process(raw: string, st: { o: { parents: boolean, verbose: boolean, moded: boolean, mode: string, context: boolean }, steps: List[{ path: string, last: boolean }, mem(normal)], phase: atom, mask: int64, mode: int64, bits: int64, status: int64, outcome: actor_ref }, me: actor_ref) -> { o: { parents: boolean, verbose: boolean, moded: boolean, mode: string, context: boolean }, steps: List[{ path: string, last: boolean }, mem(normal)], phase: atom, mask: int64, mode: int64, bits: int64, status: int64, outcome: actor_ref } {
+    r: { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string } <- process@decode(raw);
+    case r.ok of {
+        true -> on_umask(r.value, st, me);
+        false -> {
+            _: atom <- warn(concat("cannot read the umask: ", r.error_text));
+            finish(st, 1)
+        }
+    }
+}
+
+// An answer from extension-fs about the first of the steps.
+fn step_fs(raw: string, st: { o: { parents: boolean, verbose: boolean, moded: boolean, mode: string, context: boolean }, steps: List[{ path: string, last: boolean }, mem(normal)], phase: atom, mask: int64, mode: int64, bits: int64, status: int64, outcome: actor_ref }, me: actor_ref) -> { o: { parents: boolean, verbose: boolean, moded: boolean, mode: string, context: boolean }, steps: List[{ path: string, last: boolean }, mem(normal)], phase: atom, mask: int64, mode: int64, bits: int64, status: int64, outcome: actor_ref } {
+    r: { id: int64, op: atom, ok: boolean, value: int64, error_code: int64, error_name: string, error_text: string, body: string } <- fs@decode(raw);
+    case st.steps of {
+        []: List[{ path: string, last: boolean }, mem(normal)] -> finish(st, st.status);
+        [s: { path: string, last: boolean }, rest: List[{ path: string, last: boolean }, mem(normal)]] -> case st.phase == :chmod of {
+            true -> on_chmod(r, st, me, s, rest);
+            false -> on_made(r, st, me, s, rest)
+        }
+    }
+}
+
+// The answers' bytes come from C, so they are external-danger-touched: they are re-created
+// here, in the handler that receives them, before anything reads them.
+fn maker(msg: (:process_reply, string) | (:fs_reply, string), st: { o: { parents: boolean, verbose: boolean, moded: boolean, mode: string, context: boolean }, steps: List[{ path: string, last: boolean }, mem(normal)], phase: atom, mask: int64, mode: int64, bits: int64, status: int64, outcome: actor_ref }) -> (:no_reply, { o: { parents: boolean, verbose: boolean, moded: boolean, mode: string, context: boolean }, steps: List[{ path: string, last: boolean }, mem(normal)], phase: atom, mask: int64, mode: int64, bits: int64, status: int64, outcome: actor_ref }) {
+    case msg of {
+        (:process_reply, raw: string) -> {
+            sequence proc[transport, concurrency]
+                me: actor_ref <- self();
+                rc: (:ok, string) | (:rejected, atom) <- recreate(raw, { max_bytes: 4096 });
+                after: { o: { parents: boolean, verbose: boolean, moded: boolean, mode: string, context: boolean }, steps: List[{ path: string, last: boolean }, mem(normal)], phase: atom, mask: int64, mode: int64, bits: int64, status: int64, outcome: actor_ref } <- case rc of {
+                    (:ok, text: string) -> step_process(text, st, me);
+                    (:rejected, _why: atom) -> step_process("", st, me)
+                }
+            produces
+                pure (:no_reply, after)
+            end
+        };
+        (:fs_reply, raw: string) -> {
+            sequence proc[transport, concurrency]
+                me: actor_ref <- self();
+                rc: (:ok, string) | (:rejected, atom) <- recreate(raw, { max_bytes: 4096 });
+                after: { o: { parents: boolean, verbose: boolean, moded: boolean, mode: string, context: boolean }, steps: List[{ path: string, last: boolean }, mem(normal)], phase: atom, mask: int64, mode: int64, bits: int64, status: int64, outcome: actor_ref } <- case rc of {
+                    (:ok, text: string) -> step_fs(text, st, me);
+                    (:rejected, _why: atom) -> step_fs("", st, me)
+                }
+            produces
+                pure (:no_reply, after)
+            end
+        }
+    }
+}
+
+// ---- the end of the program -----------------------------------------------------------------
+//
+// wait_for_exit would be the usual way for main to wait, but it reads standard input, and a
+// mkdir must not: in `while read d; do mkdir "$d"; done < list` it would take the rest of the
+// list. So main calls the outcome actor until the exit status is there.
+
+// Called with a status (0 or more) it keeps the first one; called with -1 it only answers.
+// The answer is the status, or -1 while there is none.
+fn outcome(msg: int64, state: int64) -> (:reply, int64, int64) {
+    now: int64 <- case state < 0 of { true -> msg; false -> state };
+    (:reply, now, now)
+}
+
+fn wait_for(out: actor_ref) -> int64 {
+    status: int64 <- settle(out, 0 - 1);
+    case status < 0 of {
+        true -> wait_for(out);
+        false -> status
+    }
+}
+
+// If an actor fails, its report goes to standard error and the program ends with status 1. The
+// reporter has to start before any other actor, so it reaches the outcome actor by its name.
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[device_io, concurrency]
+        _w: atom <- println_stderr(report);
+        _s: int64 <- call_registered(:mkdir_outcome, 1 impl ActorMessage {})
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// ---- main -----------------------------------------------------------------------------------
+
+fn run(o: { parents: boolean, verbose: boolean, moded: boolean, mode: string, context: boolean }, dirs: List[string, mem(normal)]) -> int64 {
+    sequence proc[concurrency]
+        rep: actor_ref <- spawn(0, reporter, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _r: atom <- register_failure_reporter(rep);
+        out: actor_ref <- spawn_registered(0 - 1, outcome, :mkdir_outcome, stack_policy(0, :keep_high_water), state_policy(:keep_state_area));
+        _p: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_process@worker, :dangerous_process_worker, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _f: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_fs@worker, :dangerous_fs_worker, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        me: actor_ref <- spawn({ o: o, steps: mkdir_path@steps(dirs, o.parents), phase: :umask, mask: 0, mode: 511, bits: 0, status: 0, outcome: out }, maker, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _a: boolean <- process@request(:umask, me, 0, "");
+        status: int64 <- wait_for(out)
+    produces
+        pure status
+    end
+}
+
+fn usage_error(message: string) -> int64 {
+    _m: atom <- warn(message);
+    _t: atom <- try_help();
+    1
+}
+
+// The command line, once its options are understood: true when there is something to make.
+fn operands_given(o: { parents: boolean, verbose: boolean, moded: boolean, mode: string, context: boolean }, dirs: List[string, mem(normal)]) -> boolean {
+    _: atom <- case o.context of {
+        true -> warn("warning: ignoring --context; it requires an SELinux/SMACK-enabled kernel");
+        false -> :ok
+    };
+    case dirs of {
+        []: List[string, mem(normal)] -> {
+            _u: int64 <- usage_error("missing operand");
+            false
+        };
+        [_h: string, _t: List[string, mem(normal)]] -> true
+    }
+}
+
+fn main() -> int64 {
+    sequence proc[device_io]
+        args: List[string, mem(normal)] <- program_args();
+        p: { opts: { parents: boolean, verbose: boolean, moded: boolean, mode: string, context: boolean }, dirs: List[string, mem(normal)], act: atom, bad: string } <- mkdir_options@parse(args);
+        code: int64 <- case p.act of {
+            :run -> case operands_given(p.opts, p.dirs) of {
+                true -> run(p.opts, p.dirs);
+                false -> 1
+            };
+            :help -> help();
+            :version -> {
+                _: atom <- say("mkdir (silica-examples) 1.0");
+                0
+            };
+            _: atom -> usage_error(p.bad)
+        }
+    produces
+        pure code
+    end
+}

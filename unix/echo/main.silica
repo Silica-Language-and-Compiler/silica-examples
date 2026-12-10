@@ -1,0 +1,251 @@
+// echo: print the arguments, in Silica.
+//
+//   silica run unix/echo -- [-neE] [string ...]
+//
+// It does what GNU echo does; see README.md. It is pure Silica: no C, no actors.
+//
+// The whole output is built as a list of byte values, the last byte first, then turned into
+// one string (which may hold any byte, NUL included) and printed at once.
+
+fn at(s: string, i: int64) -> int64 {
+    sequence proc[transport]
+        b: int64 <- byte_at(s, i)
+    produces
+        pure b
+    end
+}
+
+// ---- bytes ----------------------------------------------------------------------------------
+
+fn no_bytes() -> List[int64, mem(normal)] {
+    sequence proc[mem(normal)]
+        xs: List[int64, mem(normal)] <- empty[int64, mem(normal)]()
+    produces
+        pure xs
+    end
+}
+
+fn push(b: int64, xs: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
+    sequence proc[mem(normal)]
+        more: List[int64, mem(normal)] <- prepend[int64, mem(normal)](b, xs)
+    produces
+        pure more
+    end
+}
+
+fn reverse_bytes(xs: List[int64, mem(normal)], acc: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
+    case xs of {
+        []: List[int64, mem(normal)] -> acc;
+        [h: int64, t: List[int64, mem(normal)]] -> reverse_bytes(t, push(h, acc))
+    }
+}
+
+fn text_of(out: List[int64, mem(normal)]) -> string {
+    codes: List[int64, mem(normal)] <- reverse_bytes(out, no_bytes());
+    sequence proc[mem(normal), transport]
+        s: string <- bytes_of(codes)
+    produces
+        pure s
+    end
+}
+
+// ---- escapes --------------------------------------------------------------------------------
+
+// The value of an octal (base 8) or hexadecimal (base 16) digit, or -1. The end of the
+// string, -1, is not a digit.
+fn digit(b: int64, base: int64) -> int64 {
+    v: int64 <- case b >= 48 and b <= 57 of {
+        true -> b - 48;
+        false -> case b >= 97 and b <= 102 of {
+            true -> b - 87;
+            false -> case b >= 65 and b <= 70 of { true -> b - 55; false -> 0 - 1 }
+        }
+    };
+    case v < base of { true -> v; false -> 0 - 1 }
+}
+
+// The byte at i, or -1 at the end.
+fn peek_at(s: string, i: int64) -> int64 {
+    case i < length_bytes(s) of {
+        true -> at(s, i);
+        false -> 0 - 1
+    }
+}
+
+// Up to left digits from i. The byte is the value's low 8 bits, as in GNU echo; next is the
+// index after the digits.
+fn number(s: string, i: int64, base: int64, left: int64, acc: int64) -> { byte: int64, next: int64 } {
+    d: int64 <- digit(peek_at(s, i), base);
+    case left > 0 and d >= 0 of {
+        true -> number(s, i + 1, base, left - 1, acc * base + d);
+        false -> { byte: acc % 256, next: i }
+    }
+}
+
+// The byte that a one-letter escape stands for, or -1.
+fn simple(b: int64) -> int64 {
+    case b of {
+        92 -> 92;
+        97 -> 7;
+        98 -> 8;
+        101 -> 27;
+        102 -> 12;
+        110 -> 10;
+        114 -> 13;
+        116 -> 9;
+        118 -> 11;
+        _: int64 -> 0 - 1
+    }
+}
+
+// Adds s from index i to out with its escapes expanded. stop is true after \c, which ends
+// all output.
+fn expand(s: string, i: int64, n: int64, out: List[int64, mem(normal)]) -> { out: List[int64, mem(normal)], stop: boolean } {
+    case i >= n of {
+        true -> { out: out, stop: false };
+        false -> {
+            b: int64 <- at(s, i);
+            case b == 92 and i + 1 < n of {
+                false -> expand(s, i + 1, n, push(b, out));
+                true -> escape(s, i + 1, n, out)
+            }
+        }
+    }
+}
+
+// The escape whose letter, after the backslash, is at i.
+fn escape(s: string, i: int64, n: int64, out: List[int64, mem(normal)]) -> { out: List[int64, mem(normal)], stop: boolean } {
+    c: int64 <- at(s, i);
+    known: int64 <- simple(c);
+    case c of {
+        99 -> { out: out, stop: true };
+        48 -> numbered(s, n, out, number(s, i + 1, 8, 3, 0));
+        120 -> case digit(peek_at(s, i + 1), 16) >= 0 of {
+            true -> numbered(s, n, out, number(s, i + 1, 16, 2, 0));
+            false -> expand(s, i + 1, n, push(c, push(92, out)))
+        };
+        _: int64 -> case known >= 0 of {
+            true -> expand(s, i + 1, n, push(known, out));
+            false -> case digit(c, 8) >= 0 of {
+                true -> numbered(s, n, out, number(s, i, 8, 3, 0));
+                false -> expand(s, i + 1, n, push(c, push(92, out)))
+            }
+        }
+    }
+}
+
+fn numbered(s: string, n: int64, out: List[int64, mem(normal)], v: { byte: int64, next: int64 }) -> { out: List[int64, mem(normal)], stop: boolean } {
+    expand(s, v.next, n, push(v.byte, out))
+}
+
+fn plain(s: string, i: int64, n: int64, out: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
+    case i >= n of {
+        true -> out;
+        false -> plain(s, i + 1, n, push(at(s, i), out))
+    }
+}
+
+// ---- options --------------------------------------------------------------------------------
+
+fn is_letters(s: string, i: int64, n: int64) -> boolean {
+    case i >= n of {
+        true -> true;
+        false -> {
+            c: int64 <- at(s, i);
+            case c == 110 or c == 101 or c == 69 of {
+                true -> is_letters(s, i + 1, n);
+                false -> false
+            }
+        }
+    }
+}
+
+// A '-' and then only the letters n, e and E, at least one. Any other argument is text, and
+// so is everything after it.
+fn is_option(s: string) -> boolean {
+    n: int64 <- length_bytes(s);
+    case n > 1 and starts_with(s, "-") of {
+        true -> is_letters(s, 1, n);
+        false -> false
+    }
+}
+
+// The -e or -E that is last in a group decides; with neither, what was so stays.
+fn escapes_after(s: string, i: int64, n: int64, escapes: boolean) -> boolean {
+    case i >= n of {
+        true -> escapes;
+        false -> case at(s, i) of {
+            101 -> escapes_after(s, i + 1, n, true);
+            69 -> escapes_after(s, i + 1, n, false);
+            _: int64 -> escapes_after(s, i + 1, n, escapes)
+        }
+    }
+}
+
+// ---- the command line -----------------------------------------------------------------------
+
+// The strings after the options, with a space before each but the first.
+fn strings(args: List[string, mem(normal)], newline: boolean, escapes: boolean, first: boolean, out: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
+    case args of {
+        []: List[string, mem(normal)] -> case newline of { true -> push(10, out); false -> out };
+        [h: string, t: List[string, mem(normal)]] -> {
+            spaced: List[int64, mem(normal)] <- case first of { true -> out; false -> push(32, out) };
+            case escapes of {
+                false -> strings(t, newline, escapes, false, plain(h, 0, length_bytes(h), spaced));
+                true -> {
+                    r: { out: List[int64, mem(normal)], stop: boolean } <- expand(h, 0, length_bytes(h), spaced);
+                    case r.stop of {
+                        true -> r.out;
+                        false -> strings(t, newline, escapes, false, r.out)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn options(args: List[string, mem(normal)], newline: boolean, escapes: boolean) -> List[int64, mem(normal)] {
+    case args of {
+        []: List[string, mem(normal)] -> strings(args, newline, escapes, true, no_bytes());
+        [h: string, t: List[string, mem(normal)]] -> case is_option(h) of {
+            true -> options(t, newline and not contains(h, "n"), escapes_after(h, 1, length_bytes(h), escapes));
+            false -> strings(args, newline, escapes, true, no_bytes())
+        }
+    }
+}
+
+fn help() -> string {
+    "Usage: echo [SHORT-OPTION]... [STRING]...\n  or:  echo LONG-OPTION\nEcho the STRING(s) to standard output.\n\n  -n             do not output the trailing newline\n  -e             enable interpretation of backslash escapes\n  -E             disable interpretation of backslash escapes (default)\n      --help     display this help and exit\n      --version  output version information and exit\n\nIf -e is in effect, the following sequences are recognized:\n\n  \\\\      backslash\n  \\a      alert (BEL)\n  \\b      backspace\n  \\c      produce no further output\n  \\e      escape\n  \\f      form feed\n  \\n      new line\n  \\r      carriage return\n  \\t      horizontal tab\n  \\v      vertical tab\n  \\0NNN   byte with octal value NNN (1 to 3 digits)\n  \\xHH    byte with hexadecimal value HH (1 to 2 digits)\n"
+}
+
+// The long option when args is that and nothing else, else "".
+fn sole(args: List[string, mem(normal)]) -> string {
+    case args of {
+        []: List[string, mem(normal)] -> "";
+        [h: string, t: List[string, mem(normal)]] -> alone(h, t)
+    }
+}
+
+fn alone(h: string, t: List[string, mem(normal)]) -> string {
+    case t of {
+        []: List[string, mem(normal)] -> h;
+        [_h: string, _t: List[string, mem(normal)]] -> ""
+    }
+}
+
+fn output(args: List[string, mem(normal)]) -> string {
+    case sole(args) of {
+        "--help" -> help();
+        "--version" -> "echo (silica-examples) 1.0\n";
+        _: string -> text_of(options(args, true, false))
+    }
+}
+
+fn main() -> int64 {
+    sequence proc[device_io]
+        args: List[string, mem(normal)] <- program_args();
+        _: atom <- print(output(args))
+    produces
+        pure 0
+    end
+}

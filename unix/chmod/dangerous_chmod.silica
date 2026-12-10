@@ -1,0 +1,634 @@
+// chmod: change the modes of files, in Silica.
+//
+//   silica run unix/chmod -- [-cfvRhHLP] [--reference=rfile | mode] file ...
+//
+// It does what GNU chmod does, option for option; see README.md.
+//
+// Silica has no built-in for modes or folders, so the system calls are made by the FFI workers of
+// three extensions (path looks, fs changes, process knows the umask; see ci-setup.sh). The
+// changer actor below casts them one request at a time and goes on when the answer comes back as
+// a (:path_reply, raw), (:fs_reply, raw) or (:process_reply, raw) message. Its phase says what
+// it waits for:
+//
+//   :umask      the umask (process)
+//   :reference  with --reference: what the mode of that file is (path)
+//   :root       with -R --preserve-root: which folder is "/" (path)
+//   :info       what the current file is (path)
+//   :chmod      its mode to be changed (fs)
+//   :list       with -R: the names in it, if it is a folder (path)
+//
+// Exit status: 0 when every file was done, else 1.
+module dangerous_chmod;
+
+use path_fs;
+use dangerous_path_fs;
+use fs;
+use dangerous_fs;
+use process;
+use dangerous_process;
+use dangerous_io;
+use chmod_options;
+use chmod_mode;
+
+// ---- output ---------------------------------------------------------------------------------
+
+fn say(s: string) -> atom {
+    sequence proc[device_io]
+        o: atom <- println(s)
+    produces
+        pure o
+    end
+}
+
+fn warn(s: string) -> atom {
+    sequence proc[device_io]
+        o: atom <- println_stderr(concat("chmod: ", s))
+    produces
+        pure o
+    end
+}
+
+fn try_help() -> atom {
+    sequence proc[device_io]
+        o: atom <- println_stderr("Try 'chmod --help' for more information.")
+    produces
+        pure o
+    end
+}
+
+fn join3(a: string, b: string, c: string) -> string {
+    concat(concat(a, b), c)
+}
+
+fn quoted(s: string) -> string {
+    join3("'", s, "'")
+}
+
+fn help() -> int64 {
+    _a: atom <- say("Usage: chmod [OPTION]... MODE[,MODE]... FILE...");
+    _b: atom <- say("  or:  chmod [OPTION]... OCTAL-MODE FILE...");
+    _c: atom <- say("  or:  chmod [OPTION]... --reference=RFILE FILE...");
+    _d: atom <- say("Change the mode of each FILE to MODE, or to the mode of RFILE.");
+    _e: atom <- say("");
+    _f: atom <- say("  -c, --changes          like verbose but report only when a change is made");
+    _g: atom <- say("  -f, --silent, --quiet  suppress most error messages");
+    _h: atom <- say("  -v, --verbose          output a diagnostic for every file processed");
+    _i: atom <- say("      --dereference      affect what a symbolic link leads to, not the link");
+    _j: atom <- say("  -h, --no-dereference   affect symbolic links themselves");
+    _k: atom <- say("      --no-preserve-root do not treat '/' specially (the default)");
+    _l: atom <- say("      --preserve-root    fail to operate recursively on '/'");
+    _m: atom <- say("      --reference=RFILE  use RFILE's mode instead of a MODE");
+    _n: atom <- say("  -R, --recursive        change files and directories recursively");
+    _o: atom <- say("  -H                     with -R, go into an operand that is a link to a directory");
+    _p: atom <- say("                         (the default)");
+    _q: atom <- say("  -L                     with -R, go into every link to a directory");
+    _r: atom <- say("  -P                     with -R, go into no links");
+    _s: atom <- say("      --help             display this help and exit");
+    _t: atom <- say("      --version          output version information and exit");
+    _u: atom <- say("");
+    _v: atom <- say("Each MODE is of the form '[ugoa]*([-+=]([rwxXst]*|[ugo]))+|[-+=]?[0-7]+'.");
+    0
+}
+
+// ---- the state ------------------------------------------------------------------------------
+//
+//   o       the options
+//   files   the operands not started yet
+//   frames  the folders -R is inside, the innermost first: path's answer
+//           with the names in it, the position of the next one, and the folders above it as "|id|id|"
+//   cur     the file at hand: its path, whether it is an operand, the folders above it, its id,
+//           its mode before and after, and whether to go into it
+//   env     the phase, the umask, the id of "/" ("" when not wanted), and the exit status so far
+
+fn with_cur(st: { o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], frames: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)], cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }, env: { phase: atom, mask: int64, root: string, status: int64 } }, cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }) -> { o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], frames: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)], cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }, env: { phase: atom, mask: int64, root: string, status: int64 } } {
+    { o: st.o, files: st.files, frames: st.frames, cur: cur, env: st.env }
+}
+
+fn with_frames(st: { o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], frames: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)], cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }, env: { phase: atom, mask: int64, root: string, status: int64 } }, frames: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)]) -> { o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], frames: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)], cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }, env: { phase: atom, mask: int64, root: string, status: int64 } } {
+    { o: st.o, files: st.files, frames: frames, cur: st.cur, env: st.env }
+}
+
+fn with_files(st: { o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], frames: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)], cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }, env: { phase: atom, mask: int64, root: string, status: int64 } }, files: List[string, mem(normal)]) -> { o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], frames: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)], cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }, env: { phase: atom, mask: int64, root: string, status: int64 } } {
+    { o: st.o, files: files, frames: st.frames, cur: st.cur, env: st.env }
+}
+
+fn with_phase(st: { o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], frames: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)], cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }, env: { phase: atom, mask: int64, root: string, status: int64 } }, phase: atom) -> { o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], frames: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)], cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }, env: { phase: atom, mask: int64, root: string, status: int64 } } {
+    { o: st.o, files: st.files, frames: st.frames, cur: st.cur, env: { phase: phase, mask: st.env.mask, root: st.env.root, status: st.env.status } }
+}
+
+fn with_env(st: { o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], frames: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)], cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }, env: { phase: atom, mask: int64, root: string, status: int64 } }, mask: int64, root: string, status: int64) -> { o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], frames: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)], cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }, env: { phase: atom, mask: int64, root: string, status: int64 } } {
+    { o: st.o, files: st.files, frames: st.frames, cur: st.cur, env: { phase: st.env.phase, mask: mask, root: root, status: status } }
+}
+
+fn failed(st: { o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], frames: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)], cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }, env: { phase: atom, mask: int64, root: string, status: int64 } }) -> { o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], frames: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)], cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }, env: { phase: atom, mask: int64, root: string, status: int64 } } {
+    with_env(st, st.env.mask, st.env.root, 1)
+}
+
+// The options with the mode s, for --reference.
+fn with_mode(st: { o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], frames: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)], cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }, env: { phase: atom, mask: int64, root: string, status: int64 } }, s: string) -> { o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], frames: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)], cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }, env: { phase: atom, mask: int64, root: string, status: int64 } } {
+    o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string } <- st.o;
+    changed: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string } <- { recurse: o.recurse, walk: o.walk, links: o.links, show: o.show, silent: o.silent, preserve: o.preserve, moded: o.moded, mode: s, referred: o.referred, reference: o.reference };
+    { o: changed, files: st.files, frames: st.frames, cur: st.cur, env: st.env }
+}
+
+fn file_at(path: string, top: boolean, above: string) -> { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean } {
+    { path: path, top: top, above: above, id: "", old: 0, new: 0, deep: false }
+}
+
+fn no_frames() -> List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)] {
+    sequence proc[mem(normal)]
+        xs: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)] <- empty[{ dir: string, names: string, pos: int64, above: string }, mem(normal)]()
+    produces
+        pure xs
+    end
+}
+
+fn push_frame(f: { dir: string, names: string, pos: int64, above: string }, xs: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)]) -> List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)] {
+    sequence proc[mem(normal)]
+        more: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)] <- prepend[{ dir: string, names: string, pos: int64, above: string }, mem(normal)](f, xs)
+    produces
+        pure more
+    end
+}
+
+// ---- requests -------------------------------------------------------------------------------
+
+// Asks path what the file path is: itself, and what it leads to if it is a link.
+fn ask_info(st: { o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], frames: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)], cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }, env: { phase: atom, mask: int64, root: string, status: int64 } }, me: actor_ref, path: string, phase: atom) -> { o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], frames: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)], cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }, env: { phase: atom, mask: int64, root: string, status: int64 } } {
+    _: boolean <- path_fs@request(:stat_both, me, 0, path);
+    with_phase(st, phase)
+}
+
+fn finish(st: { o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], frames: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)], cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }, env: { phase: atom, mask: int64, root: string, status: int64 } }, status: int64) -> { o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], frames: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)], cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }, env: { phase: atom, mask: int64, root: string, status: int64 } } {
+    sequence proc[concurrency]
+        _: boolean <- cast_exit(status)
+    produces
+        pure with_phase(st, :done)
+    end
+}
+
+// ---- answers --------------------------------------------------------------------------------
+//
+// An answer is the same record whichever worker it is from: whether the operation worked, else
+// the errno's name (from fs; "" from the others) and text, and the operation's result.
+
+fn too_large() -> { ok: boolean, error: string, why: string, value: int64, body: string } {
+    { ok: false, error: "", why: "answer too large", value: 0, body: "" }
+}
+
+fn from_path(text: string) -> { ok: boolean, error: string, why: string, value: int64, body: string } {
+    r: { id: int64, op: atom, ok: boolean, error_code: int64, error_text: string, value: int64, body: string } <- path_fs@decode(text);
+    { ok: r.ok, error: "", why: r.error_text, value: r.value, body: r.body }
+}
+
+fn from_fs(text: string) -> { ok: boolean, error: string, why: string, value: int64, body: string } {
+    r: { id: int64, op: atom, ok: boolean, value: int64, error_code: int64, error_name: string, error_text: string, body: string } <- fs@decode(text);
+    { ok: r.ok, error: r.error_name, why: r.error_text, value: r.value, body: r.body }
+}
+
+fn from_process(text: string) -> { ok: boolean, error: string, why: string, value: int64, body: string } {
+    r: { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string } <- process@decode(text);
+    { ok: r.ok, error: "", why: r.error_text, value: r.value, body: r.body }
+}
+
+// What ask_info's answer says: the file itself, or with led what it leads to.
+fn file_info(r: { ok: boolean, error: string, why: string, value: int64, body: string }, led: boolean) -> { kind: atom, mode: int64, id: string } {
+    first: { stat: { name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, dev: int64, ino: int64, identity: string, rdev: int64, modified_ns: int64, accessed_ns: int64, changed_ns: int64, blocks: int64, error: string }, next: int64 } <- path_fs@stat_at(r.body, 0);
+    chosen: { stat: { name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, dev: int64, ino: int64, identity: string, rdev: int64, modified_ns: int64, accessed_ns: int64, changed_ns: int64, blocks: int64, error: string }, next: int64 } <- case led of {
+        true -> path_fs@stat_at(r.body, first.next);
+        false -> first
+    };
+    s: { name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, dev: int64, ino: int64, identity: string, rdev: int64, modified_ns: int64, accessed_ns: int64, changed_ns: int64, blocks: int64, error: string } <- chosen.stat;
+    { kind: s.kind, mode: s.mode, id: s.identity }
+}
+
+// ---- text -----------------------------------------------------------------------------------
+
+// A name in a folder, as a path.
+fn joined(dir: string, name: string) -> string {
+    case ends_with(dir, "/") of {
+        true -> concat(dir, name);
+        false -> join3(dir, "/", name)
+    }
+}
+
+// ---- the walk -------------------------------------------------------------------------------
+
+// Starts the next file: the next name of the innermost folder, or else the next operand. Ends
+// the program when there is neither.
+fn next(st: { o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], frames: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)], cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }, env: { phase: atom, mask: int64, root: string, status: int64 } }, me: actor_ref) -> { o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], frames: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)], cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }, env: { phase: atom, mask: int64, root: string, status: int64 } } {
+    case st.frames of {
+        []: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)] -> next_operand(st, me);
+        [f: { dir: string, names: string, pos: int64, above: string }, outer: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)]] -> {
+            got: { name: string, kind: atom, next: int64 } <- path_fs@kind_at(f.names, f.pos);
+            case got.next < 0 of {
+                true -> next(with_frames(st, outer), me);
+                false -> {
+                    moved: { dir: string, names: string, pos: int64, above: string } <- { dir: f.dir, names: f.names, pos: got.next, above: f.above };
+                    there: { o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], frames: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)], cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }, env: { phase: atom, mask: int64, root: string, status: int64 } } <- with_frames(st, push_frame(moved, outer));
+                    look(there, me, file_at(joined(f.dir, got.name), false, f.above))
+                }
+            }
+        }
+    }
+}
+
+fn next_operand(st: { o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], frames: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)], cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }, env: { phase: atom, mask: int64, root: string, status: int64 } }, me: actor_ref) -> { o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], frames: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)], cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }, env: { phase: atom, mask: int64, root: string, status: int64 } } {
+    case st.files of {
+        []: List[string, mem(normal)] -> finish(st, st.env.status);
+        [h: string, t: List[string, mem(normal)]] -> look(with_files(st, t), me, file_at(h, true, "|"))
+    }
+}
+
+fn look(st: { o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], frames: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)], cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }, env: { phase: atom, mask: int64, root: string, status: int64 } }, me: actor_ref, cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }) -> { o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], frames: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)], cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }, env: { phase: atom, mask: int64, root: string, status: int64 } } {
+    ask_info(with_cur(st, cur), me, cur.path, :info)
+}
+
+// ---- starting up ----------------------------------------------------------------------------
+
+fn on_umask(r: { ok: boolean, error: string, why: string, value: int64, body: string }, st: { o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], frames: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)], cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }, env: { phase: atom, mask: int64, root: string, status: int64 } }, me: actor_ref) -> { o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], frames: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)], cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }, env: { phase: atom, mask: int64, root: string, status: int64 } } {
+    known: { o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], frames: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)], cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }, env: { phase: atom, mask: int64, root: string, status: int64 } } <- with_env(st, r.value, "", 0);
+    case st.o.referred of {
+        true -> ask_info(known, me, st.o.reference, :reference);
+        false -> case chmod_mode@adjust(st.o.mode, 0, false, r.value) < 0 of {
+            true -> {
+                _w: atom <- warn(concat("invalid mode: ", quoted(st.o.mode)));
+                _t: atom <- try_help();
+                finish(known, 1)
+            };
+            false -> begin(known, me)
+        }
+    }
+}
+
+fn no_reference(st: { o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], frames: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)], cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }, env: { phase: atom, mask: int64, root: string, status: int64 } }, why: string) -> { o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], frames: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)], cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }, env: { phase: atom, mask: int64, root: string, status: int64 } } {
+    _: atom <- warn(join3(concat("failed to get attributes of ", quoted(st.o.reference)), ": ", why));
+    finish(st, 1)
+}
+
+// The mode of the reference file, as five octal digits, stands in for a mode argument.
+fn on_reference(r: { ok: boolean, error: string, why: string, value: int64, body: string }, st: { o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], frames: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)], cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }, env: { phase: atom, mask: int64, root: string, status: int64 } }, me: actor_ref) -> { o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], frames: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)], cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }, env: { phase: atom, mask: int64, root: string, status: int64 } } {
+    case r.ok of {
+        false -> no_reference(st, r.why);
+        true -> {
+            file: { kind: atom, mode: int64, id: string } <- file_info(r, true);
+            case file.kind of {
+                :missing -> no_reference(st, "No such file or directory");
+                _: atom -> begin(with_mode(st, concat("0", chmod_mode@octal_text(file.mode))), me)
+            }
+        }
+    }
+}
+
+fn begin(st: { o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], frames: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)], cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }, env: { phase: atom, mask: int64, root: string, status: int64 } }, me: actor_ref) -> { o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], frames: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)], cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }, env: { phase: atom, mask: int64, root: string, status: int64 } } {
+    case st.o.recurse and st.o.preserve of {
+        true -> ask_info(st, me, "/", :root);
+        false -> next(st, me)
+    }
+}
+
+fn on_root(r: { ok: boolean, error: string, why: string, value: int64, body: string }, st: { o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], frames: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)], cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }, env: { phase: atom, mask: int64, root: string, status: int64 } }, me: actor_ref) -> { o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], frames: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)], cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }, env: { phase: atom, mask: int64, root: string, status: int64 } } {
+    case r.ok of {
+        true -> {
+            root: { kind: atom, mode: int64, id: string } <- file_info(r, true);
+            next(with_env(st, st.env.mask, root.id, st.env.status), me)
+        };
+        false -> {
+            _: atom <- warn(concat("failed to get attributes of '/': ", r.why));
+            finish(st, 1)
+        }
+    }
+}
+
+// ---- one file -------------------------------------------------------------------------------
+
+// Says so, with -v, when a file could not be reached.
+fn unreached(st: { o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], frames: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)], cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }, env: { phase: atom, mask: int64, root: string, status: int64 } }) -> { o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], frames: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)], cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }, env: { phase: atom, mask: int64, root: string, status: int64 } } {
+    _: atom <- case st.o.show == :all of {
+        true -> say(concat(quoted(st.cur.path), " could not be accessed"));
+        false -> :ok
+    };
+    failed(st)
+}
+
+fn complain(st: { o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], frames: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)], cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }, env: { phase: atom, mask: int64, root: string, status: int64 } }, what: string, why: string) -> atom {
+    case st.o.silent of {
+        true -> :ok;
+        false -> warn(concat(concat(what, quoted(st.cur.path)), why))
+    }
+}
+
+fn on_info(r: { ok: boolean, error: string, why: string, value: int64, body: string }, st: { o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], frames: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)], cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }, env: { phase: atom, mask: int64, root: string, status: int64 } }, me: actor_ref) -> { o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], frames: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)], cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }, env: { phase: atom, mask: int64, root: string, status: int64 } } {
+    case r.ok of {
+        false -> {
+            _: atom <- complain(st, "cannot access ", concat(": ", r.why));
+            next(unreached(st), me)
+        };
+        true -> {
+            file: { kind: atom, mode: int64, id: string } <- file_info(r, false);
+            case file.kind of {
+                :symlink -> on_link(r, st, me);
+                _: atom -> on_file(st, me, letter(file.kind), file.mode, file.id)
+            }
+        }
+    }
+}
+
+// d for a folder and o for any other file.
+fn letter(kind: atom) -> string {
+    case kind of {
+        :dir -> "d";
+        _: atom -> "o"
+    }
+}
+
+// Whether a symbolic link stands for what it leads to.
+fn follows(st: { o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], frames: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)], cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }, env: { phase: atom, mask: int64, root: string, status: int64 } }) -> boolean {
+    case st.o.links of {
+        :self -> false;
+        :follow -> true;
+        _: atom -> case st.cur.top of {
+            true -> not (st.o.recurse and st.o.walk == :p);
+            false -> st.o.walk == :l
+        }
+    }
+}
+
+fn on_link(r: { ok: boolean, error: string, why: string, value: int64, body: string }, st: { o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], frames: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)], cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }, env: { phase: atom, mask: int64, root: string, status: int64 } }, me: actor_ref) -> { o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], frames: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)], cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }, env: { phase: atom, mask: int64, root: string, status: int64 } } {
+    case follows(st) of {
+        true -> {
+            led: { kind: atom, mode: int64, id: string } <- file_info(r, true);
+            case led.kind of {
+                :missing -> {
+                    _: atom <- complain(st, "cannot operate on dangling symlink ", "");
+                    next(unreached(st), me)
+                };
+                _: atom -> on_file(st, me, concat(letter(led.kind), "l"), led.mode, led.id)
+            }
+        };
+        false -> case st.o.links == :self of {
+            true -> {
+                own: { kind: atom, mode: int64, id: string } <- file_info(r, false);
+                on_file(st, me, "l", own.mode, own.id)
+            };
+            false -> next(passed_over(st), me)
+        }
+    }
+}
+
+// A link that is left alone, and so is what it leads to.
+fn passed_over(st: { o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], frames: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)], cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }, env: { phase: atom, mask: int64, root: string, status: int64 } }) -> { o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], frames: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)], cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }, env: { phase: atom, mask: int64, root: string, status: int64 } } {
+    _: atom <- case st.o.show == :all of {
+        true -> say(join3("neither symbolic link ", quoted(st.cur.path), " nor referent has been changed"));
+        false -> :ok
+    };
+    st
+}
+
+// A file to change. kind is d for a folder, o for another file, dl or ol for those through a
+// link, and l for a link itself.
+fn on_file(st: { o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], frames: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)], cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }, env: { phase: atom, mask: int64, root: string, status: int64 } }, me: actor_ref, kind: string, old: int64, id: string) -> { o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], frames: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)], cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }, env: { phase: atom, mask: int64, root: string, status: int64 } } {
+    c: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean } <- st.cur;
+    case st.env.root == id of {
+        true -> {
+            _w: atom <- warn(concat("it is dangerous to operate recursively on ", case c.path == "/" of {
+                true -> "'/'";
+                false -> concat(quoted(c.path), " (same as '/')")
+            }));
+            _o: atom <- warn("use --no-preserve-root to override this failsafe");
+            next(failed(st), me)
+        };
+        false -> {
+            dir: boolean <- starts_with(kind, "d");
+            mode: int64 <- chmod_mode@adjust(st.o.mode, old, dir, st.env.mask);
+            // -R goes through links to folders as -H, -L and -P say, but never into a folder
+            // it is already inside.
+            through: boolean <- kind == "d" or st.o.walk == :l or (c.top and st.o.walk == :h);
+            deep: boolean <- st.o.recurse and dir and through and not contains(c.above, join3("|", id, "|"));
+            chosen: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean } <- { path: c.path, top: c.top, above: c.above, id: id, old: old, new: mode, deep: deep };
+            follow: int64 <- case kind == "l" of { true -> 0; false -> 1 };
+            _: boolean <- fs@request(:chmod, me, 0, mode, 4095, follow, c.path);
+            with_phase(with_cur(st, chosen), :chmod)
+        }
+    }
+}
+
+// "0644 (rw-r--r--)"
+fn shown(mode: int64) -> string {
+    concat(chmod_mode@octal_text(mode), concat(concat(" (", chmod_mode@letters_text(mode)), ")"))
+}
+
+fn from_to(c: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }) -> string {
+    concat(join3(" from ", shown(c.old), " to "), shown(c.new))
+}
+
+// What -v and -c print for a file whose mode is now after.
+fn report(st: { o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], frames: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)], cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }, env: { phase: atom, mask: int64, root: string, status: int64 } }, after: int64) -> atom {
+    c: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean } <- st.cur;
+    case after == c.old of {
+        true -> case st.o.show == :all of {
+            true -> say(join3("mode of ", quoted(c.path), concat(" retained as ", shown(c.new))));
+            false -> :ok
+        };
+        false -> case st.o.show == :no of {
+            true -> :ok;
+            false -> say(join3("mode of ", quoted(c.path), concat(" changed", from_to(c))))
+        }
+    }
+}
+
+// "chmod -w file" reads as if it took every w away, but the umask may keep some: GNU says so.
+// It is asked only of a mode that was written as an option.
+fn surprising(st: { o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], frames: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)], cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }, env: { phase: atom, mask: int64, root: string, status: int64 } }, dir: boolean) -> { o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], frames: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)], cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }, env: { phase: atom, mask: int64, root: string, status: int64 } } {
+    c: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean } <- st.cur;
+    case st.o.moded of {
+        false -> st;
+        true -> {
+            naive: int64 <- chmod_mode@adjust(st.o.mode, c.old, dir, 0);
+            case chmod_mode@takes_away(c.new, naive) of {
+                false -> st;
+                true -> {
+                    _: atom <- warn(concat(join3(c.path, ": new permissions are ", chmod_mode@letters_text(c.new)), concat(", not ", chmod_mode@letters_text(naive))));
+                    failed(st)
+                }
+            }
+        }
+    }
+}
+
+fn on_chmod(r: { ok: boolean, error: string, why: string, value: int64, body: string }, st: { o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], frames: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)], cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }, env: { phase: atom, mask: int64, root: string, status: int64 } }, me: actor_ref) -> { o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], frames: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)], cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }, env: { phase: atom, mask: int64, root: string, status: int64 } } {
+    case r.ok of {
+        true -> {
+            _: atom <- report(st, r.value);
+            go_into(surprising(st, st.cur.deep), me)
+        };
+        false -> case r.error == "ENOTSUP" and not follows(st) of {
+            true -> next(passed_over(st), me);
+            false -> {
+                _c: atom <- complain(st, "changing permissions of ", concat(": ", r.why));
+                _v: atom <- case st.o.show == :all of {
+                    true -> say(join3("failed to change mode of ", quoted(st.cur.path), from_to(st.cur)));
+                    false -> :ok
+                };
+                go_into(failed(st), me)
+            }
+        }
+    }
+}
+
+// Goes on inside the file, if it is a folder to go into, or else with the next one.
+fn go_into(st: { o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], frames: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)], cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }, env: { phase: atom, mask: int64, root: string, status: int64 } }, me: actor_ref) -> { o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], frames: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)], cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }, env: { phase: atom, mask: int64, root: string, status: int64 } } {
+    case st.cur.deep of {
+        true -> {
+            _: boolean <- path_fs@request(:list_kinds, me, 0, st.cur.path);
+            with_phase(st, :list)
+        };
+        false -> next(st, me)
+    }
+}
+
+fn on_list(r: { ok: boolean, error: string, why: string, value: int64, body: string }, st: { o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], frames: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)], cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }, env: { phase: atom, mask: int64, root: string, status: int64 } }, me: actor_ref) -> { o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], frames: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)], cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }, env: { phase: atom, mask: int64, root: string, status: int64 } } {
+    c: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean } <- st.cur;
+    case r.ok of {
+        true -> {
+            inside: { dir: string, names: string, pos: int64, above: string } <- { dir: c.path, names: r.body, pos: path_fs@kinds_start(r.body), above: join3(c.above, c.id, "|") };
+            next(with_frames(st, push_frame(inside, st.frames)), me)
+        };
+        false -> {
+            _: atom <- complain(st, "cannot read directory ", concat(": ", r.why));
+            next(unreached(st), me)
+        }
+    }
+}
+
+// One answer from a worker.
+fn step(r: { ok: boolean, error: string, why: string, value: int64, body: string }, st: { o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], frames: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)], cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }, env: { phase: atom, mask: int64, root: string, status: int64 } }, me: actor_ref) -> { o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], frames: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)], cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }, env: { phase: atom, mask: int64, root: string, status: int64 } } {
+    case st.env.phase of {
+        :umask -> on_umask(r, st, me);
+        :reference -> on_reference(r, st, me);
+        :root -> on_root(r, st, me);
+        :info -> on_info(r, st, me);
+        :chmod -> on_chmod(r, st, me);
+        _: atom -> on_list(r, st, me)
+    }
+}
+
+// The answer's bytes come from C, so they are external-danger-touched: they are re-created
+// here, in the handler that receives them, before anything reads them.
+fn changer(msg: (:path_reply, string) | (:fs_reply, string) | (:process_reply, string), st: { o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], frames: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)], cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }, env: { phase: atom, mask: int64, root: string, status: int64 } }) -> (:no_reply, { o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], frames: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)], cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }, env: { phase: atom, mask: int64, root: string, status: int64 } }) {
+    case msg of {
+        (:path_reply, raw: string) -> {
+            sequence proc[transport, concurrency]
+                me: actor_ref <- self();
+                rc: (:ok, string) | (:rejected, atom) <- recreate(raw, { max_bytes: 67108864 });
+                after: { o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], frames: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)], cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }, env: { phase: atom, mask: int64, root: string, status: int64 } } <- case rc of {
+                    (:ok, text: string) -> step(from_path(text), st, me);
+                    (:rejected, _why: atom) -> step(too_large(), st, me)
+                }
+            produces
+                pure (:no_reply, after)
+            end
+        };
+        (:fs_reply, raw: string) -> {
+            sequence proc[transport, concurrency]
+                me: actor_ref <- self();
+                rc: (:ok, string) | (:rejected, atom) <- recreate(raw, { max_bytes: 67108864 });
+                after: { o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], frames: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)], cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }, env: { phase: atom, mask: int64, root: string, status: int64 } } <- case rc of {
+                    (:ok, text: string) -> step(from_fs(text), st, me);
+                    (:rejected, _why: atom) -> step(too_large(), st, me)
+                }
+            produces
+                pure (:no_reply, after)
+            end
+        };
+        (:process_reply, raw: string) -> {
+            sequence proc[transport, concurrency]
+                me: actor_ref <- self();
+                rc: (:ok, string) | (:rejected, atom) <- recreate(raw, { max_bytes: 67108864 });
+                after: { o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], frames: List[{ dir: string, names: string, pos: int64, above: string }, mem(normal)], cur: { path: string, top: boolean, above: string, id: string, old: int64, new: int64, deep: boolean }, env: { phase: atom, mask: int64, root: string, status: int64 } } <- case rc of {
+                    (:ok, text: string) -> step(from_process(text), st, me);
+                    (:rejected, _why: atom) -> step(too_large(), st, me)
+                }
+            produces
+                pure (:no_reply, after)
+            end
+        }
+    }
+}
+
+// ---- main -----------------------------------------------------------------------------------
+
+// If an actor fails, its report goes to standard error and the program ends with status 1.
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[device_io, concurrency]
+        _w: atom <- println_stderr(report);
+        _x: boolean <- cast_exit(1)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// Starts the workers and the changer, and asks the first question; the changer ends the program.
+fn start(o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)]) -> boolean {
+    sequence proc[concurrency]
+        rep: actor_ref <- spawn(0, reporter, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _r: atom <- register_failure_reporter(rep);
+        _p: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_path_fs@worker, :dangerous_path_worker, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _f: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_fs@worker, :dangerous_fs_worker, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _q: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_process@worker, :dangerous_process_worker, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        me: actor_ref <- spawn({ o: o, files: files, frames: no_frames(), cur: file_at("", true, "|"), env: { phase: :umask, mask: 0, root: "", status: 0 } }, changer, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        asked: boolean <- process@request(:umask, me, 0, "")
+    produces
+        pure asked
+    end
+}
+
+fn fatal(message: string) -> int64 {
+    _: atom <- warn(message);
+    1
+}
+
+fn usage_error(message: string) -> int64 {
+    _m: atom <- warn(message);
+    _t: atom <- try_help();
+    1
+}
+
+fn version() -> int64 {
+    _: atom <- say("chmod (silica-examples) 1.0");
+    0
+}
+
+// What to do when there is nothing to change, and the exit status.
+fn other(act: atom, bad: string) -> int64 {
+    case act of {
+        :help -> help();
+        :version -> version();
+        :fatal -> fatal(bad);
+        _: atom -> usage_error(bad)
+    }
+}
+
+// wait_for_exit reads standard input, which belongs to the caller: in
+// `while read f; do chmod +x "$f"; done < list` it would take the rest of the list. It finds
+// nothing there because dangerous_io, which is used only for this, moves standard input away.
+fn main() -> int64 {
+    sequence proc[device_io, concurrency]
+        args: List[string, mem(normal)] <- program_args();
+        p: { opts: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], act: atom, bad: string } <- chmod_options@parse(args);
+        started: boolean <- case p.act == :run of {
+            true -> start(p.opts, p.files);
+            false -> false
+        };
+        code: int64 <- case started of {
+            true -> wait_for_exit();
+            false -> other(p.act, p.bad)
+        }
+    produces
+        pure code
+    end
+}

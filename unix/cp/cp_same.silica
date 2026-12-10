@@ -1,0 +1,87 @@
+// cp_same: are the source and the destination the same file, and is that a problem?
+module cp_same;
+
+use cp_text;
+use cp_sys;
+
+export same/2;
+export verdict/5;
+
+fn same(a: { ok: boolean, code: string, why: string, kind: atom, mode: int64, size: int64, dev: int64, ino: int64, links: int64, uid: int64, gid: int64, atime: int64, mtime: int64, rdev: int64, blocks: int64 }, b: { ok: boolean, code: string, why: string, kind: atom, mode: int64, size: int64, dev: int64, ino: int64, links: int64, uid: int64, gid: int64, atime: int64, mtime: int64, rdev: int64, blocks: int64 }) -> boolean {
+    a.ok and b.ok and a.dev == b.dev and a.ino == b.ino
+}
+
+// The same name in the same folder.
+fn same_name(a: string, b: string) -> boolean {
+    cp_text@base(a) == cp_text@base(b) and same(cp_sys@info(cp_text@folder(a), true), cp_sys@info(cp_text@folder(b), true))
+}
+
+// With -P: s and d were not followed, and are the same or are both symbolic links, or may
+// lead to the same file.
+fn not_followed(o: { recursive: boolean, follow: atom, keep_mode: boolean, keep_owner: boolean, keep_times: boolean, keep_links: boolean, plain_mode: boolean, force: boolean, verbose: boolean, clobber: atom, update: atom, how: atom, backup: atom, suffix: string, into: string, exact: boolean, one_fs: boolean, parents: boolean, remove: boolean, strip: boolean, attr_only: boolean, contents: boolean, sparse: atom, keep_dir_links: boolean, many: boolean, umask: int64, user: int64 }, src: string, dst: string, s: { ok: boolean, code: string, why: string, kind: atom, mode: int64, size: int64, dev: int64, ino: int64, links: int64, uid: int64, gid: int64, atime: int64, mtime: int64, rdev: int64, blocks: int64 }, d: { ok: boolean, code: string, why: string, kind: atom, mode: int64, size: int64, dev: int64, ino: int64, links: int64, uid: int64, gid: int64, atime: int64, mtime: int64, rdev: int64, blocks: int64 }) -> atom {
+    case s.kind == :link and d.kind == :link of {
+        true -> case same_name(src, dst) of {
+            true -> :bad;
+            false -> case same(s, d) and o.backup == :none of { true -> :already; false -> :ok }
+        };
+        false -> case links_apart(o, src, dst, s, d) of {
+            :unsure -> case o.how == :symbolic and d.kind == :link of {
+                true -> :ok;
+                false -> case same(cp_sys@info(src, true), cp_sys@info(dst, true)) of {
+                    false -> :ok;
+                    true -> case o.how == :hard of {
+                        true -> case d.kind == :link of { true -> :ok; false -> :already };
+                        false -> :bad
+                    }
+                }
+            };
+            a: atom -> a
+        }
+    }
+}
+
+// s and d are the files themselves, links not followed: what that settles, or :unsure.
+fn links_apart(o: { recursive: boolean, follow: atom, keep_mode: boolean, keep_owner: boolean, keep_times: boolean, keep_links: boolean, plain_mode: boolean, force: boolean, verbose: boolean, clobber: atom, update: atom, how: atom, backup: atom, suffix: string, into: string, exact: boolean, one_fs: boolean, parents: boolean, remove: boolean, strip: boolean, attr_only: boolean, contents: boolean, sparse: atom, keep_dir_links: boolean, many: boolean, umask: int64, user: int64 }, src: string, dst: string, s: { ok: boolean, code: string, why: string, kind: atom, mode: int64, size: int64, dev: int64, ino: int64, links: int64, uid: int64, gid: int64, atime: int64, mtime: int64, rdev: int64, blocks: int64 }, d: { ok: boolean, code: string, why: string, kind: atom, mode: int64, size: int64, dev: int64, ino: int64, links: int64, uid: int64, gid: int64, atime: int64, mtime: int64, rdev: int64, blocks: int64 }) -> atom {
+    case o.backup == :none of {
+        false -> case same(s, d) of {
+            false -> case not (o.follow == :never) and s.kind == :link and not (d.kind == :link) of { true -> :bad; false -> :ok };
+            true -> case same_name(src, dst) of { true -> :bad; false -> :ok }
+        };
+        true -> case o.remove and (d.kind == :link or (same(s, d) and s.links > 1 and not same_name(src, dst))) of {
+            true -> :ok;
+            false -> case s.kind == :link or d.kind == :link of {
+                true -> :unsure;
+                false -> case same(s, d) of { true -> :unsure; false -> :ok }
+            }
+        }
+    }
+}
+
+// s and d, after following links as the options ask, are src and the existing dst. :ok when
+// they are different enough to copy, :already when there is nothing to do, :bad when they are
+// the same file. The rules are GNU cp's.
+fn verdict(o: { recursive: boolean, follow: atom, keep_mode: boolean, keep_owner: boolean, keep_times: boolean, keep_links: boolean, plain_mode: boolean, force: boolean, verbose: boolean, clobber: atom, update: atom, how: atom, backup: atom, suffix: string, into: string, exact: boolean, one_fs: boolean, parents: boolean, remove: boolean, strip: boolean, attr_only: boolean, contents: boolean, sparse: atom, keep_dir_links: boolean, many: boolean, umask: int64, user: int64 }, src: string, dst: string, s: { ok: boolean, code: string, why: string, kind: atom, mode: int64, size: int64, dev: int64, ino: int64, links: int64, uid: int64, gid: int64, atime: int64, mtime: int64, rdev: int64, blocks: int64 }, d: { ok: boolean, code: string, why: string, kind: atom, mode: int64, size: int64, dev: int64, ino: int64, links: int64, uid: int64, gid: int64, atime: int64, mtime: int64, rdev: int64, blocks: int64 }) -> atom {
+    case same(s, d) and o.how == :hard of {
+        true -> :already;
+        false -> case o.follow == :never of {
+            true -> case same(s, d) or s.kind == :link or d.kind == :link of {
+                true -> not_followed(o, src, dst, s, d);
+                false -> :ok
+            };
+            false -> case same(s, d) of {
+                false -> :ok;
+                true -> {
+                    sl: { ok: boolean, code: string, why: string, kind: atom, mode: int64, size: int64, dev: int64, ino: int64, links: int64, uid: int64, gid: int64, atime: int64, mtime: int64, rdev: int64, blocks: int64 } <- cp_sys@info(src, false);
+                    dl: { ok: boolean, code: string, why: string, kind: atom, mode: int64, size: int64, dev: int64, ino: int64, links: int64, uid: int64, gid: int64, atime: int64, mtime: int64, rdev: int64, blocks: int64 } <- cp_sys@info(dst, false);
+                    case sl.kind == :link and dl.kind == :link and o.remove of {
+                        true -> :ok;
+                        false -> case links_apart(o, src, dst, sl, dl) of {
+                            :unsure -> case o.how == :symbolic and dl.kind == :link of { true -> :ok; false -> :bad };
+                            a: atom -> a
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

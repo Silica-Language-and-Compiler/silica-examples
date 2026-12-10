@@ -1,0 +1,48 @@
+// grep_cells: the matcher's working memory, one buffer of 2097152 int64 cells. A handler makes it
+// (it reads as zeros) and passes it down, so compiling and matching can work in place.
+//
+// The map, by cell:
+//        0  registers (below)
+//      256  the DFA's table: state s on byte c is at 256 * s + c, for states 1 to 4095
+//  1048576  the program: three cells an instruction (grep_regex)
+//  1228800  one mark an instruction, for closures
+//  1290240  a list of instructions
+//  1351680  the instruction sets of the DFA's states (and, while compiling, bracket sets)
+//  1751680  four cells a DFA state: where its set is, its size, its context, its hash
+//  1768064  a hash table of the DFA's states
+//  1784448  the captures of back-references, position + 1 (0 is none)
+//  1786496  three cells for each context and byte: what the pattern's start leads to (grep_match)
+//  1788800  the instructions they refer to
+//
+// The registers:
+//   compiling   0 program length   1 error   2 syntax (0 basic, 1 extended, 2 fixed)
+//     3 ignore case   4 whole (1 words, 2 lines)   5 the byte that ends a line
+//     6 the pattern's end   7 groups so far   8 groups open   9 capture cells used
+//     10 whether the text has "\1".."\9"   11 ranges   12 byte sequences   13, 14 an interval
+//     27 the last bracket element   28 whether there are back-references
+//     41-49 the capture cell + 1 of each complete group
+//   matching    15 mark   16 list length   17 match seen   18 states   19 next free set cell
+//     20 times the table was cleared   21 line start   22 line end   23 the match's end
+//     24 the next free start cell   30, 31 the context of a closure: what is before it and after it
+//   lines       100-128 (grep_lines)
+module grep_cells;
+
+export get/3;
+export put/4;
+
+fn get(rg: region(L, normal), b: buf(L, normal, int64, 2097152), i: int64) -> int64 {
+    sequence proc[mem(normal)]
+        v: int64 <- read_buf(b, i)
+    produces
+        pure v
+    end
+}
+
+// Writes v and returns it.
+fn put(rg: region(L, normal), b: buf(L, normal, int64, 2097152), i: int64, v: int64) -> int64 {
+    sequence proc[mem(normal)]
+        _: atom <- write_buf(b, i, v)
+    produces
+        pure v
+    end
+}

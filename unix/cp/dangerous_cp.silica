@@ -1,0 +1,401 @@
+// cp: copy files and folders, in Silica.
+//
+//   silica run unix/cp -- [option ...] source ... destination
+//
+// It does what GNU cp does, option for option; see README.md.
+//
+// The copier actor does the work, calling cp_sys for whatever it needs of the system. That
+// comes from the FFI workers of four extensions (fs, io, path and process, in ext/), which
+// answer by message, so a few small actors turn it into a call: desk sends the request to the
+// right worker, the worker casts its answer to inbox, inbox puts it in box, and the copier
+// takes it from there.
+//
+// Exit status: 0 when everything was copied, else 1.
+module dangerous_cp;
+
+use dangerous_fs;
+use dangerous_io;
+use dangerous_path_fs;
+use dangerous_process;
+use fs;
+use io;
+use path_fs;
+use process;
+use cp_options;
+use cp_copy;
+use cp_sys;
+use cp_text;
+
+// ---- the actors -----------------------------------------------------------------------------
+
+// Sends a request to the worker of an extension, which answers inbox.
+fn desk(msg: (atom, atom, int64, int64, int64, string, string), inbox_ref: actor_ref) -> (:reply, int64, actor_ref) {
+    case msg of {
+        (who: atom, op: atom, a: int64, b: int64, c: int64, text: string, text2: string) -> {
+            _: boolean <- case who of {
+                :fs -> fs@request(op, inbox_ref, 0, a, b, c, text);
+                :fs2 -> fs@request2(op, inbox_ref, 0, a, b, c, text, text2);
+                :path -> path_fs@request(op, inbox_ref, 0, text);
+                :io -> io@request(op, inbox_ref, 0, a, b, text);
+                _: atom -> process@request(op, inbox_ref, 0, text)
+            };
+            (:reply, 0, inbox_ref)
+        }
+    }
+}
+
+// The answer's bytes come from C, so they are external-danger-touched: they are re-created
+// here, in the handler that receives them, before anything reads them.
+fn inbox(msg: (:fs_reply, string) | (:path_reply, string) | (:io_reply, string) | (:process_reply, string), state: int64) -> (:no_reply, int64) {
+    case msg of {
+        (:fs_reply, raw: string) -> {
+            sequence proc[transport, concurrency]
+                rc: (:ok, string) | (:rejected, atom) <- recreate(raw, { max_bytes: 1073741824 });
+                text: string <- case rc of { (:ok, t: string) -> t; (:rejected, _why: atom) -> "" };
+                _: string <- call_registered(:cp_box, (:put, text) impl ActorMessage {})
+            produces
+                pure (:no_reply, state)
+            end
+        };
+        (:path_reply, raw: string) -> {
+            sequence proc[transport, concurrency]
+                rc: (:ok, string) | (:rejected, atom) <- recreate(raw, { max_bytes: 1073741824 });
+                text: string <- case rc of { (:ok, t: string) -> t; (:rejected, _why: atom) -> "" };
+                _: string <- call_registered(:cp_box, (:put, text) impl ActorMessage {})
+            produces
+                pure (:no_reply, state)
+            end
+        };
+        (:io_reply, raw: string) -> {
+            sequence proc[transport, concurrency]
+                rc: (:ok, string) | (:rejected, atom) <- recreate(raw, { max_bytes: 1073741824 });
+                text: string <- case rc of { (:ok, t: string) -> t; (:rejected, _why: atom) -> "" };
+                _: string <- call_registered(:cp_box, (:put, text) impl ActorMessage {})
+            produces
+                pure (:no_reply, state)
+            end
+        };
+        (:process_reply, raw: string) -> {
+            sequence proc[transport, concurrency]
+                rc: (:ok, string) | (:rejected, atom) <- recreate(raw, { max_bytes: 1073741824 });
+                text: string <- case rc of { (:ok, t: string) -> t; (:rejected, _why: atom) -> "" };
+                _: string <- call_registered(:cp_box, (:put, text) impl ActorMessage {})
+            produces
+                pure (:no_reply, state)
+            end
+        }
+    }
+}
+
+// Holds one answer: (:put, s) puts it in, and (:take, _) takes it out, or gives "" when there
+// is none yet. An empty answer (the worker was out of memory) is held as "?", which no
+// extension's decode takes for a success.
+fn box(msg: (atom, string), held: string) -> (:reply, string, string) {
+    case msg of {
+        (:put, s: string) -> (:reply, "", case s == "" of { true -> "?"; false -> s });
+        (_: atom, _s: string) -> (:reply, held, "")
+    }
+}
+
+// Silica has no sleep. Called with a number of milliseconds, nap calls snore with that limit;
+// snore calls nap back, which is busy, so that call always runs out of time.
+fn nap(ms: int64, snorer: actor_ref) -> (:reply, int64, actor_ref) {
+    _: int64 <- case ms > 0 of { true -> doze(ms, snorer); false -> 0 };
+    (:reply, 0, snorer)
+}
+
+fn doze(ms: int64, snorer: actor_ref) -> int64 {
+    sequence proc[concurrency]
+        r: (:reply, int64) | :timeout <- call_with_timeout(snorer, 0 impl ActorMessage {}, to_uint64(ms))
+    produces
+        pure case r of { :timeout -> 0; (:reply, n: int64) -> n }
+    end
+}
+
+fn snore(msg: int64, state: int64) -> (:reply, int64, int64) {
+    sequence proc[concurrency]
+        r: int64 <- call_registered(:cp_nap, 0 impl ActorMessage {})
+    produces
+        pure (:reply, r + msg, state)
+    end
+}
+
+// If an actor fails, its report goes to standard error and the program ends with status 1.
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[device_io, concurrency]
+        _w: atom <- println_stderr(report);
+        _e: boolean <- cast_exit(1)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// ---- --parents ------------------------------------------------------------------------------
+
+// The end of the part of path, from i on, that is a parent of its last name; -1 when no more.
+fn parent_end(path: string, i: int64) -> int64 {
+    case i >= length_bytes(path) of {
+        true -> 0 - 1;
+        false -> case i > 0 and cp_text@at(path, i) == 47 and not (cp_text@at(path, i - 1) == 47) of {
+            true -> i;
+            false -> parent_end(path, i + 1)
+        }
+    }
+}
+
+// path without the slashes at its start.
+fn relative(path: string) -> string {
+    case starts_with(path, "/") of {
+        true -> relative(cp_text@slice(path, 1, length_bytes(path)));
+        false -> path
+    }
+}
+
+// Copies j, making the parents of j.src (those that end at i or later) in dir first, and
+// giving them the attributes to keep when they are done.
+fn with_parents(o: { recursive: boolean, follow: atom, keep_mode: boolean, keep_owner: boolean, keep_times: boolean, keep_links: boolean, plain_mode: boolean, force: boolean, verbose: boolean, clobber: atom, update: atom, how: atom, backup: atom, suffix: string, into: string, exact: boolean, one_fs: boolean, parents: boolean, remove: boolean, strip: boolean, attr_only: boolean, contents: boolean, sparse: atom, keep_dir_links: boolean, many: boolean, umask: int64, user: int64 }, dir: string, j: { src: string, dst: string, named: boolean, parent: int64, top_src: string, top_dst: string }, i: int64, st: { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } }) -> { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } } {
+    stop: int64 <- parent_end(j.src, i);
+    case stop < 0 of {
+        true -> cp_copy@copy(o, j, st);
+        false -> {
+            part: string <- cp_text@slice(j.src, 0, stop);
+            dst: string <- cp_text@inside(dir, relative(part));
+            s: { ok: boolean, code: string, why: string, kind: atom, mode: int64, size: int64, dev: int64, ino: int64, links: int64, uid: int64, gid: int64, atime: int64, mtime: int64, rdev: int64, blocks: int64 } <- cp_sys@info(part, true);
+            d: { ok: boolean, code: string, why: string, kind: atom, mode: int64, size: int64, dev: int64, ino: int64, links: int64, uid: int64, gid: int64, atime: int64, mtime: int64, rdev: int64, blocks: int64 } <- cp_sys@info(dst, true);
+            mode: int64 <- cp_text@without(cp_text@and_bits(s.mode, 511), o.umask);
+            case not s.ok of {
+                true -> cp_copy@problem(st, cp_text@join3(concat("failed to get attributes of ", cp_text@quoted(part)), ": ", s.why));
+                false -> case d.ok and not (d.kind == :folder) of {
+                    true -> cp_copy@problem(st, concat(cp_text@quoted(dst), " exists but is not a directory"));
+                    false -> {
+                        r: string <- case d.ok of { true -> "o"; false -> cp_sys@change(:make_dir, cp_text@or_bits(cp_text@and_bits(s.mode, 511), 448), 0 - 1, 0, dst) };
+                        case cp_sys@ok(r) of {
+                            false -> cp_copy@trouble(st, "cannot make directory", dst, r);
+                            true -> {
+                                _: atom <- case d.ok of { true -> :ok; false -> cp_copy@copied(o, cp_text@join3(part, " -> ", dst), "") };
+                                after: { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } } <- with_parents(o, dir, j, stop + 1, st);
+                                cp_copy@attributes(o, s, dst, case d.ok of { true -> 0 - 1; false -> mode }, after)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- the operands ---------------------------------------------------------------------------
+
+fn job(src: string, dst: string) -> { src: string, dst: string, named: boolean, parent: int64, top_src: string, top_dst: string } {
+    { src: src, dst: dst, named: true, parent: 0 - 1, top_src: src, top_dst: dst }
+}
+
+fn into_folder(o: { recursive: boolean, follow: atom, keep_mode: boolean, keep_owner: boolean, keep_times: boolean, keep_links: boolean, plain_mode: boolean, force: boolean, verbose: boolean, clobber: atom, update: atom, how: atom, backup: atom, suffix: string, into: string, exact: boolean, one_fs: boolean, parents: boolean, remove: boolean, strip: boolean, attr_only: boolean, contents: boolean, sparse: atom, keep_dir_links: boolean, many: boolean, umask: int64, user: int64 }, dir: string, files: List[string, mem(normal)], st: { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } }) -> { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } } {
+    case files of {
+        []: List[string, mem(normal)] -> st;
+        [h: string, t: List[string, mem(normal)]] -> {
+            src: string <- case o.strip or o.parents of { true -> cp_text@strip(h); false -> h };
+            next: { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } } <- case o.parents of {
+                true -> with_parents(o, dir, job(src, cp_text@inside(dir, relative(src))), 0, st);
+                false -> cp_copy@copy(o, job(src, case cp_text@base(src) == ".." of { true -> dir; false -> cp_text@inside(dir, cp_text@base(src)) }), st)
+            };
+            into_folder(o, dir, t, next)
+        }
+    }
+}
+
+fn fatal(s: string) -> int64 {
+    _: atom <- cp_copy@warn(s);
+    1
+}
+
+fn usage_error(s: string) -> int64 {
+    _: int64 <- fatal(s);
+    try_help()
+}
+
+fn try_help() -> int64 {
+    sequence proc[device_io]
+        _: atom <- println_stderr("Try 'cp --help' for more information.")
+    produces
+        pure 1
+    end
+}
+
+fn not_a_folder(what: string, path: string, d: { ok: boolean, code: string, why: string, kind: atom, mode: int64, size: int64, dev: int64, ino: int64, links: int64, uid: int64, gid: int64, atime: int64, mtime: int64, rdev: int64, blocks: int64 }) -> int64 {
+    fatal(cp_text@join3(cp_text@join3(what, " ", cp_text@quoted(path)), ": ", case d.ok of { true -> "Not a directory"; false -> d.why }))
+}
+
+fn second(xs: List[string, mem(normal)]) -> string {
+    case xs of {
+        []: List[string, mem(normal)] -> "";
+        [_h: string, t: List[string, mem(normal)]] -> cp_text@first(t)
+    }
+}
+
+fn third(xs: List[string, mem(normal)]) -> string {
+    case xs of {
+        []: List[string, mem(normal)] -> "";
+        [_h: string, t: List[string, mem(normal)]] -> second(t)
+    }
+}
+
+// There are at least two operands, and no -t.
+fn to_last(o: { recursive: boolean, follow: atom, keep_mode: boolean, keep_owner: boolean, keep_times: boolean, keep_links: boolean, plain_mode: boolean, force: boolean, verbose: boolean, clobber: atom, update: atom, how: atom, backup: atom, suffix: string, into: string, exact: boolean, one_fs: boolean, parents: boolean, remove: boolean, strip: boolean, attr_only: boolean, contents: boolean, sparse: atom, keep_dir_links: boolean, many: boolean, umask: int64, user: int64 }, files: List[string, mem(normal)], n: int64) -> int64 {
+    src: string <- case o.strip of { true -> cp_text@strip(cp_text@first(files)); false -> cp_text@first(files) };
+    dst: string <- cp_text@last(files);
+    case o.exact of {
+        true -> case n > 2 of {
+            true -> usage_error(concat("extra operand ", cp_text@quoted(third(files))));
+            false -> cp_copy@copy(o, job(src, dst), cp_copy@start()).status
+        };
+        false -> {
+            d: { ok: boolean, code: string, why: string, kind: atom, mode: int64, size: int64, dev: int64, ino: int64, links: int64, uid: int64, gid: int64, atime: int64, mtime: int64, rdev: int64, blocks: int64 } <- cp_sys@info(dst, true);
+            case d.ok and d.kind == :folder of {
+                true -> into_folder(o, dst, cp_text@all_but_last(files), cp_copy@start()).status;
+                false -> case n > 2 of {
+                    true -> not_a_folder("target", dst, d);
+                    false -> case o.parents of {
+                        true -> usage_error("with --parents, the destination must be a directory");
+                        false -> cp_copy@copy(o, job(src, dst), cp_copy@start()).status
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn copy_all(o: { recursive: boolean, follow: atom, keep_mode: boolean, keep_owner: boolean, keep_times: boolean, keep_links: boolean, plain_mode: boolean, force: boolean, verbose: boolean, clobber: atom, update: atom, how: atom, backup: atom, suffix: string, into: string, exact: boolean, one_fs: boolean, parents: boolean, remove: boolean, strip: boolean, attr_only: boolean, contents: boolean, sparse: atom, keep_dir_links: boolean, many: boolean, umask: int64, user: int64 }, files: List[string, mem(normal)], n: int64) -> int64 {
+    case o.into == "" of {
+        true -> to_last(o, files, n);
+        false -> {
+            d: { ok: boolean, code: string, why: string, kind: atom, mode: int64, size: int64, dev: int64, ino: int64, links: int64, uid: int64, gid: int64, atime: int64, mtime: int64, rdev: int64, blocks: int64 } <- cp_sys@info(o.into, true);
+            case d.ok and d.kind == :folder of {
+                true -> into_folder(o, o.into, files, cp_copy@start()).status;
+                false -> not_a_folder("target directory", o.into, d)
+            }
+        }
+    }
+}
+
+fn run(p: { sets: List[string, mem(normal)], files: List[string, mem(normal)], act: atom, bad: string }) -> int64 {
+    n: int64 <- cp_text@count(p.files);
+    env: { umask: int64, user: int64, control: string, suffix: string } <- { umask: cp_sys@umask(), user: cp_sys@user(), control: cp_sys@variable("VERSION_CONTROL"), suffix: cp_sys@variable("SIMPLE_BACKUP_SUFFIX") };
+    o: { recursive: boolean, follow: atom, keep_mode: boolean, keep_owner: boolean, keep_times: boolean, keep_links: boolean, plain_mode: boolean, force: boolean, verbose: boolean, clobber: atom, update: atom, how: atom, backup: atom, suffix: string, into: string, exact: boolean, one_fs: boolean, parents: boolean, remove: boolean, strip: boolean, attr_only: boolean, contents: boolean, sparse: atom, keep_dir_links: boolean, many: boolean, umask: int64, user: int64 } <- cp_options@options(p.sets, n > 1, env);
+    case n == 0 of {
+        true -> usage_error("missing file operand");
+        false -> case n == 1 and o.into == "" of {
+            true -> usage_error(concat("missing destination file operand after ", cp_text@quoted(cp_text@first(p.files))));
+            false -> copy_all(o, p.files, n)
+        }
+    }
+}
+
+// ---- main -----------------------------------------------------------------------------------
+
+fn help() -> int64 {
+    sequence proc[device_io]
+        _: atom <- println("Usage: cp [OPTION]... [-T] SOURCE DEST");
+        _: atom <- println("  or:  cp [OPTION]... SOURCE... DIRECTORY");
+        _: atom <- println("  or:  cp [OPTION]... -t DIRECTORY SOURCE...");
+        _: atom <- println("Copy SOURCE to DEST, or multiple SOURCE(s) to DIRECTORY.");
+        _: atom <- println("");
+        _: atom <- println("  -a, --archive                same as -dR --preserve=all");
+        _: atom <- println("      --attributes-only        don't copy the file data, just the attributes");
+        _: atom <- println("      --backup[=CONTROL]       make a backup of each existing destination file");
+        _: atom <- println("  -b                           like --backup but does not accept an argument");
+        _: atom <- println("      --copy-contents          copy contents of special files when recursive");
+        _: atom <- println("  -d                           same as --no-dereference --preserve=links");
+        _: atom <- println("      --debug                  same as -v");
+        _: atom <- println("  -f, --force                  if an existing destination file cannot be");
+        _: atom <- println("                                 opened, remove it and try again");
+        _: atom <- println("  -i, --interactive            prompt before overwrite");
+        _: atom <- println("  -H                           follow command-line symbolic links in SOURCE");
+        _: atom <- println("      --keep-directory-symlink  follow existing symlinks to directories");
+        _: atom <- println("  -l, --link                   hard link files instead of copying");
+        _: atom <- println("  -L, --dereference            always follow symbolic links in SOURCE");
+        _: atom <- println("  -n, --no-clobber             do not overwrite an existing file");
+        _: atom <- println("  -P, --no-dereference         never follow symbolic links in SOURCE");
+        _: atom <- println("  -p                           same as --preserve=mode,ownership,timestamps");
+        _: atom <- println("      --preserve[=ATTR_LIST]   preserve the specified attributes: mode,");
+        _: atom <- println("                                 ownership, timestamps, links, all");
+        _: atom <- println("      --no-preserve=ATTR_LIST  don't preserve the specified attributes");
+        _: atom <- println("      --parents                use full source file name under DIRECTORY");
+        _: atom <- println("  -R, -r, --recursive          copy directories recursively");
+        _: atom <- println("      --reflink[=WHEN]         accepted; only auto and never");
+        _: atom <- println("      --remove-destination     remove each existing destination file before");
+        _: atom <- println("                                 attempting to open it");
+        _: atom <- println("      --sparse=WHEN            make sparse files: auto, always, never");
+        _: atom <- println("      --strip-trailing-slashes  remove trailing slashes from each SOURCE");
+        _: atom <- println("  -s, --symbolic-link          make symbolic links instead of copying");
+        _: atom <- println("  -S, --suffix=SUFFIX          override the usual backup suffix");
+        _: atom <- println("  -t, --target-directory=DIRECTORY  copy all SOURCE arguments into DIRECTORY");
+        _: atom <- println("  -T, --no-target-directory    treat DEST as a normal file");
+        _: atom <- println("      --update[=UPDATE]        which existing files to replace: all, none,");
+        _: atom <- println("                                 none-fail, older (the default without =UPDATE)");
+        _: atom <- println("  -u                           same as --update=older");
+        _: atom <- println("  -v, --verbose                explain what is being done");
+        _: atom <- println("  -x, --one-file-system        stay on this file system");
+        _: atom <- println("  -Z, --context[=CTX]          accepted for compatibility, and ignored");
+        _: atom <- println("      --help        display this help and exit");
+        _: atom <- println("      --version     output version information and exit")
+    produces
+        pure 0
+    end
+}
+
+fn copier(msg: int64, p: { sets: List[string, mem(normal)], files: List[string, mem(normal)], act: atom, bad: string }) -> (:no_reply, { sets: List[string, mem(normal)], files: List[string, mem(normal)], act: atom, bad: string }) {
+    sequence proc[concurrency]
+        status: int64 <- run(p);
+        _: boolean <- cast_exit(status + msg)
+    produces
+        pure (:no_reply, p)
+    end
+}
+
+fn start(p: { sets: List[string, mem(normal)], files: List[string, mem(normal)], act: atom, bad: string }) -> boolean {
+    sequence proc[concurrency]
+        rep: actor_ref <- spawn(0, reporter, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _r: atom <- register_failure_reporter(rep);
+        _b: actor_ref <- spawn_registered("", box, :cp_box, stack_policy(0, :keep_high_water), state_policy(:keep_state_area));
+        answers: actor_ref <- spawn_registered(0, inbox, :cp_inbox, stack_policy(0, :keep_high_water), state_policy(:keep_state_area));
+        snorer: actor_ref <- spawn(0, snore, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _n: actor_ref <- spawn_registered(snorer, nap, :cp_nap, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _d: actor_ref <- spawn_registered(answers, desk, :cp_desk, stack_policy(0, :keep_high_water), state_policy(:keep_state_area));
+        _w0: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_fs@worker, :dangerous_fs_worker, stack_policy(0, :keep_high_water), state_policy(:keep_state_area));
+        _w1: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_path_fs@worker, :dangerous_path_worker, stack_policy(0, :keep_high_water), state_policy(:keep_state_area));
+        _w2: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_io@worker, :dangerous_io_worker, stack_policy(0, :keep_high_water), state_policy(:keep_state_area));
+        _w3: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_process@worker, :dangerous_process_worker, stack_policy(0, :keep_high_water), state_policy(:keep_state_area));
+        me: actor_ref <- spawn(p, copier, stack_policy(0, :keep_high_water), state_policy(:keep_state_area));
+        _s: boolean <- cast(me, 0 impl ActorMessage {})
+    produces
+        pure true
+    end
+}
+
+// Waiting in wait_for_exit is safe here though it reads standard input: extension io has
+// moved that to another descriptor.
+fn main() -> int64 {
+    sequence proc[device_io, concurrency]
+        args: List[string, mem(normal)] <- program_args();
+        p: { sets: List[string, mem(normal)], files: List[string, mem(normal)], act: atom, bad: string } <- cp_options@parse(args);
+        going: boolean <- case p.act == :run of { true -> start(p); false -> false };
+        code: int64 <- case going of {
+            true -> wait_for_exit();
+            false -> case p.act of {
+                :help -> help();
+                :version -> {
+                    _: atom <- cp_copy@say("cp (silica-examples) 1.0");
+                    0
+                };
+                _: atom -> usage_error(p.bad)
+            }
+        }
+    produces
+        pure code
+    end
+}

@@ -1,0 +1,48 @@
+// pwd_logical: whether $PWD may be the name of the current folder. Pure.
+module pwd_logical;
+
+export plausible/1;
+
+fn at(s: string, i: int64) -> int64 {
+    sequence proc[transport]
+        b: int64 <- byte_at(s, i)
+    produces
+        pure b
+    end
+}
+
+// Whether a name ends at i: a '/' is there, or the end of s.
+fn ends_at(s: string, i: int64) -> boolean {
+    case i >= length_bytes(s) of {
+        true -> true;
+        false -> at(s, i) == 47
+    }
+}
+
+fn dot_at(s: string, i: int64) -> boolean {
+    case i < length_bytes(s) of {
+        true -> at(s, i) == 46;
+        false -> false
+    }
+}
+
+// Whether a name that is "." or ".." starts at i.
+fn dots_at(s: string, i: int64) -> boolean {
+    dot_at(s, i) and (ends_at(s, i + 1) or (dot_at(s, i + 1) and ends_at(s, i + 2)))
+}
+
+// Whether s has a "." or ".." after some '/' at i or later.
+fn has_dots(s: string, i: int64) -> boolean {
+    case i >= length_bytes(s) of {
+        true -> false;
+        false -> case at(s, i) == 47 and dots_at(s, i + 1) of {
+            true -> true;
+            false -> has_dots(s, i + 1)
+        }
+    }
+}
+
+// An absolute path with no "." or ".." in it.
+fn plausible(path: string) -> boolean {
+    starts_with(path, "/") and not has_dots(path, 0)
+}

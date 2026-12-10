@@ -1,0 +1,230 @@
+// cat_format: what cat's options do to the text. Pure.
+//
+// The text comes in chunks that may end anywhere, so what one chunk leaves for the next is
+// kept in a place:
+//   line    -1 in the middle of a line; at the start of one, how many blank lines are just
+//           before it (2 for more)
+//   number  the number of the last line numbered
+//   held    with -E, whether the last chunk ended in a carriage return, which is not printed
+//           until it is known whether a newline follows
+//
+// The bytes of a chunk are copied in runs: the output is a list of pieces, most of them slices
+// of the chunk, joined at the end.
+module cat_format;
+
+export format/3;
+export flush/1;
+
+fn at(s: string, i: int64) -> int64 {
+    sequence proc[transport]
+        b: int64 <- byte_at(s, i)
+    produces
+        pure b
+    end
+}
+
+fn slice(s: string, start: int64, stop: int64) -> string {
+    sequence proc[mem(normal), transport]
+        out: string <- byte_slice(s, start, stop)
+    produces
+        pure out
+    end
+}
+
+// ---- pieces ---------------------------------------------------------------------------------
+
+fn no_pieces() -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        xs: List[string, mem(normal)] <- empty[string, mem(normal)]()
+    produces
+        pure xs
+    end
+}
+
+fn push(s: string, xs: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        more: List[string, mem(normal)] <- prepend[string, mem(normal)](s, xs)
+    produces
+        pure more
+    end
+}
+
+fn reversed(xs: List[string, mem(normal)], acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case xs of {
+        []: List[string, mem(normal)] -> acc;
+        [h: string, t: List[string, mem(normal)]] -> reversed(t, push(h, acc))
+    }
+}
+
+fn joined(pieces: List[string, mem(normal)]) -> string {
+    sequence proc[mem(normal), transport]
+        out: string <- join_bytes(pieces)
+    produces
+        pure out
+    end
+}
+
+// out with the bytes of s from start up to i.
+fn run(s: string, start: int64, i: int64, out: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case i > start of {
+        true -> push(slice(s, start, i), out);
+        false -> out
+    }
+}
+
+// ---- line numbers ---------------------------------------------------------------------------
+
+fn no_codes() -> List[int64, mem(normal)] {
+    sequence proc[mem(normal)]
+        xs: List[int64, mem(normal)] <- empty[int64, mem(normal)]()
+    produces
+        pure xs
+    end
+}
+
+// The digits of n in front of acc, with spaces before them to fill width.
+fn codes(n: int64, width: int64, acc: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
+    case n == 0 and width <= 0 of {
+        true -> acc;
+        false -> {
+            c: int64 <- case n == 0 of { true -> 32; false -> 48 + n % 10 };
+            sequence proc[mem(normal)]
+                more: List[int64, mem(normal)] <- prepend[int64, mem(normal)](c, acc)
+            produces
+                pure codes(n / 10, width - 1, more)
+            end
+        }
+    }
+}
+
+// "     7", and a tab.
+fn number_text(n: int64) -> string {
+    sequence proc[mem(normal), transport]
+        tab: List[int64, mem(normal)] <- prepend[int64, mem(normal)](9, no_codes());
+        all: List[int64, mem(normal)] <- codes(n, 6, tab);
+        out: string <- bytes_of(all)
+    produces
+        pure out
+    end
+}
+
+// ---- bytes ----------------------------------------------------------------------------------
+
+fn one_byte(b: int64) -> string {
+    sequence proc[mem(normal), transport]
+        all: List[int64, mem(normal)] <- prepend[int64, mem(normal)](b, no_codes());
+        out: string <- bytes_of(all)
+    produces
+        pure out
+    end
+}
+
+// A control or non-ASCII byte as -v shows it.
+fn shown(b: int64) -> string {
+    case b >= 128 of {
+        true -> concat("M-", case b - 128 >= 32 and b < 255 of { true -> one_byte(b - 128); false -> shown(b - 128) });
+        false -> case b == 127 of {
+            true -> "^?";
+            false -> concat("^", one_byte(b + 64))
+        }
+    }
+}
+
+// Whether the byte b, not a newline, is not simply copied. A carriage return matters to -E.
+fn special(b: int64, o: { controls: boolean, tabs: boolean, ends: boolean, squeeze: boolean, number: boolean, nonblank: boolean }) -> boolean {
+    case b >= 32 and b < 127 of {
+        true -> false;
+        false -> case b of {
+            9 -> o.tabs;
+            13 -> o.controls or o.ends;
+            _: int64 -> o.controls
+        }
+    }
+}
+
+// The index of the first byte from i that is a newline or special, or n.
+fn plain_until(s: string, i: int64, n: int64, o: { controls: boolean, tabs: boolean, ends: boolean, squeeze: boolean, number: boolean, nonblank: boolean }) -> int64 {
+    case i >= n of {
+        true -> i;
+        false -> {
+            b: int64 <- at(s, i);
+            case b == 10 or special(b, o) of {
+                true -> i;
+                false -> plain_until(s, i + 1, n, o)
+            }
+        }
+    }
+}
+
+// ---- a chunk --------------------------------------------------------------------------------
+
+// The newline at i, which makes the line count line. Nothing is copied from start yet.
+fn newline(s: string, start: int64, i: int64, o: { controls: boolean, tabs: boolean, ends: boolean, squeeze: boolean, number: boolean, nonblank: boolean }, line: int64, number: int64, out: List[string, mem(normal)]) -> { out: List[string, mem(normal)], line: int64, number: int64, held: boolean } {
+    case line >= 2 and o.squeeze of {
+        true -> chunk(s, i + 1, i + 1, o, 2, number, run(s, start, i, out));
+        false -> {
+            numbered: boolean <- line > 0 and o.number and not o.nonblank;
+            count: int64 <- case numbered of { true -> number + 1; false -> number };
+            before: List[string, mem(normal)] <- case numbered of { true -> push(number_text(count), run(s, start, i, out)); false -> out };
+            from: int64 <- case numbered of { true -> i; false -> start };
+            after: int64 <- case line > 2 of { true -> 2; false -> line };
+            case o.ends of {
+                true -> chunk(s, i, i + 1, o, after, count, push("$", run(s, from, i, before)));
+                false -> chunk(s, from, i + 1, o, after, count, before)
+            }
+        }
+    }
+}
+
+// The special byte b at i. out already has what comes before it.
+fn odd_byte(s: string, i: int64, b: int64, o: { controls: boolean, tabs: boolean, ends: boolean, squeeze: boolean, number: boolean, nonblank: boolean }, number: int64, out: List[string, mem(normal)]) -> { out: List[string, mem(normal)], line: int64, number: int64, held: boolean } {
+    case b == 13 and not o.controls of {
+        false -> chunk(s, i + 1, i + 1, o, 0 - 1, number, push(shown(b), out));
+        true -> case i + 1 >= length_bytes(s) of {
+            true -> { out: out, line: 0 - 1, number: number, held: true };
+            false -> case at(s, i + 1) == 10 of {
+                true -> chunk(s, i + 1, i + 1, o, 0 - 1, number, push("^M", out));
+                false -> chunk(s, i, i + 1, o, 0 - 1, number, out)
+            }
+        }
+    }
+}
+
+// The bytes of s from i, where line says where in a line i is. The bytes from start up to i
+// are to be copied as they are.
+fn chunk(s: string, start: int64, i: int64, o: { controls: boolean, tabs: boolean, ends: boolean, squeeze: boolean, number: boolean, nonblank: boolean }, line: int64, number: int64, out: List[string, mem(normal)]) -> { out: List[string, mem(normal)], line: int64, number: int64, held: boolean } {
+    n: int64 <- length_bytes(s);
+    case i >= n of {
+        true -> { out: run(s, start, n, out), line: line, number: number, held: false };
+        false -> {
+            b: int64 <- at(s, i);
+            case b == 10 of {
+                true -> newline(s, start, i, o, line + 1, number, out);
+                false -> case line >= 0 and o.number of {
+                    // The first byte of a line: number it, and look at it again.
+                    true -> chunk(s, i, i, o, 0 - 1, number + 1, push(number_text(number + 1), run(s, start, i, out)));
+                    false -> case special(b, o) of {
+                        true -> odd_byte(s, i, b, o, number, run(s, start, i, out));
+                        false -> chunk(s, start, plain_until(s, i + 1, n, o), o, 0 - 1, number, out)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The chunk s (not empty) as the options o show it, and the place after it.
+fn format(s: string, o: { controls: boolean, tabs: boolean, ends: boolean, squeeze: boolean, number: boolean, nonblank: boolean }, p: { line: int64, number: int64, held: boolean }) -> { text: string, place: { line: int64, number: int64, held: boolean } } {
+    // A carriage return held from the last chunk: it was the last byte of a run, mid-line.
+    first: List[string, mem(normal)] <- case p.held of {
+        true -> push(case at(s, 0) == 10 of { true -> "^M"; false -> "\r" }, no_pieces());
+        false -> no_pieces()
+    };
+    c: { out: List[string, mem(normal)], line: int64, number: int64, held: boolean } <- chunk(s, 0, 0, o, p.line, p.number, first);
+    { text: joined(reversed(c.out, no_pieces())), place: { line: c.line, number: c.number, held: c.held } }
+}
+
+// What is left to print when the last file has ended.
+fn flush(p: { line: int64, number: int64, held: boolean }) -> string {
+    case p.held of { true -> "\r"; false -> "" }
+}

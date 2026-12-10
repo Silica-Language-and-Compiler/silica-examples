@@ -1,0 +1,1093 @@
+// grep_regex: the regular-expression compiler. It reads POSIX basic and extended patterns, with
+// GNU's extensions, or fixed strings, and writes a program for grep_match into the working
+// memory (grep_cells).
+//
+// An instruction is three cells: an operation and two operands. Jumps are relative, so a piece
+// of program can be moved and copied, which is how repetition is compiled.
+//
+//   0 match                     the whole pattern has matched
+//   1 range lo hi               one byte from lo to hi
+//   2 split x y                 go on at both x and y
+//   3 jump x
+//   4 assert k                  0 ^   1 $   2 \<   3 \>   4 \b   5 \B, and for -w:
+//                               6 no word before   7 no word after
+//   5 save k                    a group starts or ends (only in patterns with back-references)
+//   6 again k                   the text of the group whose captures are at k, k + 1
+//   7 mark k, 8 check k         around the body of a loop: an empty turn ends the loop
+//
+// A program reads bytes, so a character beyond ASCII is a sequence of byte ranges, and a set of
+// characters is a choice between such sequences.
+module grep_regex;
+
+use grep_cells;
+use grep_text;
+
+export compile/4;
+export error_text/1;
+
+fn error_text(code: int64) -> string {
+    case code of {
+        1 -> "Unmatched [, [^, [:, [., or [=";
+        2 -> "Unmatched ( or \\(";
+        3 -> "Unmatched ) or \\)";
+        4 -> "Invalid preceding regular expression";
+        5 -> "Invalid range end";
+        6 -> "Unmatched \\{";
+        7 -> "Invalid content of \\{\\}";
+        8 -> "Invalid back reference";
+        9 -> "Trailing backslash";
+        10 -> "Invalid character class name";
+        11 -> "Regular expression too big";
+        12 -> "Invalid collation character";
+        _: int64 -> "character class syntax is [[:space:]], not [:space:]"
+    }
+}
+
+// ---- the program ----------------------------------------------------------------------------
+
+// Records the first error. The result is the pattern's end, so that parsing stops.
+fn fail(code: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    _: int64 <- case grep_cells@get(rg, b, 1) of { 0 -> grep_cells@put(rg, b, 1, code); e: int64 -> e };
+    grep_cells@get(rg, b, 6)
+}
+
+fn set(pc: int64, op: int64, x: int64, y: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    _a: int64 <- grep_cells@put(rg, b, 1048576 + 3 * pc, op);
+    _b: int64 <- grep_cells@put(rg, b, 1048577 + 3 * pc, x);
+    grep_cells@put(rg, b, 1048578 + 3 * pc, y)
+}
+
+// Adds an instruction and returns its index.
+fn emit(op: int64, x: int64, y: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    pc: int64 <- grep_cells@get(rg, b, 0);
+    case pc >= 60000 of {
+        true -> {
+            _: int64 <- fail(11, rg, b);
+            0
+        };
+        false -> {
+            _s: int64 <- set(pc, op, x, y, rg, b);
+            _n: int64 <- grep_cells@put(rg, b, 0, pc + 1);
+            pc
+        }
+    }
+}
+
+fn move_down(from: int64, low: int64, by: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    case from < low of {
+        true -> 0;
+        false -> {
+            _: int64 <- grep_cells@put(rg, b, from + by, grep_cells@get(rg, b, from));
+            move_down(from - 1, low, by, rg, b)
+        }
+    }
+}
+
+// Makes room for one instruction in front of the block that starts at s.
+fn shift(s: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    pc: int64 <- emit(0, 0, 0, rg, b);
+    case grep_cells@get(rg, b, 1) of {
+        0 -> move_down(1048575 + 3 * pc, 1048576 + 3 * s, 3, rg, b);
+        _: int64 -> 0
+    }
+}
+
+// Adds a copy of the n instructions from s on.
+fn copy(s: int64, n: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    case n <= 0 or grep_cells@get(rg, b, 1) != 0 of {
+        true -> 0;
+        false -> {
+            _: int64 <- emit(grep_cells@get(rg, b, 1048576 + 3 * s), grep_cells@get(rg, b, 1048577 + 3 * s), grep_cells@get(rg, b, 1048578 + 3 * s), rg, b);
+            copy(s + 1, n - 1, rg, b)
+        }
+    }
+}
+
+fn copies(s: int64, n: int64, times: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    case times <= 0 or grep_cells@get(rg, b, 1) != 0 of {
+        true -> 0;
+        false -> {
+            _: int64 <- copy(s, n, rg, b);
+            copies(s, n, times - 1, rg, b)
+        }
+    }
+}
+
+// Points the jump at jump_pc to the end of the program.
+fn land(jump_pc: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    grep_cells@put(rg, b, 1048577 + 3 * jump_pc, grep_cells@get(rg, b, 0) - jump_pc)
+}
+
+// A new capture cell.
+fn slot(count: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    k: int64 <- grep_cells@get(rg, b, 9);
+    case k + count > 2000 of {
+        true -> {
+            _: int64 <- fail(11, rg, b);
+            0
+        };
+        false -> {
+            _: int64 <- grep_cells@put(rg, b, 9, k + count);
+            k
+        }
+    }
+}
+
+// ---- repetition -----------------------------------------------------------------------------
+
+// Whether the block from s on needs mark and check when it is repeated: only the backtracker
+// looks at them, and a single byte is never an empty turn.
+fn guarded(s: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> boolean {
+    grep_cells@get(rg, b, 10) == 1 and grep_cells@get(rg, b, 0) - s > 1
+}
+
+// Puts mark and check around the block from s on.
+fn guard_block(s: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    case guarded(s, rg, b) of {
+        false -> 0;
+        true -> {
+            k: int64 <- slot(1, rg, b);
+            _s: int64 <- shift(s, rg, b);
+            _m: int64 <- set(s, 7, k, 0, rg, b);
+            emit(8, k, 0, rg, b)
+        }
+    }
+}
+
+fn star(s: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    _g: int64 <- guard_block(s, rg, b);
+    _s: int64 <- shift(s, rg, b);
+    j: int64 <- emit(3, 0, 0, rg, b);
+    _j: int64 <- grep_cells@put(rg, b, 1048577 + 3 * j, s - j);
+    set(s, 2, 1, grep_cells@get(rg, b, 0) - s, rg, b)
+}
+
+fn plus(s: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    _g: int64 <- guard_block(s, rg, b);
+    emit(2, s - grep_cells@get(rg, b, 0), 1, rg, b)
+}
+
+// left more turns of the n instructions from s on, each inside the one before.
+fn options(s: int64, n: int64, left: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    case left <= 0 or grep_cells@get(rg, b, 1) != 0 of {
+        true -> 0;
+        false -> {
+            _e: int64 <- emit(2, 1, left * (n + 1), rg, b);
+            _c: int64 <- copy(s, n, rg, b);
+            options(s, n, left - 1, rg, b)
+        }
+    }
+}
+
+// The block from s on, repeated low to high times (high -1: without end).
+fn repeat(s: int64, low: int64, high: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    n: int64 <- grep_cells@get(rg, b, 0) - s;
+    case n == 0 or grep_cells@get(rg, b, 1) != 0 of {
+        true -> 0;
+        false -> case high == 0 of {
+            true -> grep_cells@put(rg, b, 0, s);
+            false -> case low == 0 of {
+                true -> case high < 0 of {
+                    true -> star(s, rg, b);
+                    false -> {
+                        _s: int64 <- shift(s, rg, b);
+                        _p: int64 <- set(s, 2, 1, high * (n + 1), rg, b);
+                        options(s + 1, n, high - 1, rg, b)
+                    }
+                };
+                false -> {
+                    _c: int64 <- copies(s, n, low - 1, rg, b);
+                    case high < 0 of {
+                        true -> plus(s + (low - 1) * n, rg, b);
+                        false -> options(s, n, high - low, rg, b)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- sets of characters ---------------------------------------------------------------------
+//
+// A set is gathered as ranges of code points from cell 1351680 on (register 11 counts them),
+// sorted and merged to cell 1371680 on, and turned into byte sequences from cell 1391680 on
+// (register 12 counts them): nine cells each, the length and then the range of each byte.
+
+fn add(lo: int64, hi: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    n: int64 <- grep_cells@get(rg, b, 11);
+    case n >= 9000 of {
+        true -> fail(11, rg, b);
+        false -> {
+            _l: int64 <- grep_cells@put(rg, b, 1351680 + 2 * n, lo);
+            _h: int64 <- grep_cells@put(rg, b, 1351681 + 2 * n, hi);
+            grep_cells@put(rg, b, 11, n + 1)
+        }
+    }
+}
+
+fn sink(i: int64, lo: int64, hi: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    case i > 0 and grep_cells@get(rg, b, 1351678 + 2 * i) > lo of {
+        true -> {
+            _l: int64 <- grep_cells@put(rg, b, 1351680 + 2 * i, grep_cells@get(rg, b, 1351678 + 2 * i));
+            _h: int64 <- grep_cells@put(rg, b, 1351681 + 2 * i, grep_cells@get(rg, b, 1351679 + 2 * i));
+            sink(i - 1, lo, hi, rg, b)
+        };
+        false -> {
+            _m: int64 <- grep_cells@put(rg, b, 1351680 + 2 * i, lo);
+            grep_cells@put(rg, b, 1351681 + 2 * i, hi)
+        }
+    }
+}
+
+fn sort_from(i: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    case i >= grep_cells@get(rg, b, 11) of {
+        true -> 0;
+        false -> {
+            _: int64 <- sink(i, grep_cells@get(rg, b, 1351680 + 2 * i), grep_cells@get(rg, b, 1351681 + 2 * i), rg, b);
+            sort_from(i + 1, rg, b)
+        }
+    }
+}
+
+// Merges the sorted ranges from i on into the m ranges written so far; returns their number.
+fn merge_from(i: int64, m: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    case i >= grep_cells@get(rg, b, 11) of {
+        true -> m;
+        false -> {
+            lo: int64 <- grep_cells@get(rg, b, 1351680 + 2 * i);
+            hi: int64 <- grep_cells@get(rg, b, 1351681 + 2 * i);
+            last: int64 <- case m of { 0 -> 0 - 2; _: int64 -> grep_cells@get(rg, b, 1371679 + 2 * m) };
+            case lo <= last + 1 of {
+                true -> {
+                    _: int64 <- case hi > last of { true -> grep_cells@put(rg, b, 1371679 + 2 * m, hi); false -> 0 };
+                    merge_from(i + 1, m, rg, b)
+                };
+                false -> {
+                    _l: int64 <- grep_cells@put(rg, b, 1371680 + 2 * m, lo);
+                    _h: int64 <- grep_cells@put(rg, b, 1371681 + 2 * m, hi);
+                    merge_from(i + 1, m + 1, rg, b)
+                }
+            }
+        }
+    }
+}
+
+fn merged(rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    _: int64 <- sort_from(1, rg, b);
+    merge_from(0, 0, rg, b)
+}
+
+// Gathers what the m merged ranges leave out, from code point next on.
+fn complement(i: int64, m: int64, next: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    case i >= m of {
+        true -> case next <= 1114111 of { true -> add(next, 1114111, rg, b); false -> 0 };
+        false -> {
+            lo: int64 <- grep_cells@get(rg, b, 1371680 + 2 * i);
+            _: int64 <- case lo > next of { true -> add(next, lo - 1, rg, b); false -> 0 };
+            complement(i + 1, m, grep_cells@get(rg, b, 1371681 + 2 * i) + 1, rg, b)
+        }
+    }
+}
+
+// The other cases of the letters from c to hi.
+fn add_cases(c: int64, hi: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    case c > hi or c > 1215 of {
+        true -> 0;
+        false -> {
+            o: int64 <- grep_text@other_case(c);
+            _: int64 <- case o == c of { true -> 0; false -> add(o, o, rg, b) };
+            add_cases(c + 1, hi, rg, b)
+        }
+    }
+}
+
+fn fold_ranges(i: int64, n: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    case i >= n of {
+        true -> 0;
+        false -> {
+            _: int64 <- add_cases(grep_cells@get(rg, b, 1351680 + 2 * i), grep_cells@get(rg, b, 1351681 + 2 * i), rg, b);
+            fold_ranges(i + 1, n, rg, b)
+        }
+    }
+}
+
+// Byte k (0 first) of code point c written in n bytes.
+fn utf8_byte(c: int64, n: int64, k: int64) -> int64 {
+    case k == 0 of {
+        true -> case n of {
+            1 -> c;
+            2 -> 192 + c / 64;
+            3 -> 224 + c / 4096;
+            _: int64 -> 240 + c / 262144
+        };
+        false -> case n - k of {
+            1 -> 128 + c % 64;
+            2 -> 128 + c / 64 % 64;
+            _: int64 -> 128 + c / 4096 % 64
+        }
+    }
+}
+
+fn put_bytes(cell: int64, lo: int64, hi: int64, n: int64, k: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    case k >= n of {
+        true -> 0;
+        false -> {
+            _l: int64 <- grep_cells@put(rg, b, cell + 1 + 2 * k, utf8_byte(lo, n, k));
+            _h: int64 <- grep_cells@put(rg, b, cell + 2 + 2 * k, utf8_byte(hi, n, k));
+            put_bytes(cell, lo, hi, n, k + 1, rg, b)
+        }
+    }
+}
+
+fn put_sequence(lo: int64, hi: int64, n: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    k: int64 <- grep_cells@get(rg, b, 12);
+    case k >= 2000 of {
+        true -> fail(11, rg, b);
+        false -> {
+            _n: int64 <- grep_cells@put(rg, b, 1391680 + 9 * k, n);
+            _b: int64 <- put_bytes(1391680 + 9 * k, lo, hi, n, 0, rg, b);
+            grep_cells@put(rg, b, 12, k + 1)
+        }
+    }
+}
+
+fn both(lo: int64, middle: int64, hi: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    _: int64 <- sequences(lo, middle, rg, b);
+    sequences(middle + 1, hi, rg, b)
+}
+
+// Splits lo to hi, of n bytes each, until the bytes of the first and the last character span
+// exactly the characters between. block is 64, 4096 or 262144: what the last bytes count.
+fn split_blocks(lo: int64, hi: int64, n: int64, block: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    case n == 1 or (n == 2 and block > 64) or (n == 3 and block > 4096) or block > 262144 of {
+        true -> put_sequence(lo, hi, n, rg, b);
+        false -> case lo / block == hi / block of {
+            true -> split_blocks(lo, hi, n, block * 64, rg, b);
+            false -> case lo % block != 0 of {
+                true -> both(lo, lo - lo % block + block - 1, hi, rg, b);
+                false -> case hi % block != block - 1 of {
+                    true -> both(lo, hi - hi % block - 1, hi, rg, b);
+                    false -> split_blocks(lo, hi, n, block * 64, rg, b)
+                }
+            }
+        }
+    }
+}
+
+fn crosses(lo: int64, hi: int64, limit: int64) -> boolean {
+    lo <= limit and hi > limit
+}
+
+// The byte sequences of the code points lo to hi. The surrogates are not characters.
+fn sequences(lo: int64, hi: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    case lo > hi or grep_cells@get(rg, b, 1) != 0 of {
+        true -> 0;
+        false -> case crosses(lo, hi, 127) of {
+            true -> both(lo, 127, hi, rg, b);
+            false -> case crosses(lo, hi, 2047) of {
+                true -> both(lo, 2047, hi, rg, b);
+                false -> case crosses(lo, hi, 55295) of {
+                    true -> both(lo, 55295, hi, rg, b);
+                    false -> case lo >= 55296 and lo < 57344 of {
+                        true -> sequences(57344, hi, rg, b);
+                        false -> case crosses(lo, hi, 65535) of {
+                            true -> both(lo, 65535, hi, rg, b);
+                            false -> split_blocks(lo, hi, case lo < 128 of { true -> 1; false -> case lo < 2048 of { true -> 2; false -> case lo < 65536 of { true -> 3; false -> 4 } } }, 64, rg, b)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn ranges_to_sequences(i: int64, m: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    case i >= m of {
+        true -> 0;
+        false -> {
+            _: int64 <- sequences(grep_cells@get(rg, b, 1371680 + 2 * i), grep_cells@get(rg, b, 1371681 + 2 * i), rg, b);
+            ranges_to_sequences(i + 1, m, rg, b)
+        }
+    }
+}
+
+fn emit_bytes(cell: int64, n: int64, k: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    case k >= n of {
+        true -> 0;
+        false -> {
+            _: int64 <- emit(1, grep_cells@get(rg, b, cell + 1 + 2 * k), grep_cells@get(rg, b, cell + 2 + 2 * k), rg, b);
+            emit_bytes(cell, n, k + 1, rg, b)
+        }
+    }
+}
+
+fn emit_sequences(k: int64, count: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    cell: int64 <- 1391680 + 9 * k;
+    n: int64 <- grep_cells@get(rg, b, cell);
+    case k + 1 >= count of {
+        true -> emit_bytes(cell, n, 0, rg, b);
+        false -> {
+            _s: int64 <- emit(2, 1, n + 2, rg, b);
+            _b: int64 <- emit_bytes(cell, n, 0, rg, b);
+            _j: int64 <- emit(3, 0, 0, rg, b);
+            emit_sequences(k + 1, count, rg, b)
+        }
+    }
+}
+
+// Every jump from pc on goes to the end.
+fn land_all(pc: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    case pc >= grep_cells@get(rg, b, 0) of {
+        true -> 0;
+        false -> {
+            _: int64 <- case grep_cells@get(rg, b, 1048576 + 3 * pc) of { 3 -> land(pc, rg, b); _: int64 -> 0 };
+            land_all(pc + 1, rg, b)
+        }
+    }
+}
+
+// Compiles the gathered set, or with negate what it leaves out. A negated set never matches the
+// end of a line.
+fn emit_set(negate: boolean, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    _f: int64 <- case grep_cells@get(rg, b, 3) of { 1 -> fold_ranges(0, grep_cells@get(rg, b, 11), rg, b); _: int64 -> 0 };
+    _e: int64 <- case negate of { true -> add(grep_cells@get(rg, b, 5), grep_cells@get(rg, b, 5), rg, b); false -> 0 };
+    m: int64 <- merged(rg, b);
+    total: int64 <- case negate of {
+        false -> m;
+        true -> {
+            _z: int64 <- grep_cells@put(rg, b, 11, 0);
+            _c: int64 <- complement(0, m, 0, rg, b);
+            merged(rg, b)
+        }
+    };
+    _q: int64 <- grep_cells@put(rg, b, 12, 0);
+    _s: int64 <- ranges_to_sequences(0, total, rg, b);
+    start: int64 <- grep_cells@get(rg, b, 0);
+    case grep_cells@get(rg, b, 12) of {
+        0 -> emit(1, 1, 0, rg, b);
+        count: int64 -> {
+            _m: int64 <- emit_sequences(0, count, rg, b);
+            land_all(start, rg, b)
+        }
+    }
+}
+
+fn any_char(rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    _: int64 <- grep_cells@put(rg, b, 11, 0);
+    emit_set(true, rg, b)
+}
+
+// ---- named classes --------------------------------------------------------------------------
+
+fn letters(rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    _a: int64 <- add(65, 90, rg, b);
+    _b: int64 <- add(97, 122, rg, b);
+    _c: int64 <- add(170, 170, rg, b);
+    _d: int64 <- add(181, 181, rg, b);
+    _e: int64 <- add(186, 186, rg, b);
+    _f: int64 <- add(192, 214, rg, b);
+    _g: int64 <- add(216, 246, rg, b);
+    _h: int64 <- add(248, 705, rg, b);
+    _i: int64 <- add(880, 893, rg, b);
+    _j: int64 <- add(895, 1153, rg, b);
+    _k: int64 <- add(1162, 1415, rg, b);
+    _l: int64 <- add(1488, 1514, rg, b);
+    _m: int64 <- add(1568, 1610, rg, b);
+    _n: int64 <- add(2304, 4255, rg, b);
+    _o: int64 <- add(4256, 8188, rg, b);
+    _p: int64 <- add(11264, 11775, rg, b);
+    _q: int64 <- add(12353, 12438, rg, b);
+    _r: int64 <- add(12449, 12538, rg, b);
+    _s: int64 <- add(12549, 12686, rg, b);
+    _t: int64 <- add(13312, 19903, rg, b);
+    _u: int64 <- add(19968, 42124, rg, b);
+    _v: int64 <- add(42192, 43007, rg, b);
+    _w: int64 <- add(44032, 55203, rg, b);
+    _x: int64 <- add(63744, 64255, rg, b);
+    _y: int64 <- add(65313, 65338, rg, b);
+    _z: int64 <- add(65345, 65370, rg, b);
+    add(1048576, 205743, rg, b)
+}
+
+fn digits(rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    add(48, 57, rg, b)
+}
+
+fn punctuation(rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    _a: int64 <- add(33, 47, rg, b);
+    _b: int64 <- add(58, 64, rg, b);
+    _c: int64 <- add(91, 96, rg, b);
+    _d: int64 <- add(123, 126, rg, b);
+    _e: int64 <- add(161, 169, rg, b);
+    _f: int64 <- add(171, 180, rg, b);
+    _g: int64 <- add(182, 185, rg, b);
+    _h: int64 <- add(187, 191, rg, b);
+    _i: int64 <- add(215, 215, rg, b);
+    _j: int64 <- add(247, 247, rg, b);
+    _k: int64 <- add(8208, 8231, rg, b);
+    _l: int64 <- add(8240, 8286, rg, b);
+    _m: int64 <- add(8352, 8384, rg, b);
+    _n: int64 <- add(8592, 11263, rg, b);
+    _o: int64 <- add(12289, 12320, rg, b);
+    add(127744, 129791, rg, b)
+}
+
+fn spaces(rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    _a: int64 <- add(9, 13, rg, b);
+    _b: int64 <- add(32, 32, rg, b);
+    _c: int64 <- add(5760, 5760, rg, b);
+    _d: int64 <- add(8192, 8198, rg, b);
+    _e: int64 <- add(8200, 8202, rg, b);
+    _f: int64 <- add(8232, 8233, rg, b);
+    _g: int64 <- add(8287, 8287, rg, b);
+    add(12288, 12288, rg, b)
+}
+
+// Gathers a class; 0 when there is none of that name.
+fn add_class(name: string, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    case name of {
+        "alpha" -> one(letters(rg, b));
+        "digit" -> one(digits(rg, b));
+        "alnum" -> {
+            _: int64 <- letters(rg, b);
+            one(digits(rg, b))
+        };
+        "upper" -> {
+            _u: int64 <- add(65, 90, rg, b);
+            _v: int64 <- add(192, 214, rg, b);
+            _w: int64 <- add(216, 222, rg, b);
+            _x: int64 <- add(913, 939, rg, b);
+            one(add(1024, 1071, rg, b))
+        };
+        "lower" -> {
+            _u: int64 <- add(97, 122, rg, b);
+            _v: int64 <- add(223, 246, rg, b);
+            _w: int64 <- add(248, 255, rg, b);
+            _x: int64 <- add(940, 974, rg, b);
+            one(add(1072, 1119, rg, b))
+        };
+        "space" -> one(spaces(rg, b));
+        "blank" -> {
+            _: int64 <- add(9, 9, rg, b);
+            one(add(32, 32, rg, b))
+        };
+        "punct" -> one(punctuation(rg, b));
+        "print" -> {
+            _: int64 <- add(32, 126, rg, b);
+            one(add(160, 1114111, rg, b))
+        };
+        "graph" -> {
+            _: int64 <- add(33, 126, rg, b);
+            one(add(161, 1114111, rg, b))
+        };
+        "cntrl" -> {
+            _: int64 <- add(0, 31, rg, b);
+            one(add(127, 159, rg, b))
+        };
+        "xdigit" -> {
+            _d: int64 <- digits(rg, b);
+            _u: int64 <- add(65, 70, rg, b);
+            one(add(97, 102, rg, b))
+        };
+        _: string -> 0
+    }
+}
+
+fn one(_done: int64) -> int64 {
+    1
+}
+
+// \w, \s and, with negate, \W and \S.
+fn word_class(negate: boolean, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    _z: int64 <- grep_cells@put(rg, b, 11, 0);
+    _l: int64 <- letters(rg, b);
+    _d: int64 <- digits(rg, b);
+    _u: int64 <- add(95, 95, rg, b);
+    emit_set(negate, rg, b)
+}
+
+fn space_class(negate: boolean, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    _z: int64 <- grep_cells@put(rg, b, 11, 0);
+    _s: int64 <- spaces(rg, b);
+    emit_set(negate, rg, b)
+}
+
+// ---- bracket expressions --------------------------------------------------------------------
+
+// The byte at i of the pattern, or -1 at its end.
+fn peek_at(p: string, i: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    case i < grep_cells@get(rg, b, 6) of {
+        true -> grep_text@at(p, i);
+        false -> 0 - 1
+    }
+}
+
+// The index of "c]" from i on, or -1.
+fn closing(p: string, i: int64, c: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    case peek_at(p, i, rg, b) of {
+        x: int64 -> case x < 0 of {
+            true -> x;
+            false -> case x == c and peek_at(p, i + 1, rg, b) == 93 of {
+                true -> i;
+                false -> closing(p, i + 1, c, rg, b)
+            }
+        }
+    }
+}
+
+// The length of the character at i, 1 for a malformed byte.
+fn length_at(p: string, i: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    case grep_text@char_len(p, i, grep_cells@get(rg, b, 6)) of {
+        0 -> 1;
+        n: int64 -> n
+    }
+}
+
+// One character of a bracket expression, perhaps as [.x.] or [=x=]: register 27 gets it, and the
+// result is the index after it.
+fn element(p: string, i: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    c: int64 <- peek_at(p, i, rg, b);
+    d: int64 <- peek_at(p, i + 1, rg, b);
+    case c == 91 and (d == 46 or d == 61) of {
+        true -> {
+            e: int64 <- closing(p, i + 2, d, rg, b);
+            case e < 0 of {
+                true -> fail(1, rg, b);
+                false -> case e > i + 2 and length_at(p, i + 2, rg, b) == e - i - 2 of {
+                    false -> fail(12, rg, b);
+                    true -> {
+                        _: int64 <- grep_cells@put(rg, b, 27, grep_text@char_at(p, i + 2, e - i - 2));
+                        e + 2
+                    }
+                }
+            }
+        };
+        false -> case c < 0 of {
+            true -> fail(1, rg, b);
+            false -> {
+                _: int64 <- grep_cells@put(rg, b, 27, grep_text@char_at(p, i, grep_text@char_len(p, i, grep_cells@get(rg, b, 6))));
+                i + length_at(p, i, rg, b)
+            }
+        }
+    }
+}
+
+// The elements from i on, up to the ']'; the result is the index after it.
+fn elements(p: string, i: int64, first: boolean, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    c: int64 <- peek_at(p, i, rg, b);
+    case c < 0 of {
+        true -> fail(1, rg, b);
+        false -> case c == 93 and not first of {
+            true -> i + 1;
+            false -> case c == 91 and peek_at(p, i + 1, rg, b) == 58 of {
+                true -> {
+                    e: int64 <- closing(p, i + 2, 58, rg, b);
+                    case e < 0 of {
+                        true -> fail(1, rg, b);
+                        false -> case add_class(grep_text@slice(p, i + 2, e), rg, b) of {
+                            0 -> fail(10, rg, b);
+                            _: int64 -> elements(p, e + 2, false, rg, b)
+                        }
+                    }
+                };
+                false -> {
+                    next: int64 <- element(p, i, rg, b);
+                    elements(p, range_end(p, next, grep_cells@get(rg, b, 27), rg, b), false, rg, b)
+                }
+            }
+        }
+    }
+}
+
+// Gathers the element lo, or the range it starts; the result is the index after it.
+fn range_end(p: string, i: int64, lo: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    d: int64 <- peek_at(p, i + 1, rg, b);
+    case peek_at(p, i, rg, b) == 45 and d >= 0 and d != 93 of {
+        false -> {
+            _: int64 <- add(lo, lo, rg, b);
+            i
+        };
+        true -> {
+            next: int64 <- element(p, i + 1, rg, b);
+            hi: int64 <- grep_cells@get(rg, b, 27);
+            case lo > hi of {
+                true -> fail(5, rg, b);
+                false -> {
+                    _: int64 <- add(lo, hi, rg, b);
+                    next
+                }
+            }
+        }
+    }
+}
+
+fn bracket(p: string, i: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    negate: boolean <- peek_at(p, i, rg, b) == 94;
+    _z: int64 <- grep_cells@put(rg, b, 11, 0);
+    j: int64 <- elements(p, case negate of { true -> i + 1; false -> i }, true, rg, b);
+    case grep_cells@get(rg, b, 1) of {
+        0 -> case peek_at(p, i, rg, b) == 58 and j - 2 > i and grep_text@at(p, j - 2) == 58 of {
+            true -> fail(13, rg, b);
+            false -> {
+                _: int64 <- emit_set(negate, rg, b);
+                j
+            }
+        };
+        _: int64 -> j
+    }
+}
+
+// ---- atoms ----------------------------------------------------------------------------------
+
+fn literal_bytes(p: string, i: int64, stop: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    case i >= stop of {
+        true -> stop;
+        false -> {
+            c: int64 <- grep_text@at(p, i);
+            _: int64 <- emit(1, c, c, rg, b);
+            literal_bytes(p, i + 1, stop, rg, b)
+        }
+    }
+}
+
+// The character at i, as itself.
+fn literal(p: string, i: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    n: int64 <- grep_text@char_len(p, i, grep_cells@get(rg, b, 6));
+    c: int64 <- grep_text@char_at(p, i, n);
+    stop: int64 <- i + case n of { 0 -> 1; _: int64 -> n };
+    case grep_cells@get(rg, b, 3) == 1 and grep_text@other_case(c) != c of {
+        false -> literal_bytes(p, i, stop, rg, b);
+        true -> {
+            _z: int64 <- grep_cells@put(rg, b, 11, 0);
+            _a: int64 <- add(c, c, rg, b);
+            _s: int64 <- emit_set(false, rg, b);
+            stop
+        }
+    }
+}
+
+// next, after a piece of program has been written.
+fn after(_written: int64, next: int64) -> int64 {
+    next
+}
+
+fn assertion(kind: int64, next: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    after(emit(4, kind, 0, rg, b), next)
+}
+
+fn group(p: string, i: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    g: int64 <- grep_cells@get(rg, b, 7) + 1;
+    _g: int64 <- grep_cells@put(rg, b, 7, g);
+    saves: boolean <- grep_cells@get(rg, b, 10) == 1;
+    k: int64 <- case saves of { true -> slot(2, rg, b); false -> 0 };
+    _o: int64 <- case saves of { true -> emit(5, k, 0, rg, b); false -> 0 };
+    _d: int64 <- grep_cells@put(rg, b, 8, grep_cells@get(rg, b, 8) + 1);
+    j: int64 <- choice(p, i, rg, b);
+    case grep_cells@get(rg, b, 1) of {
+        0 -> case is_close(p, j, rg, b) of {
+            false -> fail(2, rg, b);
+            true -> {
+                _e: int64 <- grep_cells@put(rg, b, 8, grep_cells@get(rg, b, 8) - 1);
+                _c: int64 <- case saves of { true -> emit(5, k + 1, 0, rg, b); false -> 0 };
+                _n: int64 <- case g <= 9 of { true -> grep_cells@put(rg, b, 40 + g, k + 1); false -> 0 };
+                j + 2 - grep_cells@get(rg, b, 2)
+            }
+        };
+        _: int64 -> j
+    }
+}
+
+fn back_reference(g: int64, next: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    case grep_cells@get(rg, b, 40 + g) of {
+        0 -> fail(8, rg, b);
+        k: int64 -> {
+            _: int64 <- grep_cells@put(rg, b, 28, 1);
+            after(emit(6, k - 1, 0, rg, b), next)
+        }
+    }
+}
+
+// What follows a backslash, at i.
+fn escape(p: string, i: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    c: int64 <- peek_at(p, i, rg, b);
+    case c of {
+        60 -> assertion(2, i + 1, rg, b);
+        62 -> assertion(3, i + 1, rg, b);
+        98 -> assertion(4, i + 1, rg, b);
+        66 -> assertion(5, i + 1, rg, b);
+        96 -> assertion(0, i + 1, rg, b);
+        39 -> assertion(1, i + 1, rg, b);
+        119 -> after(word_class(false, rg, b), i + 1);
+        87 -> after(word_class(true, rg, b), i + 1);
+        115 -> after(space_class(false, rg, b), i + 1);
+        83 -> after(space_class(true, rg, b), i + 1);
+        _: int64 -> case c < 0 of {
+            true -> fail(9, rg, b);
+            false -> case c >= 49 and c <= 57 of {
+                true -> back_reference(c - 48, i + 1, rg, b);
+                false -> case grep_cells@get(rg, b, 2) == 0 and c == 40 of {
+                    true -> group(p, i + 1, rg, b);
+                    false -> case grep_cells@get(rg, b, 2) == 0 and c == 123 of {
+                        true -> fail(4, rg, b);
+                        false -> literal(p, i, rg, b)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Whether i is where a basic pattern's '$' is an anchor: at the end, or before \) or \|.
+fn ends_here(p: string, i: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> boolean {
+    c: int64 <- peek_at(p, i, rg, b);
+    d: int64 <- peek_at(p, i + 1, rg, b);
+    c < 0 or (c == 92 and (d == 41 or d == 124))
+}
+
+// The atom at i; first says whether it is the first of its branch. An extended pattern's
+// repetition with nothing to repeat is left for repetitions/4 to read.
+fn atom_at(p: string, i: int64, first: boolean, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    c: int64 <- grep_text@at(p, i);
+    extended: boolean <- grep_cells@get(rg, b, 2) == 1;
+    case c of {
+        91 -> bracket(p, i + 1, rg, b);
+        46 -> after(any_char(rg, b), i + 1);
+        92 -> escape(p, i + 1, rg, b);
+        94 -> case extended or first of { true -> assertion(0, i + 1, rg, b); false -> literal(p, i, rg, b) };
+        36 -> case extended or ends_here(p, i + 1, rg, b) of { true -> assertion(1, i + 1, rg, b); false -> literal(p, i, rg, b) };
+        _: int64 -> case extended of {
+            false -> literal(p, i, rg, b);
+            true -> case c of {
+                40 -> group(p, i + 1, rg, b);
+                42 -> i;
+                43 -> i;
+                63 -> i;
+                123 -> case interval(p, i + 1, rg, b) < 0 of { true -> literal(p, i, rg, b); false -> i };
+                _: int64 -> literal(p, i, rg, b)
+            }
+        }
+    }
+}
+
+// ---- intervals ------------------------------------------------------------------------------
+
+fn digits_end(p: string, i: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    c: int64 <- peek_at(p, i, rg, b);
+    case c >= 48 and c <= 57 of {
+        true -> digits_end(p, i + 1, rg, b);
+        false -> i
+    }
+}
+
+fn digits_value(p: string, i: int64, stop: int64, acc: int64) -> int64 {
+    case i >= stop or acc > 100000 of {
+        true -> acc;
+        false -> digits_value(p, i + 1, stop, acc * 10 + grep_text@at(p, i) - 48)
+    }
+}
+
+// The interval after a '{', "m", "m,", ",n" or "m,n", and its close: registers 13 and 14 get its
+// limits (-1: none), and the result is the index after it, or -1 when it is not one.
+fn interval(p: string, i: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    e: int64 <- digits_end(p, i, rg, b);
+    comma: boolean <- peek_at(p, e, rg, b) == 44;
+    f: int64 <- case comma of { true -> digits_end(p, e + 1, rg, b); false -> e };
+    low: int64 <- digits_value(p, i, e, 0);
+    high: int64 <- case comma of {
+        false -> low;
+        true -> case f > e + 1 of { true -> digits_value(p, e + 1, f, 0); false -> 0 - 1 }
+    };
+    closed: boolean <- case grep_cells@get(rg, b, 2) of {
+        1 -> peek_at(p, f, rg, b) == 125;
+        _: int64 -> peek_at(p, f, rg, b) == 92 and peek_at(p, f + 1, rg, b) == 125
+    };
+    case closed and (e > i or comma) of {
+        false -> 0 - 1;
+        true -> case high >= 0 and low > high of {
+            true -> fail(7, rg, b);
+            false -> case low > 32767 or high > 32767 of {
+                true -> fail(11, rg, b);
+                false -> {
+                    _l: int64 <- grep_cells@put(rg, b, 13, low);
+                    _h: int64 <- grep_cells@put(rg, b, 14, high);
+                    f + 2 - grep_cells@get(rg, b, 2)
+                }
+            }
+        }
+    }
+}
+
+fn has_close(p: string, i: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> boolean {
+    c: int64 <- peek_at(p, i, rg, b);
+    case c < 0 of {
+        true -> false;
+        false -> (c == 92 and peek_at(p, i + 1, rg, b) == 125) or has_close(p, i + 1, rg, b)
+    }
+}
+
+// The interval at i, applied to the block from s on.
+fn repeat_interval(p: string, i: int64, s: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    j: int64 <- interval(p, i, rg, b);
+    case j < 0 of {
+        true -> case has_close(p, i, rg, b) of { true -> fail(7, rg, b); false -> fail(6, rg, b) };
+        false -> {
+            _: int64 <- repeat(s, grep_cells@get(rg, b, 13), grep_cells@get(rg, b, 14), rg, b);
+            repetitions(p, j, s, rg, b)
+        }
+    }
+}
+
+// The repetition operators from i on, applied to the block from s on.
+fn repetitions(p: string, i: int64, s: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    c: int64 <- peek_at(p, i, rg, b);
+    basic: boolean <- grep_cells@get(rg, b, 2) == 0;
+    escaped: boolean <- basic and c == 92;
+    op: int64 <- case escaped of { true -> peek_at(p, i + 1, rg, b); false -> c };
+    next: int64 <- case escaped of { true -> i + 2; false -> i + 1 };
+    case c == 42 of {
+        true -> {
+            _: int64 <- repeat(s, 0, 0 - 1, rg, b);
+            repetitions(p, next, s, rg, b)
+        };
+        false -> case basic and not escaped of {
+            true -> i;
+            false -> case op of {
+                43 -> {
+                    _: int64 <- repeat(s, 1, 0 - 1, rg, b);
+                    repetitions(p, next, s, rg, b)
+                };
+                63 -> {
+                    _: int64 <- repeat(s, 0, 1, rg, b);
+                    repetitions(p, next, s, rg, b)
+                };
+                123 -> case basic or interval(p, next, rg, b) >= 0 of {
+                    true -> repeat_interval(p, next, s, rg, b);
+                    false -> i
+                };
+                _: int64 -> i
+            }
+        }
+    }
+}
+
+// ---- branches and choices -------------------------------------------------------------------
+
+// Whether the operator c ('|' or ')') is at i: a basic pattern has a backslash before it.
+fn operator_at(p: string, i: int64, c: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> boolean {
+    case grep_cells@get(rg, b, 2) of {
+        1 -> peek_at(p, i, rg, b) == c;
+        _: int64 -> peek_at(p, i, rg, b) == 92 and peek_at(p, i + 1, rg, b) == c
+    }
+}
+
+fn is_close(p: string, i: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> boolean {
+    operator_at(p, i, 41, rg, b)
+}
+
+// The pieces from i on, up to a '|', a ')' or the end.
+fn branch(p: string, i: int64, first: boolean, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    c: int64 <- peek_at(p, i, rg, b);
+    case c < 0 or grep_cells@get(rg, b, 1) != 0 or operator_at(p, i, 124, rg, b) of {
+        true -> i;
+        false -> case is_close(p, i, rg, b) of {
+            true -> case grep_cells@get(rg, b, 8) of { 0 -> fail(3, rg, b); _: int64 -> i };
+            false -> {
+                s: int64 <- grep_cells@get(rg, b, 0);
+                j: int64 <- atom_at(p, i, first, rg, b);
+                // A basic pattern's "^*" is a '*' at the start of a line.
+                case grep_cells@get(rg, b, 2) == 0 and c == 94 and first of {
+                    true -> branch(p, j, true, rg, b);
+                    false -> branch(p, repetitions(p, j, s, rg, b), false, rg, b)
+                }
+            }
+        }
+    }
+}
+
+// The branches from i on.
+fn choice(p: string, i: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    s: int64 <- grep_cells@get(rg, b, 0);
+    j: int64 <- branch(p, i, true, rg, b);
+    case grep_cells@get(rg, b, 1) == 0 and operator_at(p, j, 124, rg, b) of {
+        false -> j;
+        true -> {
+            jump: int64 <- second_choice(s, rg, b);
+            k: int64 <- choice(p, j + 2 - grep_cells@get(rg, b, 2), rg, b);
+            _: int64 <- land(jump, rg, b);
+            k
+        }
+    }
+}
+
+// Makes the block from s on the first of two; the result is the jump over the second.
+fn second_choice(s: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    _s: int64 <- shift(s, rg, b);
+    jump: int64 <- emit(3, 0, 0, rg, b);
+    _p: int64 <- set(s, 2, 1, grep_cells@get(rg, b, 0) - s, rg, b);
+    jump
+}
+
+// ---- patterns -------------------------------------------------------------------------------
+
+fn fixed(p: string, i: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    case i >= grep_cells@get(rg, b, 6) or grep_cells@get(rg, b, 1) != 0 of {
+        true -> i;
+        false -> fixed(p, literal(p, i, rg, b), rg, b)
+    }
+}
+
+fn clear_groups(g: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    case g > 9 of {
+        true -> 0;
+        false -> {
+            _: int64 <- grep_cells@put(rg, b, 40 + g, 0);
+            clear_groups(g + 1, rg, b)
+        }
+    }
+}
+
+// The patterns of p from i on, one a line.
+fn patterns(p: string, i: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    n: int64 <- length_bytes(p);
+    e: int64 <- grep_text@find(p, i, n, 10);
+    s: int64 <- grep_cells@get(rg, b, 0);
+    _e: int64 <- grep_cells@put(rg, b, 6, e);
+    _g: int64 <- grep_cells@put(rg, b, 7, 0);
+    _d: int64 <- grep_cells@put(rg, b, 8, 0);
+    _c: int64 <- clear_groups(1, rg, b);
+    whole: int64 <- grep_cells@get(rg, b, 4);
+    _b: int64 <- case whole of { 0 -> 0; 1 -> emit(4, 6, 0, rg, b); _: int64 -> emit(4, 0, 0, rg, b) };
+    _p: int64 <- case grep_cells@get(rg, b, 2) of { 2 -> fixed(p, i, rg, b); _: int64 -> choice(p, i, rg, b) };
+    _a: int64 <- case whole of { 0 -> 0; 1 -> emit(4, 7, 0, rg, b); _: int64 -> emit(4, 1, 0, rg, b) };
+    case e >= n or grep_cells@get(rg, b, 1) != 0 of {
+        true -> 0;
+        false -> {
+            jump: int64 <- second_choice(s, rg, b);
+            _r: int64 <- patterns(p, e + 1, rg, b);
+            land(jump, rg, b)
+        }
+    }
+}
+
+// Whether a "\1" to "\9" is in the pattern, from i on.
+fn refers_back(p: string, i: int64, n: int64) -> boolean {
+    case i + 1 >= n of {
+        true -> false;
+        false -> case grep_text@at(p, i) == 92 of {
+            false -> refers_back(p, i + 1, n);
+            true -> {
+                d: int64 <- grep_text@at(p, i + 1);
+                (d >= 49 and d <= 57) or refers_back(p, i + 2, n)
+            }
+        }
+    }
+}
+
+// Compiles the patterns in p, one a line (or, when none, a program that matches nothing), as
+// registers 2 to 5 say. The result is an error's number, or 0.
+fn compile(p: string, none: boolean, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    _r: int64 <- case grep_cells@get(rg, b, 2) < 2 and refers_back(p, 0, length_bytes(p)) of { true -> grep_cells@put(rg, b, 10, 1); false -> 0 };
+    _p: int64 <- case none of { true -> emit(1, 1, 0, rg, b); false -> patterns(p, 0, rg, b) };
+    _m: int64 <- emit(0, 0, 0, rg, b);
+    grep_cells@get(rg, b, 1)
+}
