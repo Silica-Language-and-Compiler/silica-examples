@@ -98,8 +98,11 @@ check "below a file"      "1|chmod: cannot access 't/a/x': Not a directory"  600
 check "empty name"        "1|chmod: cannot access '': No such file or directory" 600 ""
 check "UTF-8 and spaces"  "1|chmod: cannot access 'é 🙂': No such file or directory" 600 'é 🙂'
 if [ "$(id -u)" != 0 ]; then
-  check "not the owner"     "$(lines "1|failed to change mode of '/' from $(mode /) ($(ls -ld / | cut -c2-10)) to $(mode /) ($(ls -ld / | cut -c2-10))" "|chmod: changing permissions of '/': Operation not permitted")" -v u+ /
-  check "not the owner, -f" "1"                                              -f u+ /
+  # A file of root's, with a mode that changes nothing. Not "/", which is read-only on some Macs.
+  hosts=/etc/hosts
+  hosts_mode="$(mode "$hosts") ($(ls -ld "$hosts" | cut -c2-10))"
+  check "not the owner"     "$(lines "1|failed to change mode of '$hosts' from $hosts_mode to $hosts_mode" "|chmod: changing permissions of '$hosts': Operation not permitted")" -v u+ "$hosts"
+  check "not the owner, -f" "1"                                              -f u+ "$hosts"
 fi
 
 # --reference
