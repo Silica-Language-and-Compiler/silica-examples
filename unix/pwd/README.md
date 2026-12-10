@@ -20,11 +20,10 @@ other examples in [`unix`](..).
 ## Run it
 
 The program asks the system through the [`path`](https://github.com/Silica-Language-and-Compiler/extension-path)
-and [`process`](https://github.com/Silica-Language-and-Compiler/extension-process) extensions, so
-install them into `ext/` first. From the `silica-examples` root:
+and [`process`](https://github.com/Silica-Language-and-Compiler/extension-process) extensions,
+which the first build installs into `ext/` (see [`silica.bom`](silica.bom)). From the `silica-examples` root:
 
 ```console
-$ bash unix/pwd/ci-setup.sh
 $ silica run unix/pwd
 /home/you/silica-examples
 ```
@@ -38,7 +37,7 @@ The program itself is `unix/pwd/.silica-build/pwd/pwd`, which you can run direct
 | [`dangerous_pwd.silica`](dangerous_pwd.silica) | `main`, and the `finder` actor that works out the name |
 | [`pwd_options.silica`](pwd_options.silica) | The command line |
 | [`pwd_logical.silica`](pwd_logical.silica) | Whether `$PWD` looks right |
-| [`ci-setup.sh`](ci-setup.sh) | Installs the extensions |
+| [`silica.bom`](silica.bom) | The extensions, which a build installs |
 | [`ci.sh`](ci.sh) | Runs `pwd` through links, with good and bad values of `$PWD` |
 
 Silica has neither the current folder nor environment variables. The `path` extension's worker

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # CI check for unix/pwd. .github/scripts/run-examples.sh runs it from the repository root after
-# ci-setup.sh and `silica build unix/pwd`. It runs pwd in a scratch folder, reached through symbolic links, with
+# `silica build unix/pwd`. It runs pwd in a scratch folder, reached through symbolic links, with
 # good and bad values of $PWD.
 set -uo pipefail
 

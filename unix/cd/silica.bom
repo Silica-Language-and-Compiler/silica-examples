@@ -1,0 +1,12 @@
+# silica.bom: the extensions this project uses. Commit this file.
+#
+# `silica install <name>` adds a line here, and `silica build`, `silica run` and `silica test`
+# install into ./ext/ whatever is listed and missing. A line is one of:
+#
+#   name = "v1.2.3"               that release of Silica-Language-and-Compiler/extension-<name>
+#   name = "owner/repo@v1.2.3"    that release of another GitHub repository
+#   name = "https://.../x.zip"    a zip file, by URL or by path
+
+[dependencies]
+path = "v0.3.0"
+process = "v0.1.0"

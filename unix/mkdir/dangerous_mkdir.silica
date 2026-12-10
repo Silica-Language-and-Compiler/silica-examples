@@ -5,7 +5,7 @@
 // It does what GNU mkdir does, option for option; see README.md.
 //
 // Silica has no built-in for making a folder, so the FFI workers of two extensions (in ext/,
-// see ci-setup.sh) make the system calls. The maker actor below asks them for one thing at a
+// see silica.bom) make the system calls. The maker actor below asks them for one thing at a
 // time and goes on when the answer comes back as a (:process_reply, raw) or (:fs_reply, raw)
 // message:
 //

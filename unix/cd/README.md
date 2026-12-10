@@ -13,11 +13,10 @@ folder of its own, which is why `cd` is built into every shell. So this `cd` com
 
 ## Run it
 
-It needs two extensions, so install them into `ext/` first. From the `silica-examples` root, in
-bash or zsh:
+It needs two extensions, which the build installs into `ext/` (see [`silica.bom`](silica.bom)). From
+the `silica-examples` root, in bash or zsh:
 
 ```console
-$ bash unix/cd/ci-setup.sh      # silica install path and process, into unix/cd/ext
 $ silica build unix/cd
 $ . unix/cd/cd.sh
 $ cd unix/ls
@@ -49,7 +48,7 @@ The exit status is 0, 1 when it failed, or 2 when an option was wrong.
 | [`cd_options.silica`](cd_options.silica) | The command line |
 | [`cd_path.silica`](cd_path.silica) | Canonical paths, and `$CDPATH` |
 | [`cd.sh`](cd.sh) | The shell function |
-| [`ci-setup.sh`](ci-setup.sh) | Installs the extensions |
+| [`silica.bom`](silica.bom) | The extensions, which a build installs |
 | [`ci.sh`](ci.sh) | Runs the same commands with bash's `cd` and with this one, and compares |
 
 Silica cannot read the environment, change folder or look at the file system by itself, so two
