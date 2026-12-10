@@ -1,0 +1,246 @@
+// mv_sys: the file system, standard input and the environment, as plain functions. Each asks
+// the FFI worker of one extension and waits for its answer, which arrives in the box (see
+// dangerous_mv.silica):
+//
+//   path     what a path is and what is in a folder
+//   fs       everything that changes the file system
+//   io       prompts, and whether standard input is a terminal
+//   process  the environment
+//
+// Only one request is ever on its way, so an answer is always the last request's, whichever
+// worker it comes from.
+//
+// A result is { ok, err, why, body }: body is the answer when ok; otherwise err is the name
+// of the errno and why is its text.
+module mv_sys;
+
+use mv_text;
+use path_fs;
+use fs;
+use io;
+use process;
+
+export lstat/1;
+export stat/1;
+export move_over/2;
+export move_new/2;
+export unlink/1;
+export rmdir/1;
+export names/1;
+export copy_file/2;
+export make_dir/1;
+export copy_link/2;
+export copy_node/2;
+export hard_link/2;
+export copy_attrs/2;
+export writable/1;
+export stdin_tty/0;
+export env/1;
+export answer/1;
+
+fn take() -> string {
+    sequence proc[concurrency]
+        s: string <- call_registered(:mv_box, "" impl ActorMessage {})
+    produces
+        pure s
+    end
+}
+
+fn nap(ms: int64) -> int64 {
+    sequence proc[concurrency]
+        r: int64 <- call_registered(:mv_napper, ms impl ActorMessage {})
+    produces
+        pure r
+    end
+}
+
+// Most answers are there within a few tries. A long copy or a prompt is waited for in naps,
+// short ones and then longer ones, so that it costs next to no processor time.
+fn wait(tries: int64) -> string {
+    s: string <- take();
+    case s == "" of {
+        false -> s;
+        true -> {
+            _: int64 <- case tries < 300 of {
+                true -> 0;
+                false -> nap(case tries < 350 of { true -> 1; false -> 50 })
+            };
+            wait(tries + 1)
+        }
+    }
+}
+
+// The actor that the workers answer.
+fn postbox() -> actor_ref {
+    sequence proc[concurrency]
+        r: actor_ref <- call_registered(:mv_address, 0 impl ActorMessage {})
+    produces
+        pure r
+    end
+}
+
+// ---- path: what is there --------------------------------------------------------------------
+
+fn ask_path(op: atom, path: string) -> { id: int64, op: atom, ok: boolean, error_code: int64, error_text: string, value: int64, body: string } {
+    _: boolean <- path_fs@request(op, postbox(), 0, path);
+    path_fs@decode(wait(0))
+}
+
+fn letter(kind: atom) -> string {
+    case kind of {
+        :file -> "f";
+        :dir -> "d";
+        :symlink -> "l";
+        :fifo -> "p";
+        :socket -> "s";
+        :char_device -> "c";
+        :block_device -> "b";
+        _: atom -> "u"
+    }
+}
+
+fn info(op: atom, path: string) -> { ok: boolean, err: string, why: string, kind: string, mode: int64, nlink: int64, mtime: int64, mnsec: int64, id: string } {
+    r: { id: int64, op: atom, ok: boolean, error_code: int64, error_text: string, value: int64, body: string } <- ask_path(op, path);
+    case r.ok of {
+        false -> { ok: false, err: path_fs@error_name(r.body), why: r.error_text, kind: "", mode: 0, nlink: 0, mtime: 0, mnsec: 0, id: "" };
+        true -> {
+            s: { name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, dev: int64, ino: int64, identity: string, rdev: int64, modified_ns: int64, accessed_ns: int64, changed_ns: int64, blocks: int64, error: string } <- path_fs@stat(r.body);
+            second: int64 <- 1000000000;
+            mnsec: int64 <- (s.modified_ns % second + second) % second;
+            { ok: true, err: "", why: "", kind: letter(s.kind), mode: s.mode, nlink: s.links, mtime: (s.modified_ns - mnsec) / second, mnsec: mnsec, id: s.identity }
+        }
+    }
+}
+
+// What path is: its kind ("f" file, "d" folder, "l" symbolic link, ...), mode, link count and
+// time, and an id that only the same file has.
+fn lstat(path: string) -> { ok: boolean, err: string, why: string, kind: string, mode: int64, nlink: int64, mtime: int64, mnsec: int64, id: string } {
+    info(:stat, path)
+}
+
+// The same, for what a symbolic link leads to.
+fn stat(path: string) -> { ok: boolean, err: string, why: string, kind: string, mode: int64, nlink: int64, mtime: int64, mnsec: int64, id: string } {
+    info(:stat_follow, path)
+}
+
+fn push(s: string, xs: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        more: List[string, mem(normal)] <- prepend[string, mem(normal)](s, xs)
+    produces
+        pure more
+    end
+}
+
+fn no_strings() -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        xs: List[string, mem(normal)] <- empty[string, mem(normal)]()
+    produces
+        pure xs
+    end
+}
+
+// The strings of xs, the last first, with mark after each.
+fn turned(xs: List[string, mem(normal)], mark: string, acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case xs of {
+        []: List[string, mem(normal)] -> acc;
+        [h: string, t: List[string, mem(normal)]] -> turned(t, mark, push(h, case mark == "" of { true -> acc; false -> push(mark, acc) }))
+    }
+}
+
+fn joined(pieces: List[string, mem(normal)]) -> string {
+    sequence proc[mem(normal), transport]
+        s: string <- join_bytes(pieces)
+    produces
+        pure s
+    end
+}
+
+// The names in a folder, each followed by "/" in body.
+fn names(path: string) -> { ok: boolean, err: string, why: string, body: string } {
+    r: { id: int64, op: atom, ok: boolean, error_code: int64, error_text: string, value: int64, body: string } <- ask_path(:list, path);
+    case r.ok of {
+        false -> { ok: false, err: "", why: r.error_text, body: "" };
+        true -> {
+            listed: List[string, mem(normal)] <- turned(path_fs@names(r.body), "", no_strings());
+            { ok: true, err: "", why: "", body: joined(turned(listed, "/", no_strings())) }
+        }
+    }
+}
+
+fn writable(path: string) -> boolean {
+    r: { id: int64, op: atom, ok: boolean, error_code: int64, error_text: string, value: int64, body: string } <- ask_path(:writable, path);
+    r.ok and r.value == 1
+}
+
+// ---- fs: changes ----------------------------------------------------------------------------
+
+fn changed() -> { ok: boolean, err: string, why: string, body: string } {
+    r: { id: int64, op: atom, ok: boolean, value: int64, error_code: int64, error_name: string, error_text: string, body: string } <- fs@decode(wait(0));
+    { ok: r.ok, err: r.error_name, why: r.error_text, body: r.body }
+}
+
+fn one(op: atom, a: int64, b: int64, path: string) -> { ok: boolean, err: string, why: string, body: string } {
+    _: boolean <- fs@request(op, postbox(), 0, a, b, 0, path);
+    changed()
+}
+
+fn two(op: atom, a: int64, b: int64, from: string, to: string) -> { ok: boolean, err: string, why: string, body: string } {
+    _: boolean <- fs@request2(op, postbox(), 0, a, b, 0, from, to);
+    changed()
+}
+
+fn move_over(from: string, to: string) -> { ok: boolean, err: string, why: string, body: string } { two(:rename, 0, 0, from, to) }
+fn move_new(from: string, to: string) -> { ok: boolean, err: string, why: string, body: string } { two(:rename_new, 0, 0, from, to) }
+fn unlink(path: string) -> { ok: boolean, err: string, why: string, body: string } { one(:unlink, 0, 0, path) }
+fn rmdir(path: string) -> { ok: boolean, err: string, why: string, body: string } { one(:rmdir, 0, 0, path) }
+
+// A new file with mode 600 and the bytes of the regular file from. When it fails, err is the
+// step that did: OPEN, READ, CREATE or WRITE (but EEXIST when the name is taken).
+fn copy_file(from: string, to: string) -> { ok: boolean, err: string, why: string, body: string } {
+    r: { ok: boolean, err: string, why: string, body: string } <- two(:copy_new, 16, 384, from, to);
+    case r.ok or r.err == "EEXIST" of {
+        true -> r;
+        false -> {
+            step: string <- case fs@failed_step(r.body) of {
+                :open -> "OPEN";
+                :read -> "READ";
+                :create -> "CREATE";
+                :write -> "WRITE";
+                _: atom -> r.err
+            };
+            { ok: false, err: step, why: r.why, body: "" }
+        }
+    }
+}
+
+// A new folder with mode 700.
+fn make_dir(path: string) -> { ok: boolean, err: string, why: string, body: string } { one(:make_dir, 448, 0 - 1, path) }
+fn copy_link(from: string, to: string) -> { ok: boolean, err: string, why: string, body: string } { two(:copy_link, 0, 0, from, to) }
+fn copy_node(from: string, to: string) -> { ok: boolean, err: string, why: string, body: string } { two(:copy_node, 0, 0, from, to) }
+fn hard_link(from: string, to: string) -> { ok: boolean, err: string, why: string, body: string } { two(:hard_link, 0, 0, from, to) }
+fn copy_attrs(from: string, to: string) -> { ok: boolean, err: string, why: string, body: string } { two(:copy_attrs, 0, 0, from, to) }
+
+// ---- io and process -------------------------------------------------------------------------
+
+fn ask_io(op: atom, text: string) -> { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string } {
+    _: boolean <- io@request(op, postbox(), 0, 0, 0, text);
+    io@decode(wait(0))
+}
+
+fn stdin_tty() -> boolean {
+    r: { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string } <- ask_io(:stdin, "");
+    r.ok and io@description(r.body).terminal
+}
+
+// The line typed after the prompt, "" at the end of input.
+fn answer(prompt: string) -> string {
+    r: { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string } <- ask_io(:ask, prompt);
+    case r.ok of { true -> io@text(r.body); false -> "" }
+}
+
+// An environment variable, "" when it is not set.
+fn env(name: string) -> string {
+    _: boolean <- process@request(:env, postbox(), 0, name);
+    r: { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string } <- process@decode(wait(0));
+    case r.ok of { true -> process@var(r.body, 0).value; false -> "" }
+}

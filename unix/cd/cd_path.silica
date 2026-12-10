@@ -1,0 +1,168 @@
+// cd_path: paths, and the list in CDPATH. Pure.
+module cd_path;
+
+export absolute/2;
+export canonical/1;
+export rooted/1;
+export tries/3;
+export only/2;
+
+fn at(s: string, i: int64) -> int64 {
+    sequence proc[transport]
+        b: int64 <- byte_at(s, i)
+    produces
+        pure b
+    end
+}
+
+fn slice(s: string, start: int64, stop: int64) -> string {
+    sequence proc[mem(normal), transport]
+        out: string <- byte_slice(s, start, stop)
+    produces
+        pure out
+    end
+}
+
+// The index of the first byte b in s from i on, or s's length.
+fn index_of(s: string, b: int64, i: int64) -> int64 {
+    case i >= length_bytes(s) of {
+        true -> i;
+        false -> case at(s, i) == b of { true -> i; false -> index_of(s, b, i + 1) }
+    }
+}
+
+// a and b with one '/' between them.
+fn join(a: string, b: string) -> string {
+    case ends_with(a, "/") of {
+        true -> concat(a, b);
+        false -> concat(concat(a, "/"), b)
+    }
+}
+
+// path as seen from the folder base.
+fn absolute(path: string, base: string) -> string {
+    case starts_with(path, "/") of {
+        true -> path;
+        false -> join(base, path)
+    }
+}
+
+// ---- canonical paths ------------------------------------------------------------------------
+
+fn no_strings() -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        xs: List[string, mem(normal)] <- empty[string, mem(normal)]()
+    produces
+        pure xs
+    end
+}
+
+fn push(s: string, xs: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        more: List[string, mem(normal)] <- prepend[string, mem(normal)](s, xs)
+    produces
+        pure more
+    end
+}
+
+// s before its last '/', looking back from i.
+fn parent(s: string, i: int64) -> string {
+    case i < 1 of {
+        true -> "";
+        false -> case at(s, i) == 47 of {
+            true -> slice(s, 0, i);
+            false -> parent(s, i - 1)
+        }
+    }
+}
+
+// The path from i on, added to so_far ("" for the root), under the root root.
+fn walk(path: string, i: int64, root: string, so_far: string, checks: List[string, mem(normal)]) -> { path: string, checks: List[string, mem(normal)] } {
+    case i >= length_bytes(path) of {
+        true -> { path: case so_far == "" of { true -> concat(root, "/"); false -> concat(root, so_far) }, checks: checks };
+        false -> {
+            stop: int64 <- index_of(path, 47, i);
+            name: string <- slice(path, i, stop);
+            case name of {
+                "" -> walk(path, stop + 1, root, so_far, checks);
+                "." -> walk(path, stop + 1, root, so_far, checks);
+                ".." -> case so_far == "" of {
+                    true -> walk(path, stop + 1, root, so_far, checks);
+                    false -> walk(path, stop + 1, root, parent(so_far, length_bytes(so_far) - 1), push(concat(root, so_far), checks))
+                };
+                _: string -> walk(path, stop + 1, root, concat(concat(so_far, "/"), name), checks)
+            }
+        }
+    }
+}
+
+// The absolute path with no ".", ".." or doubled '/': what -L goes to. ".." takes away the
+// name before it, whether or not that is a symbolic link. checks is the paths that must be
+// folders for that to be right: those that a ".." follows. A path that starts with exactly
+// two '/' keeps them, as POSIX has it.
+fn canonical(path: string) -> { path: string, checks: List[string, mem(normal)] } {
+    root: string <- case starts_with(path, "//") and not starts_with(path, "///") of { true -> "/"; false -> "" };
+    walk(path, 0, root, "", no_strings())
+}
+
+// ---- CDPATH ---------------------------------------------------------------------------------
+
+// Whether CDPATH does not apply to path: it starts with "/", "./" or "../", or is "." or "..".
+fn rooted(path: string) -> boolean {
+    starts_with(path, "/") or starts_with(path, "./") or starts_with(path, "../") or path == "." or path == ".." or path == ""
+}
+
+// A folder of CDPATH with a "~" at its start replaced by home.
+fn tilde(s: string, home: string) -> string {
+    case s == "~" or starts_with(s, "~/") of {
+        true -> case home == "" of {
+            true -> s;
+            false -> concat(home, slice(s, 1, length_bytes(s)))
+        };
+        false -> s
+    }
+}
+
+fn no_tries() -> List[{ path: string, show: boolean }, mem(normal)] {
+    sequence proc[mem(normal)]
+        xs: List[{ path: string, show: boolean }, mem(normal)] <- empty[{ path: string, show: boolean }, mem(normal)]()
+    produces
+        pure xs
+    end
+}
+
+fn push_try(path: string, show: boolean, xs: List[{ path: string, show: boolean }, mem(normal)]) -> List[{ path: string, show: boolean }, mem(normal)] {
+    sequence proc[mem(normal)]
+        more: List[{ path: string, show: boolean }, mem(normal)] <- prepend[{ path: string, show: boolean }, mem(normal)]({ path: path, show: show }, xs)
+    produces
+        pure more
+    end
+}
+
+// Just dir, with no CDPATH.
+fn only(dir: string, show: boolean) -> List[{ path: string, show: boolean }, mem(normal)] {
+    push_try(dir, show, no_tries())
+}
+
+fn in_list(dir: string, cdpath: string, home: string, i: int64) -> List[{ path: string, show: boolean }, mem(normal)] {
+    case i > length_bytes(cdpath) of {
+        true -> only(dir, false);
+        false -> {
+            stop: int64 <- index_of(cdpath, 58, i);
+            rest: List[{ path: string, show: boolean }, mem(normal)] <- in_list(dir, cdpath, home, stop + 1);
+            case stop == i of {
+                true -> push_try(concat("./", dir), false, rest);
+                false -> push_try(join(tilde(slice(cdpath, i, stop), home), dir), true, rest)
+            }
+        }
+    }
+}
+
+// The places to look for dir, in order: in each folder of cdpath (an empty one is the current
+// folder), then dir itself. show says that a folder found there is to be printed.
+fn tries(dir: string, cdpath: string, home: string) -> List[{ path: string, show: boolean }, mem(normal)] {
+    case cdpath == "" of {
+        true -> only(dir, false);
+        false -> in_list(dir, cdpath, home, 0)
+    }
+}

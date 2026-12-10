@@ -23,10 +23,10 @@ operand it lists `.`.
 
 ## Run it
 
-The program reads the file system through the [`path` extension](https://github.com/Silica-Language-and-Compiler/extension-path), so install it into `ext/` first. From the `silica-examples` root:
+The program reads the file system through the [`path` extension](https://github.com/Silica-Language-and-Compiler/extension-path), and uses the [`io` extension](https://github.com/Silica-Language-and-Compiler/extension-io) to leave standard input alone, so install both into `ext/` first. From the `silica-examples` root:
 
 ```console
-$ bash unix/ls/ci-setup.sh          # silica install path -v v0.2.0, into unix/ls/ext/path
+$ bash unix/ls/ci-setup.sh          # silica install path and io, into unix/ls/ext
 $ silica run unix/ls -- -lh unix/ls
 total 132K
 -rw-r--r-- 1 you staff 7.0K Dec 10 09:22 README.md
@@ -74,17 +74,23 @@ comparison, `-h` sizes, and days-to-date conversion for the date column.
 | [`ls_options.silica`](ls_options.silica) | The command line: grouped flags, `--`, and the error for an unknown flag |
 | [`ls_format.silica`](ls_format.silica) | Hidden names, a stable merge sort by name, time or size, the `-l` lines, and the column layout |
 | [`ls_text.silica`](ls_text.silica) | Numbers, padding, byte-order comparison, `-h` sizes and dates |
-| [`ci-setup.sh`](ci-setup.sh), [`ci.sh`](ci.sh) | Install the extension; then build a folder with known names, sizes and times and check what `ls` prints for each flag |
+| [`ci-setup.sh`](ci-setup.sh), [`ci.sh`](ci.sh) | Install the extensions; then build a folder with known names, sizes and times and check what `ls` prints for each flag |
 
-The C wrapper is the extension's: it arrives with `silica install path` in
-`ext/path/dangerous_exposure_source/`, and the `silica` CLI builds it from there. This example
-has no C of its own and no link to make. It uses the library only through `use path_fs` and
-`use dangerous_path_fs`; the module is named `dangerous_ls` because Silica requires that of
+The C wrappers are the extensions': they arrive with `silica install` in
+`ext/*/dangerous_exposure_source/`, and the `silica` CLI builds them from there. This example
+has no C of its own and no link to make. It uses `path` only through `use path_fs` and
+`use dangerous_path_fs`, and `io` through `use dangerous_io`; the module is named `dangerous_ls` because Silica requires that of
 any module that uses a `dangerous_*` module.
 
 `main` reads the arguments (only `main` may call `program_args`), then starts three actors: a
-failure reporter, the extension's FFI worker on its own thread, and the `lister`. It casts the
+failure reporter, the `path` extension's FFI worker on its own thread, and the `lister`. It casts the
 worker the first questions and waits for the lister to end the program with `cast_exit`.
+
+`main` waits in `wait_for_exit`, which reads standard input. In
+`while read -r d; do ls "$d"; done < list` that would take the rest of the list, and a line
+`exit` would end `ls` early. `use dangerous_io` prevents it: a program that includes that module
+has its real standard input moved out of `wait_for_exit`'s reach before `main` starts. `ls`
+needs nothing else from `io`, and starts no worker for it.
 
 The worker answers each request with a `(:path_reply, raw)` message. The reply's bytes come
 from C, so the lister re-creates them (`recreate`) in the handler that receives them before it

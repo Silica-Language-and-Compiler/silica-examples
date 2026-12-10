@@ -1,0 +1,284 @@
+// rm_options: the command line of rm. Pure.
+//
+//   rm [-dfiIrRv] [--force] [--interactive[=when]] [--one-file-system] [--no-preserve-root]
+//      [--preserve-root[=all]] [--recursive] [--dir] [--verbose] [--] file ...
+//
+// Options and files may be mixed, short options may be grouped, and a long option may be
+// shortened to any prefix that fits only one, except --no-preserve-root. Of -f, -i, -I and
+// --interactive the last one wins. "--" ends the options; "-" alone is a file.
+//
+// The options are one record (Silica has no type aliases, so its type is written out):
+//   prompt       :never (-f), :sometimes (write-protected files, on a terminal), :always (-i)
+//   once         -I         force  -f: missing files are fine     recursive  -r
+//   dirs         -d         verbose  -v                           one_system --one-file-system
+//   keep_root    refuse "/"         keep_mounts  refuse mount points (--preserve-root=all)
+//   tty          ---presume-input-tty (as GNU rm, for tests): treat standard input as a terminal
+//
+// The result's act is :run, :help, :version, or :bad with the message (after "rm: ") in bad.
+module rm_options;
+
+export parse/1;
+
+fn at(s: string, i: int64) -> int64 {
+    sequence proc[transport]
+        b: int64 <- byte_at(s, i)
+    produces
+        pure b
+    end
+}
+
+fn slice(s: string, start: int64, stop: int64) -> string {
+    sequence proc[mem(normal), transport]
+        out: string <- byte_slice(s, start, stop)
+    produces
+        pure out
+    end
+}
+
+fn join3(a: string, b: string, c: string) -> string {
+    concat(concat(a, b), c)
+}
+
+fn no_strings() -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        xs: List[string, mem(normal)] <- empty[string, mem(normal)]()
+    produces
+        pure xs
+    end
+}
+
+fn push(s: string, xs: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        more: List[string, mem(normal)] <- prepend[string, mem(normal)](s, xs)
+    produces
+        pure more
+    end
+}
+
+fn reverse_strings(xs: List[string, mem(normal)], acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case xs of {
+        []: List[string, mem(normal)] -> acc;
+        [h: string, t: List[string, mem(normal)]] -> reverse_strings(t, push(h, acc))
+    }
+}
+
+// ---- the options ----------------------------------------------------------------------------
+
+fn defaults() -> { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean } {
+    { prompt: :sometimes, once: false, force: false, recursive: false, dirs: false, verbose: false, one_system: false, keep_root: true, keep_mounts: false, tty: false }
+}
+
+// o with one option applied; the flags are named in flag_of and long_option below.
+fn with_flag(o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, f: atom) -> { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean } {
+    prompt: atom <- case f of { :f -> :never; :never -> :never; :i -> :always; :once -> :sometimes; _: atom -> o.prompt };
+    once: boolean <- case f of { :f -> false; :never -> false; :i -> false; :once -> true; _: atom -> o.once };
+    force: boolean <- case f of { :f -> true; :i -> false; :once -> false; _: atom -> o.force };
+    keep_root: boolean <- case f of { :no_keep -> false; :keep -> true; :keep_all -> true; _: atom -> o.keep_root };
+    {
+        prompt: prompt,
+        once: once,
+        force: force,
+        recursive: o.recursive or f == :r,
+        dirs: o.dirs or f == :d,
+        verbose: o.verbose or f == :v,
+        one_system: o.one_system or f == :one_system,
+        keep_root: keep_root,
+        keep_mounts: o.keep_mounts or f == :keep_all,
+        tty: o.tty or f == :tty
+    }
+}
+
+fn flag_of(c: int64) -> atom {
+    case c of {
+        102 -> :f;
+        105 -> :i;
+        73 -> :once;
+        114 -> :r;
+        82 -> :r;
+        100 -> :d;
+        118 -> :v;
+        _: int64 -> :none
+    }
+}
+
+// hint is whether "Try 'rm --help'" follows the message.
+fn result(o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, files: List[string, mem(normal)], act: atom, bad: string, hint: boolean) -> { opts: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, files: List[string, mem(normal)], act: atom, bad: string, hint: boolean } {
+    { opts: o, files: reverse_strings(files, no_strings()), act: act, bad: bad, hint: hint }
+}
+
+fn wrong(o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, files: List[string, mem(normal)], bad: string) -> { opts: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, files: List[string, mem(normal)], act: atom, bad: string, hint: boolean } {
+    result(o, files, :bad, bad, true)
+}
+
+// ---- short options --------------------------------------------------------------------------
+
+// The letters of a group from index i; rest is the arguments after it.
+fn letters(arg: string, i: int64, rest: List[string, mem(normal)], o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, files: List[string, mem(normal)]) -> { opts: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, files: List[string, mem(normal)], act: atom, bad: string, hint: boolean } {
+    case i >= length_bytes(arg) of {
+        true -> walk(rest, o, files);
+        false -> {
+            f: atom <- flag_of(at(arg, i));
+            case f == :none of {
+                true -> wrong(o, files, join3("invalid option -- '", slice(arg, i, i + 1), "'"));
+                false -> letters(arg, i + 1, rest, with_flag(o, f), files)
+            }
+        }
+    }
+}
+
+// ---- long options ---------------------------------------------------------------------------
+
+fn long_names() -> List[string, mem(normal)] {
+    push("force", push("interactive", push("one-file-system", push("no-preserve-root", push("preserve-root", push("-presume-input-tty", push("recursive", push("dir", push("verbose", push("help", push("version", no_strings())))))))))))
+}
+
+// The names that start with name. One that is exactly name comes first: no name in
+// long_names is the start of another that comes before it.
+fn matching(name: string, names: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case names of {
+        []: List[string, mem(normal)] -> names;
+        [h: string, t: List[string, mem(normal)]] -> case starts_with(h, name) of {
+            true -> case h == name of { true -> push(h, no_strings()); false -> push(h, matching(name, t)) };
+            false -> matching(name, t)
+        }
+    }
+}
+
+fn count(xs: List[string, mem(normal)]) -> int64 {
+    case xs of {
+        []: List[string, mem(normal)] -> 0;
+        [_h: string, t: List[string, mem(normal)]] -> 1 + count(t)
+    }
+}
+
+fn first(xs: List[string, mem(normal)]) -> string {
+    case xs of {
+        []: List[string, mem(normal)] -> "";
+        [h: string, _t: List[string, mem(normal)]] -> h
+    }
+}
+
+fn listed(names: List[string, mem(normal)]) -> string {
+    case names of {
+        []: List[string, mem(normal)] -> "";
+        [h: string, t: List[string, mem(normal)]] -> concat(join3(" '--", h, "'"), listed(t))
+    }
+}
+
+// The index of the first '=' in s from i, or its length.
+fn equals_at(s: string, i: int64) -> int64 {
+    case i >= length_bytes(s) of {
+        true -> i;
+        false -> case at(s, i) == 61 of { true -> i; false -> equals_at(s, i + 1) }
+    }
+}
+
+// --interactive's argument, which may be shortened; :none when it is none of them.
+fn when_flag(w: string) -> atom {
+    case w == "" of {
+        true -> :none;
+        false -> case starts_with("never", w) or starts_with("no", w) or starts_with("none", w) of {
+            true -> :never;
+            false -> case starts_with("once", w) of {
+                true -> :once;
+                false -> case starts_with("always", w) or starts_with("yes", w) of { true -> :i; false -> :none }
+            }
+        }
+    }
+}
+
+fn interactive(value: string, rest: List[string, mem(normal)], o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, files: List[string, mem(normal)]) -> { opts: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, files: List[string, mem(normal)], act: atom, bad: string, hint: boolean } {
+    f: atom <- when_flag(value);
+    case f == :none of {
+        false -> walk(rest, with_flag(o, f), files);
+        true -> {
+            what: string <- case value == "" of { true -> "ambiguous"; false -> "invalid" };
+            wrong(o, files, concat(concat(join3(what, " argument '", value), "' for '--interactive'\nValid arguments are:\n"), "  - 'never', 'no', 'none'\n  - 'once'\n  - 'always', 'yes'"))
+        }
+    }
+}
+
+fn flag_named(name: string) -> atom {
+    case name of {
+        "force" -> :f;
+        "interactive" -> :i;
+        "one-file-system" -> :one_system;
+        "no-preserve-root" -> :no_keep;
+        "preserve-root" -> :keep;
+        "-presume-input-tty" -> :tty;
+        "recursive" -> :r;
+        "dir" -> :d;
+        _: string -> :v
+    }
+}
+
+// The long option name without a value; given is how it was spelled.
+fn bare(name: string, given: string, rest: List[string, mem(normal)], o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, files: List[string, mem(normal)]) -> { opts: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, files: List[string, mem(normal)], act: atom, bad: string, hint: boolean } {
+    case name of {
+        "help" -> result(o, files, :help, "", false);
+        "version" -> result(o, files, :version, "", false);
+        _: string -> case name == "no-preserve-root" and not (given == name) of {
+            true -> result(o, files, :bad, "you may not abbreviate the --no-preserve-root option", false);
+            false -> walk(rest, with_flag(o, flag_named(name)), files)
+        }
+    }
+}
+
+// The long option name with a value.
+fn valued(name: string, value: string, rest: List[string, mem(normal)], o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, files: List[string, mem(normal)]) -> { opts: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, files: List[string, mem(normal)], act: atom, bad: string, hint: boolean } {
+    case name of {
+        "interactive" -> interactive(value, rest, o, files);
+        "preserve-root" -> case value == "all" of {
+            true -> walk(rest, with_flag(o, :keep_all), files);
+            false -> result(o, files, :bad, join3("unrecognized --preserve-root argument: '", value, "'"), false)
+        };
+        _: string -> wrong(o, files, join3("option '--", name, "' doesn't allow an argument"))
+    }
+}
+
+// The argument arg, which starts with "--" and is longer.
+fn long(arg: string, rest: List[string, mem(normal)], o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, files: List[string, mem(normal)]) -> { opts: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, files: List[string, mem(normal)], act: atom, bad: string, hint: boolean } {
+    n: int64 <- length_bytes(arg);
+    eq: int64 <- equals_at(arg, 2);
+    given: string <- slice(arg, 2, eq);
+    found: List[string, mem(normal)] <- matching(given, long_names());
+    case count(found) of {
+        0 -> wrong(o, files, join3("unrecognized option '", arg, "'"));
+        1 -> case eq < n of {
+            true -> valued(first(found), slice(arg, eq + 1, n), rest, o, files);
+            false -> bare(first(found), given, rest, o, files)
+        };
+        _: int64 -> wrong(o, files, concat(join3("option '", arg, "' is ambiguous; possibilities:"), listed(found)))
+    }
+}
+
+// ---- the command line -----------------------------------------------------------------------
+
+fn all_files(args: List[string, mem(normal)], o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, files: List[string, mem(normal)]) -> { opts: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, files: List[string, mem(normal)], act: atom, bad: string, hint: boolean } {
+    case args of {
+        []: List[string, mem(normal)] -> result(o, files, :run, "", false);
+        [h: string, t: List[string, mem(normal)]] -> all_files(t, o, push(h, files))
+    }
+}
+
+// files holds the files so far, the last first.
+fn walk(args: List[string, mem(normal)], o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, files: List[string, mem(normal)]) -> { opts: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, files: List[string, mem(normal)], act: atom, bad: string, hint: boolean } {
+    case args of {
+        []: List[string, mem(normal)] -> result(o, files, :run, "", false);
+        [h: string, t: List[string, mem(normal)]] -> case starts_with(h, "-") and length_bytes(h) > 1 of {
+            false -> walk(t, o, push(h, files));
+            true -> case h == "--" of {
+                true -> all_files(t, o, files);
+                false -> case starts_with(h, "--") of {
+                    true -> long(h, t, o, files);
+                    false -> letters(h, 1, t, o, files)
+                }
+            }
+        }
+    }
+}
+
+// The options and files of a command line (program_args()).
+fn parse(args: List[string, mem(normal)]) -> { opts: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, files: List[string, mem(normal)], act: atom, bad: string, hint: boolean } {
+    walk(args, defaults(), no_strings())
+}

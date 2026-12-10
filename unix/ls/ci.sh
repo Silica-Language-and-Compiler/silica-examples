@@ -106,4 +106,12 @@ status=0
 silica run "$ex" -- fx >/dev/null 2>&1 || status=$?
 same "success status" 0 "$status"
 
+# Standard input belongs to the caller: ls reads none of it, so a loop keeps its list and a line
+# "exit" does not end ls. The program is run directly, so that only it could take the input.
+bin="$ex/.silica-build/ls/ls"
+same "a loop keeps its list" "$(lines fx/a.txt fx/b.bin fx/c.sh)" \
+  "$(printf 'fx/a.txt\nfx/b.bin\nfx/c.sh\n' | while read -r f; do "$bin" "$f"; done)"
+same "a line exit on stdin" "$(lines a.txt b.bin c.sh link sub)" "$(printf 'exit\n' | "$bin" fx)"
+same "stdin closed" "$(lines a.txt b.bin c.sh link sub)" "$("$bin" fx <&-)"
+
 exit "$failed"

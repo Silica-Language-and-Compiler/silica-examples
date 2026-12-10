@@ -1,0 +1,110 @@
+// rm_rules: what rm refuses, and when it asks. Pure.
+module rm_rules;
+
+export stripped/1;
+export operand/5;
+export asks/3;
+export question/2;
+export once/2;
+
+fn at(s: string, i: int64) -> int64 {
+    sequence proc[transport]
+        b: int64 <- byte_at(s, i)
+    produces
+        pure b
+    end
+}
+
+fn slice(s: string, start: int64, stop: int64) -> string {
+    sequence proc[mem(normal), transport]
+        out: string <- byte_slice(s, start, stop)
+    produces
+        pure out
+    end
+}
+
+fn strip_from(s: string, n: int64) -> string {
+    case n > 1 and at(s, n - 1) == 47 of {
+        true -> strip_from(s, n - 1);
+        false -> slice(s, 0, n)
+    }
+}
+
+// An operand without the '/'s at its end ("/" itself keeps one). System calls get this form:
+// "link/" would follow a symbolic link, and rm never follows one.
+fn stripped(path: string) -> string {
+    strip_from(path, length_bytes(path))
+}
+
+// Whether the last part of a stripped path is "." or "..".
+fn dots(path: string) -> boolean {
+    path == "." or path == ".." or ends_with(path, "/.") or ends_with(path, "/..")
+}
+
+// What to do with an operand: path as given, its kind and identity, and the identity of "/".
+//
+//   :remove    a file to remove           :enter   a folder to remove, with its contents if -r
+//   :is_folder a folder, without -r or -d
+//   :dots      "." or ".."                :root    the root folder
+//   :parent    a folder to check for being a mount point first (--preserve-root=all)
+//   :not_folder   "file/"                 :linked  "link/"
+fn operand(o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, path: string, kind: atom, id: string, root: string) -> atom {
+    name: string <- stripped(path);
+    case kind == :folder of {
+        false -> case name == path of {
+            true -> :remove;
+            false -> case kind == :link of { true -> :linked; false -> :not_folder }
+        };
+        true -> case o.recursive or o.dirs of {
+            false -> :is_folder;
+            true -> case dots(name) of {
+                true -> :dots;
+                false -> case o.keep_root and (id == root or name == "/") of {
+                    true -> :root;
+                    false -> case o.keep_mounts of { true -> :parent; false -> :enter }
+                }
+            }
+        }
+    }
+}
+
+// Whether to ask before removing or entering an entry that is locked (write-protected) or
+// not. tty is whether standard input is a terminal.
+fn asks(o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, locked: boolean, tty: boolean) -> boolean {
+    case o.prompt of {
+        :never -> false;
+        :always -> true;
+        _: atom -> locked and tty and not o.force
+    }
+}
+
+fn question(verb: string, path: string) -> string {
+    concat(concat(concat(concat("rm: ", verb), " '"), path), "'? ")
+}
+
+fn digit(n: int64) -> string {
+    sequence proc[mem(normal), transport]
+        s: string <- byte_slice("0123456789", n, n + 1)
+    produces
+        pure s
+    end
+}
+
+fn decimal(n: int64) -> string {
+    case n < 10 of {
+        true -> digit(n);
+        false -> concat(decimal(n / 10), digit(n % 10))
+    }
+}
+
+// The one question -I asks about n operands, or "" when they are few.
+fn once(o: { prompt: atom, once: boolean, force: boolean, recursive: boolean, dirs: boolean, verbose: boolean, one_system: boolean, keep_root: boolean, keep_mounts: boolean, tty: boolean }, n: int64) -> string {
+    case o.once and (o.recursive or n > 3) of {
+        false -> "";
+        true -> {
+            things: string <- case n == 1 of { true -> " argument"; false -> " arguments" };
+            how: string <- case o.recursive of { true -> " recursively? "; false -> "? " };
+            concat(concat(concat("rm: remove ", decimal(n)), things), how)
+        }
+    }
+}

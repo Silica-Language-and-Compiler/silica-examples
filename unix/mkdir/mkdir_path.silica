@@ -1,0 +1,69 @@
+// mkdir_path: the folders to make, in order. Pure.
+//
+// A step is one folder to make: last is true for an operand itself, and false for a parent of
+// it that -p makes first. A parent is spelled as the start of the operand, so "a//b/c" gives
+// "a", "a//b" and "a//b/c".
+module mkdir_path;
+
+export steps/2;
+
+fn at(s: string, i: int64) -> int64 {
+    sequence proc[transport]
+        b: int64 <- byte_at(s, i)
+    produces
+        pure b
+    end
+}
+
+fn slice(s: string, start: int64, stop: int64) -> string {
+    sequence proc[mem(normal), transport]
+        out: string <- byte_slice(s, start, stop)
+    produces
+        pure out
+    end
+}
+
+fn no_steps() -> List[{ path: string, last: boolean }, mem(normal)] {
+    sequence proc[mem(normal)]
+        xs: List[{ path: string, last: boolean }, mem(normal)] <- empty[{ path: string, last: boolean }, mem(normal)]()
+    produces
+        pure xs
+    end
+}
+
+fn push(path: string, last: boolean, xs: List[{ path: string, last: boolean }, mem(normal)]) -> List[{ path: string, last: boolean }, mem(normal)] {
+    sequence proc[mem(normal)]
+        more: List[{ path: string, last: boolean }, mem(normal)] <- prepend[{ path: string, last: boolean }, mem(normal)]({ path: path, last: last }, xs)
+    produces
+        pure more
+    end
+}
+
+// The parents of s that end before index i, put in front of acc. inside is whether the bytes
+// from i on hold a name, so that a '/' before them ends a parent and not the operand.
+fn parents(s: string, i: int64, inside: boolean, acc: List[{ path: string, last: boolean }, mem(normal)]) -> List[{ path: string, last: boolean }, mem(normal)] {
+    case i < 1 of {
+        true -> acc;
+        false -> case at(s, i) == 47 of {
+            false -> parents(s, i - 1, true, acc);
+            true -> case inside and at(s, i - 1) != 47 of {
+                true -> parents(s, i - 1, true, push(slice(s, 0, i), false, acc));
+                false -> parents(s, i - 1, inside, acc)
+            }
+        }
+    }
+}
+
+// The steps for the folders in dirs, with their parents when with_parents.
+fn steps(dirs: List[string, mem(normal)], with_parents: boolean) -> List[{ path: string, last: boolean }, mem(normal)] {
+    case dirs of {
+        []: List[string, mem(normal)] -> no_steps();
+        [h: string, t: List[string, mem(normal)]] -> {
+            rest: List[{ path: string, last: boolean }, mem(normal)] <- push(h, true, steps(t, with_parents));
+            case with_parents of {
+                true -> parents(h, length_bytes(h) - 1, false, rest);
+                false -> rest
+            }
+        }
+    }
+}

@@ -23,6 +23,7 @@ module dangerous_ls;
 use path;
 use path_fs;
 use dangerous_path_fs;
+use dangerous_io;  // only for what linking it does: wait_for_exit leaves standard input alone
 use ls_text;
 use ls_options;
 use ls_format;

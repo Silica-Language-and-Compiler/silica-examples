@@ -1,0 +1,218 @@
+// mkdir_options: the command line of mkdir. Pure.
+//
+//   mkdir [-pvZ] [-m mode] [--parents] [--verbose] [--mode=mode] [--context[=ctx]] [--]
+//         directory ...
+//
+// Options and folders may be mixed. Short options may be grouped, and -m takes the rest of its
+// group or the next argument ("-pm700", "-pm 700"). A long option may be shortened to any
+// prefix that fits only one. "--" ends the options; "-" alone is a folder.
+//
+// The options are one record (Silica has no type aliases, so its type is written out):
+//   parents  -p     verbose  -v     moded, mode  whether -m was given, and its argument
+//   context  an SELinux context was given, which is ignored with a warning
+//
+// The result's act is :run, :help, :version, or :bad with the message (after "mkdir: ") in bad.
+module mkdir_options;
+
+export parse/1;
+
+fn at(s: string, i: int64) -> int64 {
+    sequence proc[transport]
+        b: int64 <- byte_at(s, i)
+    produces
+        pure b
+    end
+}
+
+fn slice(s: string, start: int64, stop: int64) -> string {
+    sequence proc[mem(normal), transport]
+        out: string <- byte_slice(s, start, stop)
+    produces
+        pure out
+    end
+}
+
+fn join3(a: string, b: string, c: string) -> string {
+    concat(concat(a, b), c)
+}
+
+fn no_strings() -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        xs: List[string, mem(normal)] <- empty[string, mem(normal)]()
+    produces
+        pure xs
+    end
+}
+
+fn push(s: string, xs: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        more: List[string, mem(normal)] <- prepend[string, mem(normal)](s, xs)
+    produces
+        pure more
+    end
+}
+
+fn reverse_strings(xs: List[string, mem(normal)], acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case xs of {
+        []: List[string, mem(normal)] -> acc;
+        [h: string, t: List[string, mem(normal)]] -> reverse_strings(t, push(h, acc))
+    }
+}
+
+// ---- the options ----------------------------------------------------------------------------
+
+fn with_mode(o: { parents: boolean, verbose: boolean, moded: boolean, mode: string, context: boolean }, mode: string) -> { parents: boolean, verbose: boolean, moded: boolean, mode: string, context: boolean } {
+    { parents: o.parents, verbose: o.verbose, moded: true, mode: mode, context: o.context }
+}
+
+// o with a flag that has no argument: 112 is p, 118 is v, 0 is --context=ctx; any other (Z)
+// changes nothing.
+fn with_flag(o: { parents: boolean, verbose: boolean, moded: boolean, mode: string, context: boolean }, c: int64) -> { parents: boolean, verbose: boolean, moded: boolean, mode: string, context: boolean } {
+    { parents: o.parents or c == 112, verbose: o.verbose or c == 118, moded: o.moded, mode: o.mode, context: o.context or c == 0 }
+}
+
+fn result(o: { parents: boolean, verbose: boolean, moded: boolean, mode: string, context: boolean }, dirs: List[string, mem(normal)], act: atom, bad: string) -> { opts: { parents: boolean, verbose: boolean, moded: boolean, mode: string, context: boolean }, dirs: List[string, mem(normal)], act: atom, bad: string } {
+    { opts: o, dirs: reverse_strings(dirs, no_strings()), act: act, bad: bad }
+}
+
+// ---- short options --------------------------------------------------------------------------
+
+// -m's argument is the next of args.
+fn mode_next(args: List[string, mem(normal)], o: { parents: boolean, verbose: boolean, moded: boolean, mode: string, context: boolean }, dirs: List[string, mem(normal)], missing: string) -> { opts: { parents: boolean, verbose: boolean, moded: boolean, mode: string, context: boolean }, dirs: List[string, mem(normal)], act: atom, bad: string } {
+    case args of {
+        []: List[string, mem(normal)] -> result(o, dirs, :bad, missing);
+        [h: string, t: List[string, mem(normal)]] -> walk(t, with_mode(o, h), dirs)
+    }
+}
+
+// The letters of a group from index i; rest is the arguments after it.
+fn letters(arg: string, i: int64, rest: List[string, mem(normal)], o: { parents: boolean, verbose: boolean, moded: boolean, mode: string, context: boolean }, dirs: List[string, mem(normal)]) -> { opts: { parents: boolean, verbose: boolean, moded: boolean, mode: string, context: boolean }, dirs: List[string, mem(normal)], act: atom, bad: string } {
+    n: int64 <- length_bytes(arg);
+    case i >= n of {
+        true -> walk(rest, o, dirs);
+        false -> {
+            c: int64 <- at(arg, i);
+            case c of {
+                109 -> case i + 1 < n of {
+                    true -> walk(rest, with_mode(o, slice(arg, i + 1, n)), dirs);
+                    false -> mode_next(rest, o, dirs, "option requires an argument -- 'm'")
+                };
+                _: int64 -> case c == 112 or c == 118 or c == 90 of {
+                    true -> letters(arg, i + 1, rest, with_flag(o, c), dirs);
+                    false -> result(o, dirs, :bad, join3("invalid option -- '", slice(arg, i, i + 1), "'"))
+                }
+            }
+        }
+    }
+}
+
+// ---- long options ---------------------------------------------------------------------------
+
+fn long_names() -> List[string, mem(normal)] {
+    push("context", push("mode", push("parents", push("verbose", push("help", push("version", no_strings()))))))
+}
+
+fn matching(name: string, names: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case names of {
+        []: List[string, mem(normal)] -> names;
+        [h: string, t: List[string, mem(normal)]] -> case starts_with(h, name) of {
+            true -> push(h, matching(name, t));
+            false -> matching(name, t)
+        }
+    }
+}
+
+fn count(xs: List[string, mem(normal)]) -> int64 {
+    case xs of {
+        []: List[string, mem(normal)] -> 0;
+        [_h: string, t: List[string, mem(normal)]] -> 1 + count(t)
+    }
+}
+
+fn first(xs: List[string, mem(normal)]) -> string {
+    case xs of {
+        []: List[string, mem(normal)] -> "";
+        [h: string, _t: List[string, mem(normal)]] -> h
+    }
+}
+
+fn listed(names: List[string, mem(normal)]) -> string {
+    case names of {
+        []: List[string, mem(normal)] -> "";
+        [h: string, t: List[string, mem(normal)]] -> concat(join3(" '--", h, "'"), listed(t))
+    }
+}
+
+// The index of the first '=' in s, or its length.
+fn equals_at(s: string, i: int64) -> int64 {
+    case i >= length_bytes(s) of {
+        true -> i;
+        false -> case at(s, i) == 61 of { true -> i; false -> equals_at(s, i + 1) }
+    }
+}
+
+// The long option name, spelled out. valued says whether "=value" came with it.
+fn long_option(name: string, valued: boolean, value: string, rest: List[string, mem(normal)], o: { parents: boolean, verbose: boolean, moded: boolean, mode: string, context: boolean }, dirs: List[string, mem(normal)]) -> { opts: { parents: boolean, verbose: boolean, moded: boolean, mode: string, context: boolean }, dirs: List[string, mem(normal)], act: atom, bad: string } {
+    case name of {
+        "mode" -> case valued of {
+            true -> walk(rest, with_mode(o, value), dirs);
+            false -> mode_next(rest, o, dirs, "option '--mode' requires an argument")
+        };
+        "context" -> walk(rest, case valued of { true -> with_flag(o, 0); false -> o }, dirs);
+        _: string -> case valued of {
+            true -> result(o, dirs, :bad, join3("option '--", name, "' doesn't allow an argument"));
+            false -> case name of {
+                "parents" -> walk(rest, with_flag(o, 112), dirs);
+                "verbose" -> walk(rest, with_flag(o, 118), dirs);
+                "help" -> result(o, dirs, :help, "");
+                _: string -> result(o, dirs, :version, "")
+            }
+        }
+    }
+}
+
+// The argument arg, which starts with "--" and is longer.
+fn long(arg: string, rest: List[string, mem(normal)], o: { parents: boolean, verbose: boolean, moded: boolean, mode: string, context: boolean }, dirs: List[string, mem(normal)]) -> { opts: { parents: boolean, verbose: boolean, moded: boolean, mode: string, context: boolean }, dirs: List[string, mem(normal)], act: atom, bad: string } {
+    n: int64 <- length_bytes(arg);
+    eq: int64 <- equals_at(arg, 2);
+    given: string <- slice(arg, 2, eq);
+    valued: boolean <- eq < n;
+    value: string <- case valued of { true -> slice(arg, eq + 1, n); false -> "" };
+    found: List[string, mem(normal)] <- matching(given, long_names());
+    case count(found) of {
+        0 -> result(o, dirs, :bad, join3("unrecognized option '", arg, "'"));
+        1 -> long_option(first(found), valued, value, rest, o, dirs);
+        _: int64 -> result(o, dirs, :bad, concat(join3("option '", arg, "' is ambiguous; possibilities:"), listed(found)))
+    }
+}
+
+// ---- the command line -----------------------------------------------------------------------
+
+fn all_dirs(args: List[string, mem(normal)], o: { parents: boolean, verbose: boolean, moded: boolean, mode: string, context: boolean }, dirs: List[string, mem(normal)]) -> { opts: { parents: boolean, verbose: boolean, moded: boolean, mode: string, context: boolean }, dirs: List[string, mem(normal)], act: atom, bad: string } {
+    case args of {
+        []: List[string, mem(normal)] -> result(o, dirs, :run, "");
+        [h: string, t: List[string, mem(normal)]] -> all_dirs(t, o, push(h, dirs))
+    }
+}
+
+// dirs holds the folders so far, the last first.
+fn walk(args: List[string, mem(normal)], o: { parents: boolean, verbose: boolean, moded: boolean, mode: string, context: boolean }, dirs: List[string, mem(normal)]) -> { opts: { parents: boolean, verbose: boolean, moded: boolean, mode: string, context: boolean }, dirs: List[string, mem(normal)], act: atom, bad: string } {
+    case args of {
+        []: List[string, mem(normal)] -> result(o, dirs, :run, "");
+        [h: string, t: List[string, mem(normal)]] -> case starts_with(h, "-") and length_bytes(h) > 1 of {
+            false -> walk(t, o, push(h, dirs));
+            true -> case h == "--" of {
+                true -> all_dirs(t, o, dirs);
+                false -> case starts_with(h, "--") of {
+                    true -> long(h, t, o, dirs);
+                    false -> letters(h, 1, t, o, dirs)
+                }
+            }
+        }
+    }
+}
+
+// The options and folders of a command line (program_args()).
+fn parse(args: List[string, mem(normal)]) -> { opts: { parents: boolean, verbose: boolean, moded: boolean, mode: string, context: boolean }, dirs: List[string, mem(normal)], act: atom, bad: string } {
+    walk(args, { parents: false, verbose: false, moded: false, mode: "", context: false }, no_strings())
+}

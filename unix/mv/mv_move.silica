@@ -1,0 +1,529 @@
+// mv_move: what mv does with its files. It decides, file by file, whether the move may go
+// ahead, makes the backup, and renames, or hands the file to mv_copy when the target is on
+// another file system.
+module mv_move;
+
+use mv_text;
+use mv_sys;
+use mv_options;
+use mv_copy;
+
+export run/2;
+
+fn say(s: string) -> atom {
+    sequence proc[device_io]
+        o: atom <- println(s)
+    produces
+        pure o
+    end
+}
+
+fn warn(s: string) -> atom {
+    sequence proc[device_io]
+        o: atom <- println_stderr(concat("mv: ", s))
+    produces
+        pure o
+    end
+}
+
+fn usage_error(message: string) -> int64 {
+    _m: atom <- warn(message);
+    sequence proc[device_io]
+        _t: atom <- println_stderr("Try 'mv --help' for more information.")
+    produces
+        pure 1
+    end
+}
+
+fn cat3(a: string, b: string, c: string) -> string {
+    concat(concat(a, b), c)
+}
+
+// "<what> '<a>'<between>'<b>'"
+fn about(what: string, a: string, between: string, b: string) -> string {
+    concat(cat3(what, mv_text@quoted(a), between), mv_text@quoted(b))
+}
+
+// ---- the run so far -------------------------------------------------------------------------
+//
+// status is the exit status so far; seen the ids of the files moved so far (only kept when
+// there are several), so that one is not overwritten by the next; links see mv_copy.
+
+fn failed(run: { status: int64, seen: List[string, mem(normal)], links: List[{ id: string, path: string }, mem(normal)] }) -> { status: int64, seen: List[string, mem(normal)], links: List[{ id: string, path: string }, mem(normal)] } {
+    { status: 1, seen: run.seen, links: run.links }
+}
+
+fn refuse(run: { status: int64, seen: List[string, mem(normal)], links: List[{ id: string, path: string }, mem(normal)] }, message: string) -> { status: int64, seen: List[string, mem(normal)], links: List[{ id: string, path: string }, mem(normal)] } {
+    _: atom <- warn(message);
+    failed(run)
+}
+
+fn id_of(path: string) -> string {
+    i: { ok: boolean, err: string, why: string, kind: string, mode: int64, nlink: int64, mtime: int64, mnsec: int64, id: string } <- mv_sys@lstat(path);
+    i.id
+}
+
+fn remember(run: { status: int64, seen: List[string, mem(normal)], links: List[{ id: string, path: string }, mem(normal)] }, dst: string, many: boolean) -> { status: int64, seen: List[string, mem(normal)], links: List[{ id: string, path: string }, mem(normal)] } {
+    case many of {
+        true -> { status: run.status, seen: mv_text@push(id_of(dst), run.seen), links: run.links };
+        false -> run
+    }
+}
+
+// ---- the same file --------------------------------------------------------------------------
+
+fn parent_id(path: string) -> string {
+    i: { ok: boolean, err: string, why: string, kind: string, mode: int64, nlink: int64, mtime: int64, mnsec: int64, id: string } <- mv_sys@stat(mv_text@parent(path));
+    i.id
+}
+
+fn same_name(a: string, b: string) -> boolean {
+    mv_text@base(a) == mv_text@base(b) and parent_id(a) == parent_id(b)
+}
+
+// Whether path's name is in its folder in just this spelling. On a file system that ignores
+// case, "README" leads to a file that is listed as "readme".
+fn spelled(path: string) -> boolean {
+    r: { ok: boolean, err: string, why: string, body: string } <- mv_sys@names(mv_text@parent(path));
+    mv_text@has(mv_text@split(r.body, 47), mv_text@base(path))
+}
+
+fn same_relation(src: string, dst: string, dir: boolean, backup: boolean) -> atom {
+    case same_name(src, dst) of {
+        true -> :same;
+        false -> case spelled(src) of {
+            false -> :same;
+            true -> case spelled(dst) of {
+                false -> :respelled;
+                true -> case dir of {
+                    true -> :same;
+                    false -> case backup of { true -> :different; false -> :twin }
+                }
+            }
+        }
+    }
+}
+
+fn points_at(src: string, di: { ok: boolean, err: string, why: string, kind: string, mode: int64, nlink: int64, mtime: int64, mnsec: int64, id: string }) -> boolean {
+    i: { ok: boolean, err: string, why: string, kind: string, mode: int64, nlink: int64, mtime: int64, mnsec: int64, id: string } <- mv_sys@stat(src);
+    i.ok and i.id == di.id
+}
+
+// How src and the existing dst relate:
+//   :different   two files
+//   :same        one file: there is nothing to move
+//   :respelled   one file, and dst only spells its name differently ("readme", "README")
+//   :twin        two names (hard links) of one file: moving is deleting src
+fn relation(src: string, dst: string, si: { ok: boolean, err: string, why: string, kind: string, mode: int64, nlink: int64, mtime: int64, mnsec: int64, id: string }, di: { ok: boolean, err: string, why: string, kind: string, mode: int64, nlink: int64, mtime: int64, mnsec: int64, id: string }, backup: boolean) -> atom {
+    case si.id == di.id of {
+        true -> same_relation(src, dst, si.kind == "d", backup);
+        false -> case si.kind == "l" and di.kind != "l" and not backup of {
+            // A link moved over the file it points at would replace the file with a link to
+            // itself.
+            true -> case points_at(src, di) of { true -> :same; false -> :different };
+            false -> :different
+        }
+    }
+}
+
+// ---- may it be overwritten ------------------------------------------------------------------
+
+fn newer(a: { ok: boolean, err: string, why: string, kind: string, mode: int64, nlink: int64, mtime: int64, mnsec: int64, id: string }, b: { ok: boolean, err: string, why: string, kind: string, mode: int64, nlink: int64, mtime: int64, mnsec: int64, id: string }) -> boolean {
+    a.mtime > b.mtime or (a.mtime == b.mtime and a.mnsec > b.mnsec)
+}
+
+fn yes(prompt: string) -> boolean {
+    line: string <- mv_sys@answer(prompt);
+    starts_with(line, "y") or starts_with(line, "Y")
+}
+
+fn can_write(dst: string, di: { ok: boolean, err: string, why: string, kind: string, mode: int64, nlink: int64, mtime: int64, mnsec: int64, id: string }) -> boolean {
+    case di.kind == "l" of {
+        true -> true;
+        false -> mv_sys@writable(dst)
+    }
+}
+
+// Asks, when there is cause to: with -i, or when dst is write-protected and someone is there
+// to answer.
+fn agreed(o: { ask: atom, update: atom, verbose: boolean, exact: boolean, strip: boolean, copy: boolean, targeted: boolean, target: string, backup: atom, control: string, suffix: string }, dst: string, di: { ok: boolean, err: string, why: string, kind: string, mode: int64, nlink: int64, mtime: int64, mnsec: int64, id: string }) -> boolean {
+    case o.ask of {
+        :yes -> true;
+        :skip -> false;
+        _: atom -> case can_write(dst, di) of {
+            true -> case o.ask == :ask of {
+                true -> yes(cat3("mv: overwrite ", mv_text@quoted(dst), "? "));
+                false -> true
+            };
+            false -> case o.ask == :ask or mv_sys@stdin_tty() of {
+                true -> yes(concat(cat3("mv: replace ", mv_text@quoted(dst), ", overriding mode "), concat(cat3(mv_text@octal(di.mode), " (", mv_text@permissions(di.mode)), ")? ")));
+                false -> true
+            }
+        }
+    }
+}
+
+// :go, :skip (say nothing) or :refuse.
+fn verdict(o: { ask: atom, update: atom, verbose: boolean, exact: boolean, strip: boolean, copy: boolean, targeted: boolean, target: string, backup: atom, control: string, suffix: string }, dst: string, si: { ok: boolean, err: string, why: string, kind: string, mode: int64, nlink: int64, mtime: int64, mnsec: int64, id: string }, di: { ok: boolean, err: string, why: string, kind: string, mode: int64, nlink: int64, mtime: int64, mnsec: int64, id: string }) -> atom {
+    case o.ask == :skip or o.update == :none of {
+        true -> :skip;
+        false -> case o.update == :none_fail of {
+            true -> :refuse;
+            false -> case o.update == :older and si.kind != "d" and not newer(si, di) of {
+                true -> :skip;
+                false -> case agreed(o, dst, di) of { true -> :go; false -> :skip }
+            }
+        }
+    }
+}
+
+// What stands in the way of replacing dst with src, "" for nothing.
+fn obstacle(o: { ask: atom, update: atom, verbose: boolean, exact: boolean, strip: boolean, copy: boolean, targeted: boolean, target: string, backup: atom, control: string, suffix: string }, src: string, dst: string, si: { ok: boolean, err: string, why: string, kind: string, mode: int64, nlink: int64, mtime: int64, mnsec: int64, id: string }, di: { ok: boolean, err: string, why: string, kind: string, mode: int64, nlink: int64, mtime: int64, mnsec: int64, id: string }, run: { status: int64, seen: List[string, mem(normal)], links: List[{ id: string, path: string }, mem(normal)] }) -> string {
+    case o.backup != :numbered and mv_text@has(run.seen, di.id) of {
+        true -> about("will not overwrite just-created ", dst, " with ", src);
+        false -> case o.backup == :none of {
+            false -> "";
+            true -> case si.kind == "d" and di.kind != "d" of {
+                true -> about("cannot overwrite non-directory ", dst, " with directory ", src);
+                false -> case si.kind != "d" and di.kind == "d" of {
+                    true -> cat3("cannot overwrite directory ", mv_text@quoted(dst), " with non-directory");
+                    false -> ""
+                }
+            }
+        }
+    }
+}
+
+// ---- backups --------------------------------------------------------------------------------
+
+fn all_digits(s: string, i: int64) -> boolean {
+    case i >= length_bytes(s) of {
+        true -> true;
+        false -> case mv_text@at(s, i) >= 48 and mv_text@at(s, i) <= 57 of { true -> all_digits(s, i + 1); false -> false }
+    }
+}
+
+// The number of name as a numbered backup of base ("base.~N~"), 0 when it is not one.
+fn backup_number(name: string, base: string) -> int64 {
+    start: string <- concat(base, ".~");
+    a: int64 <- length_bytes(start);
+    n: int64 <- length_bytes(name);
+    case starts_with(name, start) and ends_with(name, "~") and n > a + 1 and n < a + 19 of {
+        false -> 0;
+        true -> {
+            digits: string <- mv_text@slice(name, a, n - 1);
+            case all_digits(digits, 0) of { true -> mv_text@number(digits); false -> 0 }
+        }
+    }
+}
+
+fn last_number(names: List[string, mem(normal)], base: string, most: int64) -> int64 {
+    case names of {
+        []: List[string, mem(normal)] -> most;
+        [h: string, t: List[string, mem(normal)]] -> {
+            n: int64 <- backup_number(h, base);
+            last_number(t, base, case n > most of { true -> n; false -> most })
+        }
+    }
+}
+
+fn backup_name(o: { ask: atom, update: atom, verbose: boolean, exact: boolean, strip: boolean, copy: boolean, targeted: boolean, target: string, backup: atom, control: string, suffix: string }, path: string) -> string {
+    dst: string <- mv_text@stripped(path);
+    last: int64 <- case o.backup == :simple of {
+        true -> 0;
+        false -> {
+            r: { ok: boolean, err: string, why: string, body: string } <- mv_sys@names(mv_text@parent(dst));
+            last_number(mv_text@split(r.body, 47), mv_text@base(dst), 0)
+        }
+    };
+    case o.backup == :numbered or last > 0 of {
+        true -> concat(cat3(dst, ".~", mv_text@decimal(last + 1)), "~");
+        false -> concat(dst, o.suffix)
+    }
+}
+
+// Whether src has a name of its own, which "." and "/" do not.
+fn has_name(src: string) -> boolean {
+    b: string <- mv_text@base(src);
+    not (b == "" or b == "." or b == "..")
+}
+
+fn back_up(o: { ask: atom, update: atom, verbose: boolean, exact: boolean, strip: boolean, copy: boolean, targeted: boolean, target: string, backup: atom, control: string, suffix: string }, src: string, dst: string, si: { ok: boolean, err: string, why: string, kind: string, mode: int64, nlink: int64, mtime: int64, mnsec: int64, id: string }, many: boolean, run: { status: int64, seen: List[string, mem(normal)], links: List[{ id: string, path: string }, mem(normal)] }) -> { status: int64, seen: List[string, mem(normal)], links: List[{ id: string, path: string }, mem(normal)] } {
+    case o.backup == :none or not has_name(src) of {
+        true -> rename(o, src, dst, "", true, many, run);
+        false -> {
+            backup: string <- backup_name(o, dst);
+            case id_of(backup) == si.id of {
+                true -> refuse(run, concat(cat3("backing up ", mv_text@quoted(dst), " might destroy source;  "), concat(mv_text@quoted(src), " not moved")));
+                false -> {
+                    r: { ok: boolean, err: string, why: string, body: string } <- mv_sys@move_over(dst, backup);
+                    case r.ok of {
+                        true -> rename(o, src, dst, backup, false, many, run);
+                        false -> refuse(run, concat(cat3("cannot backup ", mv_text@quoted(dst), ": "), r.why))
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Puts the backup back after a move that failed.
+fn un_backup(run: { status: int64, seen: List[string, mem(normal)], links: List[{ id: string, path: string }, mem(normal)] }, dst: string, backup: string) -> { status: int64, seen: List[string, mem(normal)], links: List[{ id: string, path: string }, mem(normal)] } {
+    case backup == "" of {
+        true -> run;
+        false -> {
+            r: { ok: boolean, err: string, why: string, body: string } <- mv_sys@move_new(backup, dst);
+            case r.ok of {
+                true -> run;
+                false -> refuse(run, concat(cat3("cannot un-backup ", mv_text@quoted(dst), ": "), r.why))
+            }
+        }
+    }
+}
+
+// ---- moving ---------------------------------------------------------------------------------
+
+fn across(o: { ask: atom, update: atom, verbose: boolean, exact: boolean, strip: boolean, copy: boolean, targeted: boolean, target: string, backup: atom, control: string, suffix: string }, src: string, dst: string, backup: string, exists: boolean, many: boolean, run: { status: int64, seen: List[string, mem(normal)], links: List[{ id: string, path: string }, mem(normal)] }) -> { status: int64, seen: List[string, mem(normal)], links: List[{ id: string, path: string }, mem(normal)] } {
+    r: { ok: boolean, moved: boolean, links: List[{ id: string, path: string }, mem(normal)] } <- mv_copy@across(src, dst, exists, o.verbose, run.links);
+    status: int64 <- case r.ok of { true -> run.status; false -> 1 };
+    after: { status: int64, seen: List[string, mem(normal)], links: List[{ id: string, path: string }, mem(normal)] } <- { status: status, seen: run.seen, links: r.links };
+    case r.moved of {
+        true -> remember(after, dst, many);
+        false -> un_backup(after, dst, backup)
+    }
+}
+
+fn rename_error(r: { ok: boolean, err: string, why: string, body: string }, src: string, dst: string) -> string {
+    case r.err of {
+        "EINVAL" -> about("cannot move ", src, " to a subdirectory of itself, ", dst);
+        _: string -> case mv_text@has(mv_text@split("EDQUOT EEXIST EISDIR EMLINK ENOSPC ENOTEMPTY ETXTBSY", 32), r.err) of {
+            true -> concat(cat3("cannot overwrite ", mv_text@quoted(dst), ": "), r.why);
+            false -> cat3(about("cannot move ", src, " to ", dst), ": ", r.why)
+        }
+    }
+}
+
+// Renames src to dst; backup is the name dst was moved away to, or "". exists says whether
+// dst is there to be replaced: when it is not, nothing that turns up in its place is.
+fn rename(o: { ask: atom, update: atom, verbose: boolean, exact: boolean, strip: boolean, copy: boolean, targeted: boolean, target: string, backup: atom, control: string, suffix: string }, src: string, dst: string, backup: string, exists: boolean, many: boolean, run: { status: int64, seen: List[string, mem(normal)], links: List[{ id: string, path: string }, mem(normal)] }) -> { status: int64, seen: List[string, mem(normal)], links: List[{ id: string, path: string }, mem(normal)] } {
+    r: { ok: boolean, err: string, why: string, body: string } <- case exists of {
+        true -> mv_sys@move_over(src, dst);
+        false -> mv_sys@move_new(src, dst)
+    };
+    case r.ok of {
+        true -> {
+            _: atom <- case o.verbose of {
+                true -> say(concat(about("renamed ", src, " -> ", dst), case backup == "" of {
+                    true -> "";
+                    false -> cat3(" (backup: ", mv_text@quoted(backup), ")")
+                }));
+                false -> :ok
+            };
+            remember(run, dst, many)
+        };
+        false -> case r.err == "EXDEV" and o.copy of {
+            true -> across(o, src, dst, backup, exists, many, run);
+            false -> un_backup(refuse(run, rename_error(r, src, dst)), dst, backup)
+        }
+    }
+}
+
+// Deletes src, another name of dst.
+fn drop_twin(o: { ask: atom, update: atom, verbose: boolean, exact: boolean, strip: boolean, copy: boolean, targeted: boolean, target: string, backup: atom, control: string, suffix: string }, src: string, run: { status: int64, seen: List[string, mem(normal)], links: List[{ id: string, path: string }, mem(normal)] }) -> { status: int64, seen: List[string, mem(normal)], links: List[{ id: string, path: string }, mem(normal)] } {
+    r: { ok: boolean, err: string, why: string, body: string } <- mv_sys@unlink(src);
+    case r.ok of {
+        true -> {
+            _: atom <- case o.verbose of { true -> say(concat("removed ", mv_text@quoted(src))); false -> :ok };
+            run
+        };
+        false -> refuse(run, concat(cat3("cannot remove ", mv_text@quoted(src), ": "), r.why))
+    }
+}
+
+fn replace(o: { ask: atom, update: atom, verbose: boolean, exact: boolean, strip: boolean, copy: boolean, targeted: boolean, target: string, backup: atom, control: string, suffix: string }, src: string, dst: string, si: { ok: boolean, err: string, why: string, kind: string, mode: int64, nlink: int64, mtime: int64, mnsec: int64, id: string }, di: { ok: boolean, err: string, why: string, kind: string, mode: int64, nlink: int64, mtime: int64, mnsec: int64, id: string }, many: boolean, run: { status: int64, seen: List[string, mem(normal)], links: List[{ id: string, path: string }, mem(normal)] }, how: atom) -> { status: int64, seen: List[string, mem(normal)], links: List[{ id: string, path: string }, mem(normal)] } {
+    wrong: string <- obstacle(o, src, dst, si, di, run);
+    case how of {
+        :twin -> drop_twin(o, src, run);
+        :respelled -> rename(o, src, dst, "", true, many, run);
+        _: atom -> case wrong == "" of {
+            true -> back_up(o, src, dst, si, many, run);
+            false -> refuse(run, wrong)
+        }
+    }
+}
+
+fn onto(o: { ask: atom, update: atom, verbose: boolean, exact: boolean, strip: boolean, copy: boolean, targeted: boolean, target: string, backup: atom, control: string, suffix: string }, src: string, dst: string, si: { ok: boolean, err: string, why: string, kind: string, mode: int64, nlink: int64, mtime: int64, mnsec: int64, id: string }, di: { ok: boolean, err: string, why: string, kind: string, mode: int64, nlink: int64, mtime: int64, mnsec: int64, id: string }, many: boolean, run: { status: int64, seen: List[string, mem(normal)], links: List[{ id: string, path: string }, mem(normal)] }) -> { status: int64, seen: List[string, mem(normal)], links: List[{ id: string, path: string }, mem(normal)] } {
+    how: atom <- relation(src, dst, si, di, o.backup != :none);
+    case how == :same of {
+        true -> refuse(run, concat(about("", src, " and ", dst), " are the same file"));
+        false -> case verdict(o, dst, si, di) of {
+            :skip -> run;
+            :refuse -> refuse(run, concat("not replacing ", mv_text@quoted(dst)));
+            _: atom -> replace(o, src, dst, si, di, many, run, how)
+        }
+    }
+}
+
+fn to_new(o: { ask: atom, update: atom, verbose: boolean, exact: boolean, strip: boolean, copy: boolean, targeted: boolean, target: string, backup: atom, control: string, suffix: string }, src: string, dst: string, si: { ok: boolean, err: string, why: string, kind: string, mode: int64, nlink: int64, mtime: int64, mnsec: int64, id: string }, many: boolean, run: { status: int64, seen: List[string, mem(normal)], links: List[{ id: string, path: string }, mem(normal)] }) -> { status: int64, seen: List[string, mem(normal)], links: List[{ id: string, path: string }, mem(normal)] } {
+    case si.kind != "d" and ends_with(dst, "/") of {
+        true -> refuse(run, concat(about("cannot move ", src, " to ", dst), ": Not a directory"));
+        false -> rename(o, src, dst, "", false, many, run)
+    }
+}
+
+fn move_one(o: { ask: atom, update: atom, verbose: boolean, exact: boolean, strip: boolean, copy: boolean, targeted: boolean, target: string, backup: atom, control: string, suffix: string }, src: string, dst: string, many: boolean, run: { status: int64, seen: List[string, mem(normal)], links: List[{ id: string, path: string }, mem(normal)] }) -> { status: int64, seen: List[string, mem(normal)], links: List[{ id: string, path: string }, mem(normal)] } {
+    si: { ok: boolean, err: string, why: string, kind: string, mode: int64, nlink: int64, mtime: int64, mnsec: int64, id: string } <- mv_sys@lstat(src);
+    case si.ok of {
+        false -> refuse(run, concat(cat3("cannot stat ", mv_text@quoted(src), ": "), si.why));
+        true -> {
+            di: { ok: boolean, err: string, why: string, kind: string, mode: int64, nlink: int64, mtime: int64, mnsec: int64, id: string } <- mv_sys@lstat(dst);
+            case di.ok of {
+                true -> onto(o, src, dst, si, di, many, run);
+                false -> case di.err == "ENOENT" of {
+                    true -> to_new(o, src, dst, si, many, run);
+                    false -> refuse(run, concat(cat3("cannot stat ", mv_text@quoted(dst), ": "), di.why))
+                }
+            }
+        }
+    }
+}
+
+// Moves each of files into the folder dir.
+fn move_into(o: { ask: atom, update: atom, verbose: boolean, exact: boolean, strip: boolean, copy: boolean, targeted: boolean, target: string, backup: atom, control: string, suffix: string }, files: List[string, mem(normal)], dir: string, many: boolean, run: { status: int64, seen: List[string, mem(normal)], links: List[{ id: string, path: string }, mem(normal)] }) -> int64 {
+    case files of {
+        []: List[string, mem(normal)] -> run.status;
+        [h: string, t: List[string, mem(normal)]] -> move_into(o, t, dir, many, move_one(o, h, mv_text@join(dir, mv_text@base(h)), many, run))
+    }
+}
+
+// ---- the operands ---------------------------------------------------------------------------
+
+fn no_links() -> List[{ id: string, path: string }, mem(normal)] {
+    sequence proc[mem(normal)]
+        xs: List[{ id: string, path: string }, mem(normal)] <- empty[{ id: string, path: string }, mem(normal)]()
+    produces
+        pure xs
+    end
+}
+
+fn fresh() -> { status: int64, seen: List[string, mem(normal)], links: List[{ id: string, path: string }, mem(normal)] } {
+    { status: 0, seen: mv_text@no_strings(), links: no_links() }
+}
+
+fn into(o: { ask: atom, update: atom, verbose: boolean, exact: boolean, strip: boolean, copy: boolean, targeted: boolean, target: string, backup: atom, control: string, suffix: string }, files: List[string, mem(normal)], dir: string) -> int64 {
+    move_into(o, files, dir, mv_text@count(files) > 1, fresh())
+}
+
+// Why path is not a folder, "" when it is.
+fn not_a_dir(path: string) -> string {
+    i: { ok: boolean, err: string, why: string, kind: string, mode: int64, nlink: int64, mtime: int64, mnsec: int64, id: string } <- mv_sys@stat(path);
+    case i.ok of {
+        false -> i.why;
+        true -> case i.kind == "d" of { true -> ""; false -> "Not a directory" }
+    }
+}
+
+// files is the operands, the last first.
+fn with_last(o: { ask: atom, update: atom, verbose: boolean, exact: boolean, strip: boolean, copy: boolean, targeted: boolean, target: string, backup: atom, control: string, suffix: string }, files: List[string, mem(normal)], n: int64) -> int64 {
+    last: string <- mv_text@first(files);
+    sources: List[string, mem(normal)] <- mv_text@reverse(mv_text@rest(files));
+    why: string <- case o.exact of { true -> "-T"; false -> not_a_dir(last) };
+    case why == "" of {
+        true -> into(o, sources, last);
+        false -> case n == 2 of {
+            true -> {
+                r: { status: int64, seen: List[string, mem(normal)], links: List[{ id: string, path: string }, mem(normal)] } <- move_one(o, mv_text@first(sources), last, false, fresh());
+                r.status
+            };
+            false -> {
+                _: atom <- warn(concat(cat3("target ", mv_text@quoted(last), ": "), why));
+                1
+            }
+        }
+    }
+}
+
+fn operands(o: { ask: atom, update: atom, verbose: boolean, exact: boolean, strip: boolean, copy: boolean, targeted: boolean, target: string, backup: atom, control: string, suffix: string }, files: List[string, mem(normal)]) -> int64 {
+    n: int64 <- mv_text@count(files);
+    case n == 0 of {
+        true -> usage_error("missing file operand");
+        false -> case o.targeted of {
+            true -> {
+                why: string <- not_a_dir(o.target);
+                case why == "" of {
+                    true -> into(o, files, o.target);
+                    false -> {
+                        _: atom <- warn(concat(cat3("target directory ", mv_text@quoted(o.target), ": "), why));
+                        1
+                    }
+                }
+            };
+            false -> case n == 1 of {
+                true -> usage_error(concat("missing destination file operand after ", mv_text@quoted(mv_text@first(files))));
+                false -> case o.exact and n > 2 of {
+                    true -> usage_error(concat("extra operand ", mv_text@quoted(mv_text@field(files, 2))));
+                    false -> with_last(o, mv_text@reverse(files), n)
+                }
+            }
+        }
+    }
+}
+
+fn strip_all(files: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case files of {
+        []: List[string, mem(normal)] -> files;
+        [h: string, t: List[string, mem(normal)]] -> mv_text@push(mv_text@stripped(h), strip_all(t))
+    }
+}
+
+// ---- the backup options ---------------------------------------------------------------------
+
+fn control_key(word: string) -> atom {
+    case word of {
+        "none" -> :no_backup;
+        "off" -> :no_backup;
+        "simple" -> :simple;
+        "never" -> :simple;
+        "numbered" -> :numbered;
+        "t" -> :numbered;
+        "existing" -> :existing;
+        "nil" -> :existing;
+        _: string -> :unknown
+    }
+}
+
+fn usable_suffix(s: string) -> boolean {
+    not (s == "" or contains(s, "/"))
+}
+
+// Settles which backups to make, from --backup's argument or else $VERSION_CONTROL, and their
+// suffix, from -S or else $SIMPLE_BACKUP_SUFFIX; then goes on to the operands.
+fn with_backups(o: { ask: atom, update: atom, verbose: boolean, exact: boolean, strip: boolean, copy: boolean, targeted: boolean, target: string, backup: atom, control: string, suffix: string }, files: List[string, mem(normal)]) -> int64 {
+    from_env: boolean <- o.control == "";
+    word: string <- case from_env of { true -> mv_sys@env("VERSION_CONTROL"); false -> o.control };
+    key: atom <- case word == "" of {
+        true -> :existing;
+        false -> control_key(mv_options@one_of(word, "none off simple never existing nil numbered t"))
+    };
+    given: string <- case usable_suffix(o.suffix) of { true -> o.suffix; false -> mv_sys@env("SIMPLE_BACKUP_SUFFIX") };
+    suffix: string <- case usable_suffix(given) of { true -> given; false -> "~" };
+    case key == :unknown of {
+        true -> usage_error(concat(about("invalid argument ", word, " for ", case from_env of { true -> "$VERSION_CONTROL"; false -> "backup type" }), "\nValid arguments are:\n  - 'none', 'off'\n  - 'simple', 'never'\n  - 'existing', 'nil'\n  - 'numbered', 't'"));
+        false -> operands(mv_options@set(mv_options@set(o, key, ""), :default_suffix, suffix), files)
+    }
+}
+
+// Does what the command line asks, and gives the exit status.
+fn run(o: { ask: atom, update: atom, verbose: boolean, exact: boolean, strip: boolean, copy: boolean, targeted: boolean, target: string, backup: atom, control: string, suffix: string }, given: List[string, mem(normal)]) -> int64 {
+    files: List[string, mem(normal)] <- case o.strip of { true -> strip_all(given); false -> given };
+    case o.targeted and o.exact of {
+        true -> usage_error("cannot combine --target-directory (-t) and --no-target-directory (-T)");
+        false -> case o.backup == :wanted of {
+            false -> operands(o, files);
+            true -> case o.ask == :skip or o.update == :none or o.update == :none_fail of {
+                true -> usage_error("cannot combine --backup with -n or --update=none");
+                false -> with_backups(o, files)
+            }
+        }
+    }
+}

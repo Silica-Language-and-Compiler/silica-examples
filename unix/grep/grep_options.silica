@@ -1,0 +1,506 @@
+// grep_options: the command line of grep. Pure.
+//
+// Options and operands may be mixed. Short options may be grouped, a long option may be
+// shortened to any prefix that fits only one, and "--" ends the options.
+//
+// Parsing turns each option into an event, the last first:
+//   k  the option: its letter, or a number from 200 on for one with only a long name
+//   n  its number, when it has one     s  its argument
+// resolve/1 then looks up what the events say. Silica has no record update, and this way no
+// record is rebuilt for each option.
+//
+// The result's act is :run, :help, :version, :usage, or :bad with a message in bad.
+module grep_options;
+
+use grep_text;
+
+export parse/1;
+export resolve/1;
+export patterns/1;
+export has_patterns/1;
+export files_of/2;
+export rules/1;
+
+fn push(s: string, xs: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        more: List[string, mem(normal)] <- prepend[string, mem(normal)](s, xs)
+    produces
+        pure more
+    end
+}
+
+fn no_strings() -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        xs: List[string, mem(normal)] <- empty[string, mem(normal)]()
+    produces
+        pure xs
+    end
+}
+
+fn no_events() -> List[{ k: int64, n: int64, s: string }, mem(normal)] {
+    sequence proc[mem(normal)]
+        xs: List[{ k: int64, n: int64, s: string }, mem(normal)] <- empty[{ k: int64, n: int64, s: string }, mem(normal)]()
+    produces
+        pure xs
+    end
+}
+
+fn event(k: int64, n: int64, s: string, xs: List[{ k: int64, n: int64, s: string }, mem(normal)]) -> List[{ k: int64, n: int64, s: string }, mem(normal)] {
+    sequence proc[mem(normal)]
+        more: List[{ k: int64, n: int64, s: string }, mem(normal)] <- prepend[{ k: int64, n: int64, s: string }, mem(normal)]({ k: k, n: n, s: s }, xs)
+    produces
+        pure more
+    end
+}
+
+fn reversed(xs: List[string, mem(normal)], acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case xs of {
+        []: List[string, mem(normal)] -> acc;
+        [h: string, t: List[string, mem(normal)]] -> reversed(t, push(h, acc))
+    }
+}
+
+fn join3(a: string, b: string, c: string) -> string {
+    concat(concat(a, b), c)
+}
+
+fn result(act: atom, bad: string, events: List[{ k: int64, n: int64, s: string }, mem(normal)], operands: List[string, mem(normal)]) -> { act: atom, bad: string, events: List[{ k: int64, n: int64, s: string }, mem(normal)], operands: List[string, mem(normal)] } {
+    { act: act, bad: bad, events: events, operands: reversed(operands, no_strings()) }
+}
+
+fn bad_usage(message: string, events: List[{ k: int64, n: int64, s: string }, mem(normal)], operands: List[string, mem(normal)]) -> { act: atom, bad: string, events: List[{ k: int64, n: int64, s: string }, mem(normal)], operands: List[string, mem(normal)] } {
+    result(:usage, message, events, operands)
+}
+
+// ---- arguments ------------------------------------------------------------------------------
+
+fn number_from(s: string, i: int64, n: int64, acc: int64) -> int64 {
+    case i >= n of {
+        true -> acc;
+        false -> {
+            c: int64 <- grep_text@at(s, i);
+            case c >= 48 and c <= 57 of {
+                true -> number_from(s, i + 1, n, case acc > 1000000000000000 of { true -> acc; false -> acc * 10 + c - 48 });
+                false -> 0 - 1
+            }
+        }
+    }
+}
+
+// s as a number, or -1.
+fn number(s: string) -> int64 {
+    n: int64 <- length_bytes(s);
+    case n of {
+        0 -> 0 - 1;
+        _: int64 -> number_from(s, 0, n, 0)
+    }
+}
+
+fn when_color(s: string) -> int64 {
+    case s of {
+        "always" -> 1;
+        "yes" -> 1;
+        "force" -> 1;
+        "never" -> 0;
+        "no" -> 0;
+        "none" -> 0;
+        "auto" -> 2;
+        "tty" -> 2;
+        "if-tty" -> 2;
+        _: string -> 0 - 1
+    }
+}
+
+fn binary_kind(s: string) -> int64 {
+    case s of {
+        "binary" -> 0;
+        "text" -> 1;
+        "without-match" -> 2;
+        _: string -> 0 - 1
+    }
+}
+
+fn directories_kind(s: string) -> int64 {
+    case s of {
+        "read" -> 0;
+        "skip" -> 1;
+        "recurse" -> 2;
+        _: string -> 0 - 1
+    }
+}
+
+fn devices_kind(s: string) -> int64 {
+    case s of {
+        "read" -> 1;
+        "skip" -> 2;
+        _: string -> 0 - 1
+    }
+}
+
+// The number of an option's argument: -2 when the argument is wrong.
+fn argument(k: int64, s: string) -> int64 {
+    n: int64 <- case k of {
+        65 -> number(s);
+        66 -> number(s);
+        67 -> number(s);
+        109 -> case starts_with(s, "-") and number(grep_text@slice(s, 1, length_bytes(s))) >= 0 of { true -> 1152921504606846976; false -> number(s) };
+        204 -> when_color(s);
+        205 -> binary_kind(s);
+        100 -> directories_kind(s);
+        68 -> devices_kind(s);
+        _: int64 -> 0
+    };
+    case n < 0 of { true -> 0 - 2; false -> n }
+}
+
+fn argument_error(k: int64, s: string, events: List[{ k: int64, n: int64, s: string }, mem(normal)], operands: List[string, mem(normal)]) -> { act: atom, bad: string, events: List[{ k: int64, n: int64, s: string }, mem(normal)], operands: List[string, mem(normal)] } {
+    case k of {
+        109 -> result(:bad, "invalid max count", events, operands);
+        204 -> bad_usage("", events, operands);
+        205 -> result(:bad, "unknown binary-files type", events, operands);
+        68 -> result(:bad, "unknown devices method", events, operands);
+        100 -> bad_usage(join3("invalid argument '", s, "' for '--directories'"), events, operands);
+        _: int64 -> result(:bad, concat(s, ": invalid context length argument"), events, operands)
+    }
+}
+
+// The option k with its argument s, then the rest of the command line.
+fn with_argument(k: int64, s: string, rest: List[string, mem(normal)], events: List[{ k: int64, n: int64, s: string }, mem(normal)], operands: List[string, mem(normal)]) -> { act: atom, bad: string, events: List[{ k: int64, n: int64, s: string }, mem(normal)], operands: List[string, mem(normal)] } {
+    n: int64 <- argument(k, s);
+    case n == 0 - 2 of {
+        true -> argument_error(k, s, events, operands);
+        false -> walk(rest, event(k, n, s, events), operands)
+    }
+}
+
+// The option k, whose argument is the next word.
+fn next_argument(k: int64, rest: List[string, mem(normal)], events: List[{ k: int64, n: int64, s: string }, mem(normal)], operands: List[string, mem(normal)], missing: string) -> { act: atom, bad: string, events: List[{ k: int64, n: int64, s: string }, mem(normal)], operands: List[string, mem(normal)] } {
+    case rest of {
+        []: List[string, mem(normal)] -> bad_usage(missing, events, operands);
+        [h: string, t: List[string, mem(normal)]] -> with_argument(k, h, t, events, operands)
+    }
+}
+
+// ---- short options --------------------------------------------------------------------------
+
+// 1: the letter takes an argument; 0: it does not; -1: there is no such option.
+fn letter_kind(c: int64) -> int64 {
+    case contains("ABCDdefmX", grep_text@byte_string(c)) of {
+        true -> 1;
+        false -> case c < 128 and contains("EFGPcHhiylLnoqsrRvwxzZaIbTuUV", grep_text@byte_string(c)) of { true -> 0; false -> 0 - 1 }
+    }
+}
+
+fn digits_end(s: string, i: int64, n: int64) -> int64 {
+    case i < n of {
+        false -> i;
+        true -> case grep_text@at(s, i) >= 48 and grep_text@at(s, i) <= 57 of {
+            true -> digits_end(s, i + 1, n);
+            false -> i
+        }
+    }
+}
+
+// The letters of a group from index i on.
+fn letters(arg: string, i: int64, rest: List[string, mem(normal)], events: List[{ k: int64, n: int64, s: string }, mem(normal)], operands: List[string, mem(normal)]) -> { act: atom, bad: string, events: List[{ k: int64, n: int64, s: string }, mem(normal)], operands: List[string, mem(normal)] } {
+    n: int64 <- length_bytes(arg);
+    case i >= n of {
+        true -> walk(rest, events, operands);
+        false -> {
+            c: int64 <- grep_text@at(arg, i);
+            d: int64 <- digits_end(arg, i, n);
+            one: string <- grep_text@slice(arg, i, i + 1);
+            case d > i of {
+                true -> letters(arg, d, rest, event(67, number(grep_text@slice(arg, i, d)), "", events), operands);
+                false -> case letter_kind(c) of {
+                    0 -> case c of {
+                        86 -> result(:version, "", events, operands);
+                        _: int64 -> letters(arg, i + 1, rest, event(c, 0, "", events), operands)
+                    };
+                    1 -> case i + 1 < n of {
+                        true -> with_argument(c, grep_text@slice(arg, i + 1, n), rest, events, operands);
+                        false -> next_argument(c, rest, events, operands, join3("option requires an argument -- '", one, "'"))
+                    };
+                    _: int64 -> bad_usage(join3("invalid option -- '", one, "'"), events, operands)
+                }
+            }
+        }
+    }
+}
+
+// ---- long options ---------------------------------------------------------------------------
+
+// A long option's number, times ten, plus 0 without an argument, 1 with, 2 perhaps with; or -1.
+fn long_code(name: string) -> int64 {
+    case name of {
+        "extended-regexp" -> 690;
+        "fixed-strings" -> 700;
+        "basic-regexp" -> 710;
+        "perl-regexp" -> 800;
+        "regexp" -> 1011;
+        "file" -> 1021;
+        "ignore-case" -> 1050;
+        "no-ignore-case" -> 2100;
+        "invert-match" -> 1180;
+        "word-regexp" -> 1190;
+        "line-regexp" -> 1200;
+        "count" -> 990;
+        "color" -> 2042;
+        "colour" -> 2042;
+        "files-without-match" -> 760;
+        "files-with-matches" -> 1080;
+        "max-count" -> 1091;
+        "only-matching" -> 1110;
+        "quiet" -> 1130;
+        "silent" -> 1130;
+        "no-messages" -> 1150;
+        "byte-offset" -> 980;
+        "with-filename" -> 720;
+        "no-filename" -> 1040;
+        "label" -> 2061;
+        "line-number" -> 1100;
+        "initial-tab" -> 840;
+        "null" -> 900;
+        "null-data" -> 1220;
+        "after-context" -> 651;
+        "before-context" -> 661;
+        "context" -> 671;
+        "group-separator" -> 2081;
+        "no-group-separator" -> 2090;
+        "text" -> 970;
+        "binary-files" -> 2051;
+        "binary" -> 850;
+        "unix-byte-offsets" -> 1170;
+        "devices" -> 681;
+        "directories" -> 1001;
+        "exclude" -> 2011;
+        "exclude-from" -> 2031;
+        "exclude-dir" -> 2021;
+        "include" -> 2001;
+        "recursive" -> 1140;
+        "dereference-recursive" -> 820;
+        "line-buffered" -> 2070;
+        "help" -> 2110;
+        "version" -> 860;
+        _: string -> 0 - 1
+    }
+}
+
+fn long_names() -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        xs: List[string, mem(normal)] <- ["extended-regexp", "fixed-strings", "basic-regexp", "perl-regexp", "regexp", "file", "ignore-case", "no-ignore-case", "invert-match", "word-regexp", "line-regexp", "count", "color", "colour", "files-without-match", "files-with-matches", "max-count", "only-matching", "quiet", "silent", "no-messages", "byte-offset", "with-filename", "no-filename", "label", "line-number", "initial-tab", "null", "null-data", "after-context", "before-context", "context", "group-separator", "no-group-separator", "text", "binary-files", "binary", "unix-byte-offsets", "devices", "directories", "exclude", "exclude-from", "exclude-dir", "include", "recursive", "dereference-recursive", "line-buffered", "help", "version"]
+    produces
+        pure xs
+    end
+}
+
+// The name that given is short for: "" when there is none, and "?" and the candidates when they
+// are not all the same option. found is the candidates so far, listed, and name the last of them.
+fn full_name(given: string, names: List[string, mem(normal)], name: string, found: string, several: boolean) -> string {
+    case names of {
+        []: List[string, mem(normal)] -> case several of { true -> concat("?", found); false -> name };
+        [h: string, t: List[string, mem(normal)]] -> case starts_with(h, given) of {
+            false -> full_name(given, t, name, found, several);
+            true -> full_name(given, t, h, concat(found, join3(" '--", h, "'")), several or (name != "" and long_code(name) != long_code(h)))
+        }
+    }
+}
+
+// The long option in the argument arg, "--name" or "--name=value".
+fn long(arg: string, rest: List[string, mem(normal)], events: List[{ k: int64, n: int64, s: string }, mem(normal)], operands: List[string, mem(normal)]) -> { act: atom, bad: string, events: List[{ k: int64, n: int64, s: string }, mem(normal)], operands: List[string, mem(normal)] } {
+    n: int64 <- length_bytes(arg);
+    eq: int64 <- grep_text@find(arg, 2, n, 61);
+    given: string <- grep_text@slice(arg, 2, eq);
+    value: string <- case eq < n of { true -> grep_text@slice(arg, eq + 1, n); false -> "" };
+    name: string <- case long_code(given) < 0 of { true -> full_name(given, long_names(), "", "", false); false -> given };
+    case name == "" of {
+        true -> bad_usage(join3("unrecognized option '", arg, "'"), events, operands);
+        false -> case starts_with(name, "?") of {
+            true -> bad_usage(concat(join3("option '", arg, "' is ambiguous; possibilities:"), grep_text@slice(name, 1, length_bytes(name))), events, operands);
+            false -> long_option(name, eq < n, value, rest, events, operands)
+        }
+    }
+}
+
+fn long_option(name: string, valued: boolean, value: string, rest: List[string, mem(normal)], events: List[{ k: int64, n: int64, s: string }, mem(normal)], operands: List[string, mem(normal)]) -> { act: atom, bad: string, events: List[{ k: int64, n: int64, s: string }, mem(normal)], operands: List[string, mem(normal)] } {
+    code: int64 <- long_code(name);
+    k: int64 <- code / 10;
+    case code % 10 of {
+        0 -> case valued of {
+            true -> bad_usage(join3("option '--", name, "' doesn't allow an argument"), events, operands);
+            false -> case k of {
+                211 -> result(:help, "", events, operands);
+                86 -> result(:version, "", events, operands);
+                _: int64 -> walk(rest, event(k, 0, "", events), operands)
+            }
+        };
+        1 -> case valued of {
+            true -> with_argument(k, value, rest, events, operands);
+            false -> next_argument(k, rest, events, operands, join3("option '--", name, "' requires an argument"))
+        };
+        _: int64 -> with_argument(k, case valued of { true -> value; false -> "auto" }, rest, events, operands)
+    }
+}
+
+// ---- the command line -----------------------------------------------------------------------
+
+fn all_operands(args: List[string, mem(normal)], events: List[{ k: int64, n: int64, s: string }, mem(normal)], operands: List[string, mem(normal)]) -> { act: atom, bad: string, events: List[{ k: int64, n: int64, s: string }, mem(normal)], operands: List[string, mem(normal)] } {
+    case args of {
+        []: List[string, mem(normal)] -> result(:run, "", events, operands);
+        [h: string, t: List[string, mem(normal)]] -> all_operands(t, events, push(h, operands))
+    }
+}
+
+fn walk(args: List[string, mem(normal)], events: List[{ k: int64, n: int64, s: string }, mem(normal)], operands: List[string, mem(normal)]) -> { act: atom, bad: string, events: List[{ k: int64, n: int64, s: string }, mem(normal)], operands: List[string, mem(normal)] } {
+    case args of {
+        []: List[string, mem(normal)] -> result(:run, "", events, operands);
+        [h: string, t: List[string, mem(normal)]] -> case starts_with(h, "-") and h != "-" of {
+            false -> walk(t, events, push(h, operands));
+            true -> case h == "--" of {
+                true -> all_operands(t, events, operands);
+                false -> case starts_with(h, "--") of {
+                    true -> long(h, t, events, operands);
+                    false -> letters(h, 1, t, events, operands)
+                }
+            }
+        }
+    }
+}
+
+fn parse(args: List[string, mem(normal)]) -> { act: atom, bad: string, events: List[{ k: int64, n: int64, s: string }, mem(normal)], operands: List[string, mem(normal)] } {
+    walk(args, no_events(), no_strings())
+}
+
+// ---- what the events say --------------------------------------------------------------------
+
+// The option given last of the four, or 0.
+fn last(events: List[{ k: int64, n: int64, s: string }, mem(normal)], a: int64, b: int64, c: int64, d: int64) -> int64 {
+    case events of {
+        []: List[{ k: int64, n: int64, s: string }, mem(normal)] -> 0;
+        [h: { k: int64, n: int64, s: string }, t: List[{ k: int64, n: int64, s: string }, mem(normal)]] -> case h.k == a or h.k == b or h.k == c or h.k == d of {
+            true -> h.k;
+            false -> last(t, a, b, c, d)
+        }
+    }
+}
+
+fn given(events: List[{ k: int64, n: int64, s: string }, mem(normal)], k: int64) -> int64 {
+    case last(events, k, k, k, k) of { 0 -> 0; _: int64 -> 1 }
+}
+
+// The number of the option k given last.
+fn count_of(events: List[{ k: int64, n: int64, s: string }, mem(normal)], k: int64, none: int64) -> int64 {
+    case events of {
+        []: List[{ k: int64, n: int64, s: string }, mem(normal)] -> none;
+        [h: { k: int64, n: int64, s: string }, t: List[{ k: int64, n: int64, s: string }, mem(normal)]] -> case h.k == k of { true -> h.n; false -> count_of(t, k, none) }
+    }
+}
+
+fn text_of(events: List[{ k: int64, n: int64, s: string }, mem(normal)], k: int64, none: string) -> string {
+    case events of {
+        []: List[{ k: int64, n: int64, s: string }, mem(normal)] -> none;
+        [h: { k: int64, n: int64, s: string }, t: List[{ k: int64, n: int64, s: string }, mem(normal)]] -> case h.k == k of { true -> h.s; false -> text_of(t, k, none) }
+    }
+}
+
+fn first_of(a: int64, b: int64) -> int64 {
+    case a of { 0 -> b; _: int64 -> a }
+}
+
+fn binary_of(events: List[{ k: int64, n: int64, s: string }, mem(normal)]) -> int64 {
+    case last(events, 97, 73, 205, 205) of {
+        97 -> 1;
+        73 -> 2;
+        205 -> count_of(events, 205, 0);
+        _: int64 -> 0
+    }
+}
+
+fn dirs_of(events: List[{ k: int64, n: int64, s: string }, mem(normal)]) -> int64 {
+    case last(events, 114, 82, 100, 100) of {
+        114 -> 2;
+        82 -> 3;
+        100 -> count_of(events, 100, 0);
+        _: int64 -> 0
+    }
+}
+
+// The options that were given:
+//   syntax     0 basic, 1 extended, 2 fixed, 3 Perl      whole  1 -w, 2 -x
+//   list       1 -l, 2 -L      names  1 -H, 0 -h, -1 neither
+//   before, after  -B, -A, -C: -1 when not given         max    -m, -1 when not given
+//   color      0 never, 1 always, 2 on a terminal
+//   binary     0 binary, 1 text, 2 without-match
+//   dirs       0 read, 1 skip, 2 -r, 3 -R                devices  1 read, 2 skip, 0 not given
+// and the rest are 1 when given, else 0.
+fn resolve(events: List[{ k: int64, n: int64, s: string }, mem(normal)]) -> { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string } {
+    context: int64 <- count_of(events, 67, 0 - 1);
+    {
+        syntax: case last(events, 69, 70, 71, 80) of { 69 -> 1; 70 -> 2; 80 -> 3; _: int64 -> 0 },
+        icase: case last(events, 105, 121, 210, 210) of { 105 -> 1; 121 -> 1; _: int64 -> 0 },
+        whole: case given(events, 120) of { 1 -> 2; _: int64 -> given(events, 119) },
+        invert: given(events, 118),
+        count: given(events, 99),
+        list: case last(events, 108, 76, 76, 76) of { 108 -> 1; 76 -> 2; _: int64 -> 0 },
+        quiet: given(events, 113),
+        silent: given(events, 115),
+        only: given(events, 111),
+        numbers: given(events, 110),
+        offsets: given(events, 98),
+        zname: given(events, 90),
+        eol: case given(events, 122) of { 1 -> 0; _: int64 -> 10 },
+        before: count_of(events, 66, context),
+        after: count_of(events, 65, context),
+        max: count_of(events, 109, 0 - 1),
+        names: case last(events, 72, 104, 104, 104) of { 72 -> 1; 104 -> 0; _: int64 -> 0 - 1 },
+        color: count_of(events, 204, 0),
+        binary: binary_of(events),
+        dirs: dirs_of(events),
+        devices: count_of(events, 68, 0),
+        tab: given(events, 84),
+        separated: case last(events, 208, 209, 209, 209) of { 209 -> 0; _: int64 -> 1 },
+        separator: text_of(events, 208, "--"),
+        label: text_of(events, 206, "(standard input)")
+    }
+}
+
+// Whether -e or -f was given, so that no operand is the pattern.
+fn has_patterns(events: List[{ k: int64, n: int64, s: string }, mem(normal)]) -> boolean {
+    last(events, 101, 102, 101, 102) != 0
+}
+
+// The patterns of each -e, one a line; some says whether there is one.
+fn patterns(events: List[{ k: int64, n: int64, s: string }, mem(normal)]) -> { some: boolean, text: string } {
+    case events of {
+        []: List[{ k: int64, n: int64, s: string }, mem(normal)] -> { some: false, text: "" };
+        [h: { k: int64, n: int64, s: string }, t: List[{ k: int64, n: int64, s: string }, mem(normal)]] -> {
+            rest: { some: boolean, text: string } <- patterns(t);
+            case h.k == 101 of {
+                false -> rest;
+                true -> { some: true, text: case rest.some of { true -> join3(rest.text, "\n", h.s); false -> h.s } }
+            }
+        }
+    }
+}
+
+// The arguments of each option k, the last first.
+fn files_of(events: List[{ k: int64, n: int64, s: string }, mem(normal)], k: int64) -> List[string, mem(normal)] {
+    case events of {
+        []: List[{ k: int64, n: int64, s: string }, mem(normal)] -> no_strings();
+        [h: { k: int64, n: int64, s: string }, t: List[{ k: int64, n: int64, s: string }, mem(normal)]] -> {
+            rest: List[string, mem(normal)] <- files_of(t, k);
+            case h.k == k of { true -> push(h.s, rest); false -> rest }
+        }
+    }
+}
+
+// The events of --include, --exclude and --exclude-dir, the last first.
+fn rules(events: List[{ k: int64, n: int64, s: string }, mem(normal)]) -> List[{ k: int64, n: int64, s: string }, mem(normal)] {
+    case events of {
+        []: List[{ k: int64, n: int64, s: string }, mem(normal)] -> events;
+        [h: { k: int64, n: int64, s: string }, t: List[{ k: int64, n: int64, s: string }, mem(normal)]] -> {
+            rest: List[{ k: int64, n: int64, s: string }, mem(normal)] <- rules(t);
+            case h.k >= 200 and h.k <= 202 of { true -> event(h.k, 0, h.s, rest); false -> rest }
+        }
+    }
+}

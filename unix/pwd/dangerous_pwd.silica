@@ -1,0 +1,287 @@
+// pwd: print the name of the current folder, in Silica.
+//
+//   silica run unix/pwd -- [-LP]
+//
+// It does what GNU pwd does; see README.md.
+//
+// Silica cannot ask for the current folder or an environment variable, so the FFI workers of two
+// extensions do: path (ext/path) for folders, and process (ext/process) for the environment. The
+// finder actor below casts one of them a request and goes on when the answer comes back, as a
+// (:path_reply, raw) or (:process_reply, raw) message. Its phase is what it waits for:
+//
+//   :posix   $POSIXLY_CORRECT, which makes -L the default
+//   :env     -L: $PWD
+//   :named   -L: which file $PWD names
+//   :here    -L: which file "." is; when it is the same one, $PWD is printed
+//   :cwd     -P, or -L with no good $PWD: the current folder's name without symbolic links
+//
+// Exit status: 0 when the name was printed, else 1.
+module dangerous_pwd;
+
+use path_fs;
+use dangerous_path_fs;
+use process;
+use dangerous_process;
+use pwd_options;
+use pwd_logical;
+
+// ---- output ---------------------------------------------------------------------------------
+
+fn say(s: string) -> atom {
+    sequence proc[device_io]
+        o: atom <- println(s)
+    produces
+        pure o
+    end
+}
+
+fn warn(s: string) -> atom {
+    sequence proc[device_io]
+        o: atom <- println_stderr(concat("pwd: ", s))
+    produces
+        pure o
+    end
+}
+
+fn help() -> int64 {
+    _a: atom <- say("Usage: pwd [OPTION]...");
+    _b: atom <- say("Print the full filename of the current working directory.");
+    _c: atom <- say("");
+    _d: atom <- say("  -L, --logical   use PWD from environment, even if it contains symlinks");
+    _e: atom <- say("  -P, --physical  resolve all symlinks");
+    _f: atom <- say("      --help      display this help and exit");
+    _g: atom <- say("      --version   output version information and exit");
+    _h: atom <- say("");
+    _i: atom <- say("If no option is specified, -P is assumed (-L when POSIXLY_CORRECT is set).");
+    0
+}
+
+// ---- the finder -----------------------------------------------------------------------------
+//
+// Its state: phase (above), name ($PWD), id (the file it names), and outcome, the actor that
+// main asks for the exit status.
+
+fn waiting(st: { phase: atom, name: string, id: string, outcome: actor_ref }, phase: atom) -> { phase: atom, name: string, id: string, outcome: actor_ref } {
+    { phase: phase, name: st.name, id: st.id, outcome: st.outcome }
+}
+
+// Asks the path worker, and waits in phase for the answer.
+fn ask_path(st: { phase: atom, name: string, id: string, outcome: actor_ref }, me: actor_ref, phase: atom, op: atom, path: string) -> { phase: atom, name: string, id: string, outcome: actor_ref } {
+    _: boolean <- path_fs@request(op, me, 0, path);
+    waiting(st, phase)
+}
+
+// Asks the process worker for the environment variable name, and waits in phase for the answer.
+fn ask_env(st: { phase: atom, name: string, id: string, outcome: actor_ref }, me: actor_ref, phase: atom, name: string) -> { phase: atom, name: string, id: string, outcome: actor_ref } {
+    _: boolean <- process@request(:env, me, 0, name);
+    waiting(st, phase)
+}
+
+// Records the exit status, which main is waiting for.
+fn settle(outcome: actor_ref, status: int64) -> int64 {
+    sequence proc[concurrency]
+        r: int64 <- call(outcome, status impl ActorMessage {})
+    produces
+        pure r
+    end
+}
+
+fn finish(st: { phase: atom, name: string, id: string, outcome: actor_ref }, status: int64) -> { phase: atom, name: string, id: string, outcome: actor_ref } {
+    _: int64 <- settle(st.outcome, status);
+    { phase: :done, name: st.name, id: st.id, outcome: st.outcome }
+}
+
+fn show(st: { phase: atom, name: string, id: string, outcome: actor_ref }, name: string) -> { phase: atom, name: string, id: string, outcome: actor_ref } {
+    _: atom <- say(name);
+    finish(st, 0)
+}
+
+fn physical(st: { phase: atom, name: string, id: string, outcome: actor_ref }, me: actor_ref) -> { phase: atom, name: string, id: string, outcome: actor_ref } {
+    ask_path(st, me, :cwd, :cwd, "")
+}
+
+fn logical(st: { phase: atom, name: string, id: string, outcome: actor_ref }, me: actor_ref) -> { phase: atom, name: string, id: string, outcome: actor_ref } {
+    ask_env(st, me, :env, "PWD")
+}
+
+// One answer: good is whether there is a value, and text is the value, or the
+// error.
+fn step(good: boolean, text: string, st: { phase: atom, name: string, id: string, outcome: actor_ref }, me: actor_ref) -> { phase: atom, name: string, id: string, outcome: actor_ref } {
+    case st.phase of {
+        :posix -> case good of {
+            true -> logical(st, me);
+            false -> physical(st, me)
+        };
+        :env -> case good and pwd_logical@plausible(text) of {
+            true -> ask_path({ phase: :env, name: text, id: "", outcome: st.outcome }, me, :named, :stat_follow, text);
+            false -> physical(st, me)
+        };
+        :named -> case good of {
+            true -> ask_path({ phase: :named, name: st.name, id: text, outcome: st.outcome }, me, :here, :stat_follow, ".");
+            false -> physical(st, me)
+        };
+        :here -> case good and text == st.id of {
+            true -> show(st, st.name);
+            false -> physical(st, me)
+        };
+        _: atom -> case good of {
+            true -> show(st, text);
+            false -> {
+                _: atom <- warn(concat("cannot find the current directory: ", text));
+                finish(st, 1)
+            }
+        }
+    }
+}
+
+// The process worker's answer: an environment variable.
+fn on_process(reply: string, st: { phase: atom, name: string, id: string, outcome: actor_ref }, me: actor_ref) -> { phase: atom, name: string, id: string, outcome: actor_ref } {
+    r: { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string } <- process@decode(reply);
+    v: { found: boolean, value: string } <- process@var(r.body, 0);
+    step(r.ok and v.found, v.value, st, me)
+}
+
+// The path worker's answer: the current folder's name, or which file a path names.
+fn on_path(reply: string, st: { phase: atom, name: string, id: string, outcome: actor_ref }, me: actor_ref) -> { phase: atom, name: string, id: string, outcome: actor_ref } {
+    r: { id: int64, op: atom, ok: boolean, error_code: int64, error_text: string, value: int64, body: string } <- path_fs@decode(reply);
+    case r.ok of {
+        false -> step(false, r.error_text, st, me);
+        true -> case st.phase of {
+            :cwd -> step(true, path_fs@text(r.body), st, me);
+            _: atom -> step(true, path_fs@stat(r.body).identity, st, me)
+        }
+    }
+}
+
+// The answer's bytes come from C, so they are external-danger-touched: they are re-created
+// here, in the handler that receives them, before anything reads them.
+fn finder(msg: (:pwd_start, atom, string) | (:process_reply, string) | (:path_reply, string), st: { phase: atom, name: string, id: string, outcome: actor_ref }) -> (:no_reply, { phase: atom, name: string, id: string, outcome: actor_ref }) {
+    case msg of {
+        (:pwd_start, which: atom, _s: string) -> {
+            sequence proc[concurrency]
+                me: actor_ref <- self();
+                after: { phase: atom, name: string, id: string, outcome: actor_ref } <- case which of {
+                    :logical -> logical(st, me);
+                    :physical -> physical(st, me);
+                    _: atom -> ask_env(st, me, :posix, "POSIXLY_CORRECT")
+                }
+            produces
+                pure (:no_reply, after)
+            end
+        };
+        (:process_reply, raw: string) -> {
+            sequence proc[transport, concurrency]
+                me: actor_ref <- self();
+                rc: (:ok, string) | (:rejected, atom) <- recreate(raw, { max_bytes: 16777216 });
+                after: { phase: atom, name: string, id: string, outcome: actor_ref } <- case rc of {
+                    (:ok, text: string) -> on_process(text, st, me);
+                    (:rejected, _why: atom) -> step(false, "answer too large", st, me)
+                }
+            produces
+                pure (:no_reply, after)
+            end
+        };
+        (:path_reply, raw: string) -> {
+            sequence proc[transport, concurrency]
+                me: actor_ref <- self();
+                rc: (:ok, string) | (:rejected, atom) <- recreate(raw, { max_bytes: 16777216 });
+                after: { phase: atom, name: string, id: string, outcome: actor_ref } <- case rc of {
+                    (:ok, text: string) -> on_path(text, st, me);
+                    (:rejected, _why: atom) -> step(false, "answer too large", st, me)
+                }
+            produces
+                pure (:no_reply, after)
+            end
+        }
+    }
+}
+
+// ---- the end of the program -----------------------------------------------------------------
+//
+// wait_for_exit would be the usual way for main to wait, but it reads standard input, which a
+// pwd in a `while read` loop must leave to the loop. So main calls the outcome actor until the
+// exit status is there.
+
+// Called with a status (0 or more) it keeps the first one; called with -1 it only answers.
+// The answer is the status, or -1 while there is none.
+fn outcome(msg: int64, state: int64) -> (:reply, int64, int64) {
+    now: int64 <- case state < 0 of { true -> msg; false -> state };
+    (:reply, now, now)
+}
+
+fn wait_for(out: actor_ref) -> int64 {
+    status: int64 <- settle(out, 0 - 1);
+    case status < 0 of {
+        true -> wait_for(out);
+        false -> status
+    }
+}
+
+// If an actor fails, its report goes to standard error and the program ends with status 1. The
+// reporter has to start before any other actor, so it reaches the outcome actor by its name.
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[device_io, concurrency]
+        _w: atom <- println_stderr(report);
+        _s: int64 <- call_registered(:pwd_outcome, 1 impl ActorMessage {})
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// ---- main -----------------------------------------------------------------------------------
+
+fn run(which: atom) -> int64 {
+    sequence proc[concurrency]
+        rep: actor_ref <- spawn(0, reporter, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _r: atom <- register_failure_reporter(rep);
+        out: actor_ref <- spawn_registered(0 - 1, outcome, :pwd_outcome, stack_policy(0, :keep_high_water), state_policy(:keep_state_area));
+        _p: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_path_fs@worker, :dangerous_path_worker, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _e: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_process@worker, :dangerous_process_worker, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        f: actor_ref <- spawn({ phase: :start, name: "", id: "", outcome: out }, finder, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _s: boolean <- cast(f, (:pwd_start, which, "") impl ActorMessage {});
+        status: int64 <- wait_for(out)
+    produces
+        pure status
+    end
+}
+
+fn warn_extra(extra: boolean) -> atom {
+    case extra of {
+        true -> warn("ignoring non-option arguments");
+        false -> :ok
+    }
+}
+
+fn usage_error(message: string) -> int64 {
+    sequence proc[device_io]
+        _m: atom <- warn(message);
+        _t: atom <- println_stderr("Try 'pwd --help' for more information.")
+    produces
+        pure 1
+    end
+}
+
+fn main() -> int64 {
+    sequence proc[device_io]
+        args: List[string, mem(normal)] <- program_args();
+        p: { which: atom, extra: boolean, act: atom, bad: string } <- pwd_options@parse(args);
+        code: int64 <- case p.act of {
+            :run -> {
+                _: atom <- warn_extra(p.extra);
+                run(p.which)
+            };
+            :help -> help();
+            :version -> {
+                _: atom <- say("pwd (silica-examples) 1.0");
+                0
+            };
+            _: atom -> usage_error(p.bad)
+        }
+    produces
+        pure code
+    end
+}

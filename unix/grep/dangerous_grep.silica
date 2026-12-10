@@ -1,0 +1,793 @@
+// grep: print the lines that match patterns, in Silica.
+//
+//   silica run unix/grep -- [option ...] patterns [file ...]
+//
+// It does what GNU grep does; see README.md. The regular expressions are Silica's own
+// (grep_regex, grep_match).
+//
+// Silica has no built-in for reading files, so the FFI workers of three extensions make the
+// system calls: extension-io reads files, extension-path lists folders, and extension-process
+// knows $TERM. The finder actor below casts one of them a request at a time and goes on when
+// the answer comes back as an (:io_reply, raw), (:path_reply, raw) or (:process_reply, raw)
+// message. What it has to do is a list of items:
+//
+//   :pats, :rules  a file of patterns (-f) or of --exclude rules to read
+//   :ready         the patterns are complete: check them
+//   :file          a file to search        :dir  a folder to list
+//   :entries       a folder's list, from pos on
+//
+// Exit status: 0 when a line was selected, 1 when none was, 2 when there was an error.
+module dangerous_grep;
+
+use io;
+use dangerous_io;
+use path_fs;
+use dangerous_path_fs;
+use process;
+use dangerous_process;
+use grep_options;
+use grep_text;
+use grep_glob;
+use grep_regex;
+use grep_lines;
+
+// ---- output ---------------------------------------------------------------------------------
+
+fn say(s: string) -> atom {
+    sequence proc[device_io]
+        o: atom <- print(s)
+    produces
+        pure o
+    end
+}
+
+fn warn(s: string) -> atom {
+    sequence proc[device_io]
+        o: atom <- println_stderr(s)
+    produces
+        pure o
+    end
+}
+
+// "grep: <name>: <why>", unless -s.
+fn complain(o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, name: string, why: string) -> atom {
+    case o.silent of {
+        1 -> :ok;
+        _: int64 -> warn(concat(concat(concat("grep: ", name), ": "), why))
+    }
+}
+
+fn usage_error(message: string) -> int64 {
+    _m: atom <- case message == "" of { true -> :ok; false -> warn(concat("grep: ", message)) };
+    _u: atom <- warn("Usage: grep [OPTION]... PATTERNS [FILE]...");
+    _t: atom <- warn("Try 'grep --help' for more information.");
+    2
+}
+
+fn help() -> int64 {
+    _a: atom <- say("Usage: grep [OPTION]... PATTERNS [FILE]...\nSearch for PATTERNS in each FILE.\nExample: grep -i 'hello world' menu.h main.c\nPATTERNS can contain multiple patterns separated by newlines.\n\nPattern selection and interpretation:\n");
+    _b: atom <- say("  -E, --extended-regexp     PATTERNS are extended regular expressions\n  -F, --fixed-strings       PATTERNS are strings\n  -G, --basic-regexp        PATTERNS are basic regular expressions\n  -e, --regexp=PATTERNS     use PATTERNS for matching\n  -f, --file=FILE           take PATTERNS from FILE\n  -i, --ignore-case         ignore case distinctions in patterns and data\n      --no-ignore-case      do not ignore case distinctions (default)\n  -w, --word-regexp         match only whole words\n  -x, --line-regexp         match only whole lines\n  -z, --null-data           a data line ends in 0 byte, not newline\n\n");
+    _c: atom <- say("Miscellaneous:\n  -s, --no-messages         suppress error messages\n  -v, --invert-match        select non-matching lines\n  -V, --version             display version information and exit\n      --help                display this help text and exit\n\n");
+    _d: atom <- say("Output control:\n  -m, --max-count=NUM       stop after NUM selected lines\n  -b, --byte-offset         print the byte offset with output lines\n  -n, --line-number         print line number with output lines\n      --line-buffered       accepted; output is never held back\n  -H, --with-filename       print file name with output lines\n  -h, --no-filename         suppress the file name prefix on output\n      --label=LABEL         use LABEL as the standard input file name prefix\n  -o, --only-matching       show only nonempty parts of lines that match\n  -q, --quiet, --silent     suppress all normal output\n");
+    _e: atom <- say("      --binary-files=TYPE   assume that binary files are TYPE;\n                            TYPE is 'binary', 'text', or 'without-match'\n  -a, --text                equivalent to --binary-files=text\n  -I                        equivalent to --binary-files=without-match\n  -d, --directories=ACTION  how to handle directories;\n                            ACTION is 'read', 'recurse', or 'skip'\n  -D, --devices=ACTION      how to handle devices, FIFOs and sockets;\n                            ACTION is 'read' or 'skip'\n  -r, --recursive           like --directories=recurse\n  -R, --dereference-recursive  likewise, but follow all symlinks\n");
+    _f: atom <- say("      --include=GLOB        search only files that match GLOB\n      --exclude=GLOB        skip files that match GLOB\n      --exclude-from=FILE   skip files that match any file pattern from FILE\n      --exclude-dir=GLOB    skip directories that match GLOB\n  -L, --files-without-match  print only names of FILEs with no selected lines\n  -l, --files-with-matches  print only names of FILEs with selected lines\n  -c, --count               print only a count of selected lines per FILE\n  -T, --initial-tab         make tabs line up (if needed)\n  -Z, --null                print 0 byte after FILE name\n\n");
+    _g: atom <- say("Context control:\n  -B, --before-context=NUM  print NUM lines of leading context\n  -A, --after-context=NUM   print NUM lines of trailing context\n  -C, --context=NUM         print NUM lines of output context\n  -NUM                      same as --context=NUM\n      --group-separator=SEP  print SEP on line between matches with context\n      --no-group-separator  do not print separator for matches with context\n      --color[=WHEN],\n      --colour[=WHEN]       use markers to highlight the matching strings;\n                            WHEN is 'always', 'never', or 'auto'\n\n");
+    _h: atom <- say("When FILE is '-', read standard input.  With no FILE, read '.' if\nrecursive, '-' otherwise.  With fewer than two FILEs, assume -h.\nExit status is 0 if any line is selected, 1 otherwise;\nif any error occurs and -q is not given, the exit status is 2.\n");
+    0
+}
+
+// ---- the finder's state ---------------------------------------------------------------------
+//
+//   o   the options (grep_options)
+//   r   what there is to do: the items, the phase (what the answer awaited is to), the current
+//       item, whether a line was selected, and whether there was an error
+//   x   the patterns, whether there are any, and the --include and --exclude rules
+//   f   the current file (grep_lines)
+//   d   descriptors: the current file's, to be closed (-1 for none); standard input's, the
+//       letter for what it is (on_open) and, when there is none, why; the identity of
+//       standard output, whether it is a terminal; and the
+//       pieces of a very long line that are held back (on_read), the last first, and their size
+
+fn with_run(st: { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } }, todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }) -> { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } } {
+    { o: st.o, r: { todo: todo, phase: phase, item: item, hit: st.r.hit, err: st.r.err }, x: st.x, f: st.f, d: st.d }
+}
+
+fn with_result(st: { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } }, hit: int64, err: int64) -> { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } } {
+    { o: st.o, r: { todo: st.r.todo, phase: st.r.phase, item: st.r.item, hit: hit, err: err }, x: st.x, f: st.f, d: st.d }
+}
+
+fn with_file(st: { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }) -> { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } } {
+    { o: st.o, r: st.r, x: st.x, f: f, d: st.d }
+}
+
+fn with_patterns(st: { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } }, pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)]) -> { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } } {
+    { o: st.o, r: st.r, x: { pats: pats, some: some, rules: rules }, f: st.f, d: st.d }
+}
+
+fn no_strings() -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        xs: List[string, mem(normal)] <- empty[string, mem(normal)]()
+    produces
+        pure xs
+    end
+}
+
+// Holds back one more piece.
+fn with_held(st: { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } }, piece: string) -> { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } } {
+    sequence proc[mem(normal)]
+        held: List[string, mem(normal)] <- prepend[string, mem(normal)](piece, st.d.held)
+    produces
+        pure { o: st.o, r: st.r, x: st.x, f: st.f, d: { fd: st.d.fd, input: st.d.input, inkind: st.d.inkind, why: st.d.why, dev: st.d.dev, inode: st.d.inode, tty: st.d.tty, held: held, size: st.d.size + length_bytes(piece) } }
+    end
+}
+
+fn turned(xs: List[string, mem(normal)], acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case xs of {
+        []: List[string, mem(normal)] -> acc;
+        [h: string, t: List[string, mem(normal)]] -> {
+            sequence proc[mem(normal)]
+                more: List[string, mem(normal)] <- prepend[string, mem(normal)](h, acc)
+            produces
+                pure turned(t, more)
+            end
+        }
+    }
+}
+
+// The pieces held back, as one.
+fn held_text(st: { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } }) -> string {
+    sequence proc[mem(normal), transport]
+        out: string <- join_bytes(turned(st.d.held, no_strings()))
+    produces
+        pure out
+    end
+}
+
+// The current file's descriptor is fd, and nothing is held back.
+fn with_fd(st: { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } }, fd: int64) -> { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } } {
+    d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } <- st.d;
+    { o: st.o, r: st.r, x: st.x, f: st.f, d: { fd: fd, input: d.input, inkind: d.inkind, why: d.why, dev: d.dev, inode: d.inode, tty: d.tty, held: no_strings(), size: 0 } }
+}
+
+fn with_output(st: { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } }, dev: int64, inode: int64, tty: boolean) -> { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } } {
+    { o: st.o, r: st.r, x: st.x, f: st.f, d: { fd: 0 - 1, input: 0 - 1, inkind: 101, why: "", dev: dev, inode: inode, tty: tty, held: no_strings(), size: 0 } }
+}
+
+fn with_input(st: { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } }, input: int64, inkind: int64, why: string) -> { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } } {
+    { o: st.o, r: st.r, x: st.x, f: st.f, d: { fd: 0 - 1, input: input, inkind: inkind, why: why, dev: st.d.dev, inode: st.d.inode, tty: st.d.tty, held: no_strings(), size: 0 } }
+}
+
+fn item(kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean) -> { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean } {
+    { kind: kind, name: name, list: list, pos: pos, chain: chain, top: top }
+}
+
+fn push_item(w: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, xs: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)]) -> List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)] {
+    sequence proc[mem(normal)]
+        more: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)] <- prepend[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)](w, xs)
+    produces
+        pure more
+    end
+}
+
+fn no_items() -> List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)] {
+    sequence proc[mem(normal)]
+        xs: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)] <- empty[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)]()
+    produces
+        pure xs
+    end
+}
+
+// A file before any of it was read.
+fn new_file(used: int64, names: int64, color: int64) -> { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string } {
+    { selected: 0, pending: 0, lastout: 0 - 1, used: used, line: 1, offset: 0, binary: 0, stop: 0, scanned: 0, names: names, color: color, rest: "" }
+}
+
+fn with_rest(f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, rest: string, binary: int64) -> { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string } {
+    { selected: f.selected, pending: f.pending, lastout: f.lastout, used: f.used, line: f.line, offset: f.offset, binary: binary, stop: f.stop, scanned: f.scanned, names: f.names, color: f.color, rest: rest }
+}
+
+fn ask(op: atom, me: actor_ref, a: int64, b: int64, text: string) -> boolean {
+    io@request(op, me, 0, a, b, text)
+}
+
+// Ends the program.
+fn finish(st: { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } }, status: int64) -> { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } } {
+    sequence proc[concurrency]
+        _: boolean <- cast_exit(status)
+    produces
+        pure with_run(st, no_items(), :done, st.r.item)
+    end
+}
+
+fn status_of(st: { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } }) -> int64 {
+    case st.r.err == 1 and not (st.o.quiet == 1 and st.r.hit == 1) of {
+        true -> 2;
+        false -> 1 - st.r.hit
+    }
+}
+
+// ---- items ----------------------------------------------------------------------------------
+
+fn chunk() -> int64 {
+    1048576
+}
+
+// Goes on with the next item.
+fn next(st: { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } }, me: actor_ref) -> { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } } {
+    case st.r.todo of {
+        []: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)] -> finish(st, status_of(st));
+        [w: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, t: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)]] -> begin(with_run(st, t, :idle, w), me, w)
+    }
+}
+
+// Whether the item is standard input: "-", but not a file of that name that -r found.
+fn is_input(w: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }) -> boolean {
+    w.name == "-" and w.top
+}
+
+// Closes the file that was searched last.
+fn closed(st: { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } }, me: actor_ref) -> { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } } {
+    case st.d.fd < 0 of {
+        true -> st;
+        false -> {
+            _: boolean <- ask(:close, me, st.d.fd, 0, "");
+            with_fd(st, 0 - 1)
+        }
+    }
+}
+
+fn begin(before: { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } }, me: actor_ref, w: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }) -> { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } } {
+    st: { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } } <- closed(before, me);
+    case w.kind of {
+        :ready -> ready(st, me);
+        :entries -> entry(st, me, w);
+        :dir -> {
+            _: boolean <- path_fs@request(case st.o.dirs of { 3 -> :list_kinds_follow; _: int64 -> :list_kinds }, me, 0, w.name);
+            with_run(st, st.r.todo, :list, w)
+        };
+        _: atom -> {
+            fresh: { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } } <- with_run(with_file(st, new_file(st.f.used, st.f.names, st.f.color)), st.r.todo, :open, w);
+            case is_input(w) of {
+                true -> on_open(fresh, me, st.d.inkind, st.d.why);
+                false -> {
+                    _: boolean <- ask(:open, me, 0, chunk(), w.name);
+                    fresh
+                }
+            }
+        }
+    }
+}
+
+// The patterns are complete.
+fn ready(st: { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } }, me: actor_ref) -> { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } } {
+    code: int64 <- grep_lines@check(st.x.pats, not st.x.some, st.o);
+    case code of {
+        0 -> next(st, me);
+        _: int64 -> {
+            _: atom <- warn(concat("grep: ", grep_regex@error_text(code)));
+            finish(st, 2)
+        }
+    }
+}
+
+// An item could not be read. Without its patterns grep can not go on.
+fn failed(st: { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } }, me: actor_ref, why: string) -> { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } } {
+    w: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean } <- st.r.item;
+    case w.kind == :pats or w.kind == :rules of {
+        true -> {
+            _: atom <- warn(concat(concat(concat("grep: ", w.name), ": "), why));
+            finish(st, 2)
+        };
+        false -> {
+            _: atom <- complain(st.o, shown(st), why);
+            next(with_result(st, st.r.hit, 1), me)
+        }
+    }
+}
+
+// The name to show for the current item.
+fn shown(st: { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } }) -> string {
+    case st.r.item.name == "-" and st.r.item.top of { true -> st.o.label; false -> st.r.item.name }
+}
+
+// ---- folders --------------------------------------------------------------------------------
+
+// The list of the folder w: its identity, then its entries.
+fn on_list(st: { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } }, me: actor_ref, r: { id: int64, op: atom, ok: boolean, error_code: int64, error_text: string, value: int64, body: string }) -> { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } } {
+    w: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean } <- st.r.item;
+    case r.ok of {
+        false -> failed(st, me, r.error_text);
+        true -> {
+            id: string <- concat(concat("/", path_fs@identity(r.body)), "/");
+            case contains(w.chain, id) of {
+                true -> {
+                    _: atom <- complain(st.o, w.name, "warning: recursive directory loop");
+                    next(st, me)
+                };
+                false -> {
+                    dir: string <- case w.list == "." of { true -> ""; false -> w.name };
+                    rest: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean } <- item(:entries, dir, r.body, path_fs@kinds_start(r.body), concat(w.chain, id), false);
+                    next(with_run(st, push_item(rest, st.r.todo), :idle, w), me)
+                }
+            }
+        }
+    }
+}
+
+// The entry of a folder at w.pos. One that could not be examined counts as a file: opening it
+// will say why.
+fn entry(st: { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } }, me: actor_ref, w: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }) -> { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } } {
+    e: { name: string, kind: atom, next: int64 } <- path_fs@kind_at(w.list, w.pos);
+    case e.next < 0 of {
+        true -> next(st, me);
+        false -> {
+            path: string <- grep_text@join(w.name, e.name);
+            rest: { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } } <- with_run(st, push_item(item(:entries, w.name, w.list, e.next, w.chain, false), st.r.todo), :idle, w);
+            dir: boolean <- e.kind == :dir;
+            wanted: boolean <- case e.kind of {
+                :dir -> true;
+                :file -> true;
+                :unknown -> true;
+                :symlink -> st.o.dirs == 3;
+                _: atom -> st.o.devices == 1
+            };
+            case wanted and not grep_glob@excluded(st.x.rules, dir, e.name, false) of {
+                false -> next(rest, me);
+                true -> begin(rest, me, item(case dir of { true -> :dir; false -> :file }, path, "", 0, w.chain, false))
+            }
+        }
+    }
+}
+
+// The current operand is a folder.
+fn on_folder(st: { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } }, me: actor_ref) -> { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } } {
+    w: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean } <- st.r.item;
+    case w.kind == :file and st.o.dirs > 0 of {
+        false -> failed(st, me, "Is a directory");
+        true -> case st.o.dirs == 1 or grep_glob@excluded(st.x.rules, true, w.name, w.top) of {
+            true -> next(st, me);
+            false -> {
+                named: { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } } <- case st.o.names < 0 of { true -> with_file(st, new_file(st.f.used, 1, st.f.color)); false -> st };
+                begin(named, me, item(:dir, w.name, w.list, 0, "", w.top))
+            }
+        }
+    }
+}
+
+// ---- files ----------------------------------------------------------------------------------
+
+// The letter for what a descriptor is: "d" for a folder, "r" for a regular file, "s" for the one
+// that standard output goes to, "o" for a device, pipe or socket.
+fn letter_of(st: { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } }, d: { kind: atom, dev: int64, inode: int64, size: int64, position: int64, append: boolean, terminal: boolean }) -> int64 {
+    case d.kind of {
+        :dir -> 100;
+        :file -> case d.dev == st.d.dev and d.inode == st.d.inode of { true -> 115; false -> 114 };
+        _: atom -> 111
+    }
+}
+
+// The current item is open, and is what kind (letter_of) says; rest is the first bytes of a
+// regular file. Or kind is "e" and it could not be opened: rest says why.
+fn on_open(st: { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } }, me: actor_ref, kind: int64, rest: string) -> { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } } {
+    w: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean } <- st.r.item;
+    case kind of {
+        101 -> failed(st, me, rest);
+        100 -> on_folder(st, me);
+        _: int64 -> case w.kind == :file and left_out(st, w, kind) of {
+            true -> next(st, me);
+            false -> case kind == 115 and w.kind == :file and st.o.quiet == 0 and st.o.list == 0 and st.o.count == 0 and st.o.max != 1 of {
+                true -> {
+                    _: atom <- complain(st.o, shown(st), "input file is also the output");
+                    next(with_result(st, st.r.hit, 1), me)
+                };
+                false -> case kind == 111 or is_input(w) of {
+                    true -> read_more(st, me);
+                    false -> opened(st, me, rest)
+                }
+            }
+        }
+    }
+}
+
+// Whether the file w, of the kind that kind says, is not to be searched.
+fn left_out(st: { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } }, w: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, kind: int64) -> boolean {
+    (kind == 111 and st.o.devices == 2) or (w.top and w.name != "-" and grep_glob@excluded(st.x.rules, false, w.name, true))
+}
+
+// A regular file was opened, and its first bytes are in text.
+fn opened(st: { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } }, me: actor_ref, text: string) -> { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } } {
+    case text == "" of {
+        true -> at_end(st, me);
+        false -> on_bytes(st, me, text)
+    }
+}
+
+// Asks for more of the file.
+fn read_more(st: { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } }, me: actor_ref) -> { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } } {
+    _: boolean <- ask(:read, me, case is_input(st.r.item) of { true -> st.d.input; false -> st.d.fd }, chunk(), "");
+    with_run(st, st.r.todo, :read, st.r.item)
+}
+
+// More of the file. A read gives a piece of at most a chunk. When the line at hand is longer
+// than that, pieces are held back until there is as much again: adding them one by one would
+// take time in proportion to the square of the line.
+fn on_read(st: { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } }, me: actor_ref, r: { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string }) -> { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } } {
+    piece: string <- case r.ok of { true -> io@text(r.body); false -> "" };
+    n: int64 <- length_bytes(piece);
+    case n == 0 and st.d.size > 0 of {
+        true -> on_bytes(with_fd(st, st.d.fd), me, held_text(st));
+        false -> case n == chunk() and length_bytes(st.f.rest) > chunk() of {
+            false -> case st.d.size > 0 of {
+                true -> on_bytes(with_fd(st, st.d.fd), me, held_text(with_held(st, piece)));
+                false -> on_piece(st, me, r, piece)
+            };
+            true -> {
+                more: { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } } <- with_held(st, piece);
+                case more.d.size < length_bytes(st.f.rest) of {
+                    true -> read_more(more, me);
+                    false -> on_bytes(with_fd(st, st.d.fd), me, held_text(more))
+                }
+            }
+        }
+    }
+}
+
+fn on_piece(st: { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } }, me: actor_ref, r: { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string }, piece: string) -> { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } } {
+    case r.ok of {
+        true -> case r.value of {
+            0 -> at_end(st, me);
+            _: int64 -> on_bytes(st, me, piece)
+        };
+        false -> case st.r.item.kind == :file of {
+            true -> {
+                _: atom <- complain(st.o, shown(st), r.error_text);
+                file_done(with_result(st, st.r.hit, 1), me)
+            };
+            false -> failed(st, me, r.error_text)
+        }
+    }
+}
+
+fn least(a: int64, b: int64) -> int64 {
+    case a < b of { true -> a; false -> b }
+}
+
+// Whether a file that starts with text is binary: it has a NUL in its first 32 KiB.
+fn looks_binary(st: { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } }, text: string) -> boolean {
+    n: int64 <- least(length_bytes(text), 32768);
+    st.o.binary != 1 and st.o.eol != 0 and grep_text@find(text, 0, n, 0) < n
+}
+
+// The next bytes of the file.
+fn on_bytes(st: { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } }, me: actor_ref, data: string) -> { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } } {
+    f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string } <- st.f;
+    first: boolean <- f.offset == 0 and f.rest == "";
+    text: string <- case f.rest == "" of { true -> data; false -> concat(f.rest, data) };
+    binary: int64 <- case first and looks_binary(st, text) of { true -> 1; false -> f.binary };
+    case st.r.item.kind == :file of {
+        false -> read_more(with_file(st, with_rest(f, text, 0)), me);
+        true -> case binary == 1 and st.o.binary == 2 of {
+            true -> file_done(st, me);
+            false -> search(with_file(st, with_rest(f, text, binary)), me, true)
+        }
+    }
+}
+
+// Searches the text at hand. more says whether the file goes on.
+fn search(st: { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } }, me: actor_ref, more: boolean) -> { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } } {
+    f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string } <- grep_lines@search(st.f.rest, shown(st), st.x.pats, not st.x.some, st.o, st.f);
+    after: { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } } <- with_file(st, f);
+    case f.selected > 0 and st.o.quiet == 1 of {
+        true -> finish(after, 0);
+        false -> case more and f.stop < 2 of {
+            true -> read_more(after, me);
+            false -> file_done(after, me)
+        }
+    }
+}
+
+// The file ends here. A last line without an end is given one.
+fn at_end(st: { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } }, me: actor_ref) -> { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } } {
+    f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string } <- st.f;
+    case st.r.item.kind of {
+        :pats -> patterns_read(st, me, f.rest);
+        :rules -> next(with_patterns(st, st.x.pats, st.x.some, exclusions(f.rest, 0, st.x.rules)), me);
+        _: atom -> case length_bytes(f.rest) > f.scanned of {
+            true -> search(with_file(st, with_rest(f, concat(f.rest, grep_text@byte_string(st.o.eol)), f.binary)), me, false);
+            false -> file_done(st, me)
+        }
+    }
+}
+
+fn file_done(st: { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } }, me: actor_ref) -> { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } } {
+    f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string } <- st.f;
+    o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string } <- st.o;
+    name: string <- shown(st);
+    color: boolean <- f.color == 1;
+    zname: boolean <- o.zname == 1;
+    listed: boolean <- (o.list == 1 and f.selected > 0) or (o.list == 2 and f.selected == 0);
+    _l: atom <- case listed and o.quiet == 0 of {
+        true -> say(case zname of { true -> grep_lines@name_part(name, "", true, color); false -> concat(grep_lines@name_part(name, "", false, color), "\n") });
+        false -> :ok
+    };
+    _c: atom <- case o.count == 1 and o.list == 0 and o.quiet == 0 of {
+        true -> say(concat(concat(case f.names of { 1 -> grep_lines@name_part(name, ":", zname, color); _: int64 -> "" }, grep_text@decimal(f.selected)), "\n"));
+        false -> :ok
+    };
+    next(with_result(st, case f.selected > 0 of { true -> 1; false -> st.r.hit }, st.r.err), me)
+}
+
+// ---- files of patterns ----------------------------------------------------------------------
+
+// text without the newline at its end.
+fn chomped(text: string) -> string {
+    case ends_with(text, "\n") of {
+        true -> grep_text@slice(text, 0, length_bytes(text) - 1);
+        false -> text
+    }
+}
+
+fn patterns_read(st: { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } }, me: actor_ref, text: string) -> { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } } {
+    case text == "" of {
+        true -> next(st, me);
+        false -> {
+            pats: string <- case st.x.some of { true -> concat(concat(st.x.pats, "\n"), chomped(text)); false -> chomped(text) };
+            next(with_patterns(st, pats, true, st.x.rules), me)
+        }
+    }
+}
+
+fn push_rule(s: string, xs: List[{ k: int64, n: int64, s: string }, mem(normal)]) -> List[{ k: int64, n: int64, s: string }, mem(normal)] {
+    sequence proc[mem(normal)]
+        more: List[{ k: int64, n: int64, s: string }, mem(normal)] <- prepend[{ k: int64, n: int64, s: string }, mem(normal)]({ k: 201, n: 0, s: s }, xs)
+    produces
+        pure more
+    end
+}
+
+// The rules of an --exclude-from file, from i on.
+fn exclusions(text: string, i: int64, rules: List[{ k: int64, n: int64, s: string }, mem(normal)]) -> List[{ k: int64, n: int64, s: string }, mem(normal)] {
+    n: int64 <- length_bytes(text);
+    case i >= n of {
+        true -> rules;
+        false -> {
+            e: int64 <- grep_text@find(text, i, n, 10);
+            exclusions(text, e + 1, case e > i of { true -> push_rule(grep_text@slice(text, i, e), rules); false -> rules })
+        }
+    }
+}
+
+// ---- the finder -----------------------------------------------------------------------------
+
+// Standard output and input are known. With --color=auto, colors are for a terminal that can
+// show them, which $TERM tells.
+fn on_input(st: { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } }, me: actor_ref, r: { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string }) -> { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } } {
+    known: { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } } <- case r.ok of {
+        true -> with_input(st, r.value, letter_of(st, io@description(r.body)), "");
+        false -> with_input(st, 0 - 1, 101, r.error_text)
+    };
+    case st.o.color == 2 and st.d.tty of {
+        true -> {
+            _: boolean <- process@request(:env, me, 0, "TERM");
+            with_run(known, st.r.todo, :term, st.r.item)
+        };
+        false -> colored(known, me, case st.o.color == 1 of { true -> 1; false -> 0 })
+    }
+}
+
+fn colored(st: { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } }, me: actor_ref, color: int64) -> { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } } {
+    next(with_file(st, new_file(0, st.f.names, color)), me)
+}
+
+fn on_output(st: { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } }, me: actor_ref, r: { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string }) -> { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } } {
+    _: boolean <- ask(:stdin, me, 0, 0, "");
+    d: { kind: atom, dev: int64, inode: int64, size: int64, position: int64, append: boolean, terminal: boolean } <- io@description(r.body);
+    with_run(case r.ok of { true -> with_output(st, d.dev, d.inode, d.terminal); false -> st }, st.r.todo, :stdin, st.r.item)
+}
+
+fn on_opened(st: { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } }, me: actor_ref, r: { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string }) -> { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } } {
+    case r.ok of {
+        true -> on_open(with_fd(st, r.value), me, letter_of(st, io@description(r.body)), io@ahead(r.body));
+        false -> on_open(st, me, 101, r.error_text)
+    }
+}
+
+// An answer about files. A file that was closed needs no more done.
+fn on_io(r: { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string }, st: { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } }, me: actor_ref) -> { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } } {
+    case r.op == :close of {
+        true -> st;
+        false -> case st.r.phase of {
+            :stdout -> on_output(st, me, r);
+            :stdin -> on_input(st, me, r);
+            :open -> on_opened(st, me, r);
+            :read -> on_read(st, me, r);
+            _: atom -> st
+        }
+    }
+}
+
+// An answer about the environment: $TERM.
+fn on_term(r: { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string }, st: { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } }, me: actor_ref) -> { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } } {
+    v: { found: boolean, value: string } <- process@var(r.body, 0);
+    colored(st, me, case r.ok and v.found and v.value != "" and v.value != "dumb" of { true -> 1; false -> 0 })
+}
+
+// The answers' bytes come from C, so they are external-danger-touched: they are re-created
+// here, in the handler that receives them, before anything reads them. An answer that does not
+// decode, as "" does not, says that it failed.
+fn finder(msg: (:io_reply, string) | (:path_reply, string) | (:process_reply, string) | (:start, int64), st: { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } }) -> (:no_reply, { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } }) {
+    case msg of {
+        (:start, _n: int64) -> {
+            sequence proc[concurrency]
+                me: actor_ref <- self();
+                _: boolean <- ask(:describe, me, 1, 0, "")
+            produces
+                pure (:no_reply, st)
+            end
+        };
+        (:io_reply, raw: string) -> {
+            sequence proc[transport, concurrency]
+                me: actor_ref <- self();
+                rc: (:ok, string) | (:rejected, atom) <- recreate(raw, { max_bytes: 1152921504606846976 });
+                after: { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } } <- case rc of {
+                    (:ok, text: string) -> on_io(io@decode(text), st, me);
+                    (:rejected, _why: atom) -> on_io(io@decode(""), st, me)
+                }
+            produces
+                pure (:no_reply, after)
+            end
+        };
+        (:path_reply, raw: string) -> {
+            sequence proc[transport, concurrency]
+                me: actor_ref <- self();
+                rc: (:ok, string) | (:rejected, atom) <- recreate(raw, { max_bytes: 1152921504606846976 });
+                after: { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } } <- case rc of {
+                    (:ok, text: string) -> on_list(st, me, path_fs@decode(text));
+                    (:rejected, _why: atom) -> on_list(st, me, path_fs@decode(""))
+                }
+            produces
+                pure (:no_reply, after)
+            end
+        };
+        (:process_reply, raw: string) -> {
+            sequence proc[transport, concurrency]
+                me: actor_ref <- self();
+                rc: (:ok, string) | (:rejected, atom) <- recreate(raw, { max_bytes: 1152921504606846976 });
+                after: { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } } <- case rc of {
+                    (:ok, text: string) -> on_term(process@decode(text), st, me);
+                    (:rejected, _why: atom) -> on_term(process@decode(""), st, me)
+                }
+            produces
+                pure (:no_reply, after)
+            end
+        }
+    }
+}
+
+// ---- main -----------------------------------------------------------------------------------
+
+// If an actor fails, its report goes to standard error and the program ends with status 2.
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[device_io, concurrency]
+        _w: atom <- println_stderr(report);
+        _e: boolean <- cast_exit(2)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+fn items_of(kind: atom, names: List[string, mem(normal)], rest: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)]) -> List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)] {
+    case names of {
+        []: List[string, mem(normal)] -> rest;
+        [h: string, t: List[string, mem(normal)]] -> push_item(item(kind, h, "", 0, "", true), items_of(kind, t, rest))
+    }
+}
+
+fn length_of(xs: List[string, mem(normal)]) -> int64 {
+    case xs of {
+        []: List[string, mem(normal)] -> 0;
+        [_h: string, t: List[string, mem(normal)]] -> 1 + length_of(t)
+    }
+}
+
+fn head_of(xs: List[string, mem(normal)]) -> string {
+    case xs of {
+        []: List[string, mem(normal)] -> "";
+        [h: string, _t: List[string, mem(normal)]] -> h
+    }
+}
+
+fn tail_of(xs: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case xs of {
+        []: List[string, mem(normal)] -> xs;
+        [_h: string, t: List[string, mem(normal)]] -> t
+    }
+}
+
+// The files to search. Without any, it is the working folder for -r, else standard input.
+fn targets(files: List[string, mem(normal)], dirs: int64) -> List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)] {
+    case length_of(files) of {
+        0 -> case dirs >= 2 of {
+            true -> push_item(item(:file, ".", ".", 0, "", false), no_items());
+            false -> push_item(item(:file, "-", "", 0, "", true), no_items())
+        };
+        _: int64 -> items_of(:file, files, no_items())
+    }
+}
+
+// What the finder starts with. Without -e and -f the first operand is the pattern.
+fn first_state(o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, events: List[{ k: int64, n: int64, s: string }, mem(normal)], operands: List[string, mem(normal)]) -> { o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, r: { todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)], phase: atom, item: { kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, hit: int64, err: int64 }, x: { pats: string, some: boolean, rules: List[{ k: int64, n: int64, s: string }, mem(normal)] }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, d: { fd: int64, input: int64, inkind: int64, why: string, dev: int64, inode: int64, tty: boolean, held: List[string, mem(normal)], size: int64 } } {
+    given: { some: boolean, text: string } <- grep_options@patterns(events);
+    named: boolean <- grep_options@has_patterns(events);
+    files: List[string, mem(normal)] <- case named of { true -> operands; false -> tail_of(operands) };
+    names: int64 <- case o.names < 0 of { true -> case length_of(files) > 1 of { true -> 1; false -> 0 }; false -> o.names };
+    work: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)] <- push_item(item(:ready, "", "", 0, "", true), targets(files, o.dirs));
+    todo: List[{ kind: atom, name: string, list: string, pos: int64, chain: string, top: boolean }, mem(normal)] <- items_of(:rules, grep_options@files_of(events, 203), items_of(:pats, grep_options@files_of(events, 102), work));
+    {
+        o: o,
+        r: { todo: todo, phase: :stdout, item: item(:ready, "", "", 0, "", true), hit: 0, err: 0 },
+        x: { pats: case named of { true -> given.text; false -> head_of(operands) }, some: given.some or not named, rules: grep_options@rules(events) },
+        f: new_file(0, names, 0),
+        d: { fd: 0 - 1, input: 0 - 1, inkind: 101, why: "", dev: 0 - 1, inode: 0 - 1, tty: false, held: no_strings(), size: 0 }
+    }
+}
+
+fn start(o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, events: List[{ k: int64, n: int64, s: string }, mem(normal)], operands: List[string, mem(normal)]) -> boolean {
+    sequence proc[concurrency]
+        rep: actor_ref <- spawn(0, reporter, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _r: atom <- register_failure_reporter(rep);
+        _w: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_io@worker, :dangerous_io_worker, stack_policy(0, :keep_high_water), state_policy(:keep_state_area));
+        _p: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_path_fs@worker, :dangerous_path_worker, stack_policy(0, :keep_high_water), state_policy(:keep_state_area));
+        _e: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_process@worker, :dangerous_process_worker, stack_policy(0, :keep_high_water), state_policy(:keep_state_area));
+        me: actor_ref <- spawn(first_state(o, events, operands), finder, stack_policy(0, :keep_high_water), state_policy(:keep_state_area));
+        _s: boolean <- cast(me, (:start, 0) impl ActorMessage {})
+    produces
+        pure true
+    end
+}
+
+// What main does when there is nothing to search: -1 when there is.
+fn without_search(p: { act: atom, bad: string, events: List[{ k: int64, n: int64, s: string }, mem(normal)], operands: List[string, mem(normal)] }, o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }) -> int64 {
+    case p.act of {
+        :help -> help();
+        :version -> {
+            _: atom <- say("grep (silica-examples) 1.0\n");
+            0
+        };
+        :bad -> {
+            _: atom <- warn(concat("grep: ", p.bad));
+            2
+        };
+        :usage -> usage_error(p.bad);
+        _: atom -> case length_of(p.operands) == 0 and not grep_options@has_patterns(p.events) of {
+            true -> usage_error("");
+            false -> case o.syntax of {
+                3 -> {
+                    _: atom <- warn("grep: Perl matching is not supported");
+                    2
+                };
+                _: int64 -> case o.max of { 0 -> 1; _: int64 -> 0 - 1 }
+            }
+        }
+    }
+}
+
+fn main() -> int64 {
+    sequence proc[device_io, concurrency]
+        args: List[string, mem(normal)] <- program_args();
+        p: { act: atom, bad: string, events: List[{ k: int64, n: int64, s: string }, mem(normal)], operands: List[string, mem(normal)] } <- grep_options@parse(args);
+        o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string } <- grep_options@resolve(p.events);
+        early: int64 <- without_search(p, o);
+        started: boolean <- case early < 0 of { true -> start(o, p.events, p.operands); false -> false };
+        code: int64 <- case started of {
+            true -> wait_for_exit();
+            false -> early
+        }
+    produces
+        pure code
+    end
+}

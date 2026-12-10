@@ -1,0 +1,337 @@
+// cat: print files one after the other, in Silica.
+//
+//   silica run unix/cat -- [-AbeEnstTuv] [file ...]
+//
+// It does what GNU cat does, option for option; see README.md.
+//
+// Silica has no built-in for reading a file, so the FFI worker of extension-io (ext/io,
+// installed with `silica install io`) does it. The printer actor below casts it one request at
+// a time and goes on when the answer comes back as an (:io_reply, raw) message:
+//
+//   :open    open the next file
+//   :check   describe standard output: is the file the one it goes to?
+//   :copy    with no formatting option, copy all of it to standard output
+//   :read    else, read a chunk (at most 64 KiB), which cat_format@format formats,
+//   :write   and write it, then read the next
+//   :flush   after the last file, write what the formatting still held back
+//
+// Exit status: 0 when everything was printed, else 1.
+module dangerous_cat;
+
+use io;
+use dangerous_io;
+use cat_options;
+use cat_format;
+
+// ---- output ---------------------------------------------------------------------------------
+
+fn say(s: string) -> atom {
+    sequence proc[device_io]
+        o: atom <- println(s)
+    produces
+        pure o
+    end
+}
+
+fn warn(s: string) -> atom {
+    sequence proc[device_io]
+        o: atom <- println_stderr(concat("cat: ", s))
+    produces
+        pure o
+    end
+}
+
+fn usage_error(message: string) -> int64 {
+    sequence proc[device_io]
+        _m: atom <- warn(message);
+        _t: atom <- println_stderr("Try 'cat --help' for more information.")
+    produces
+        pure 1
+    end
+}
+
+fn help() -> int64 {
+    _a: atom <- say("Usage: cat [OPTION]... [FILE]...");
+    _b: atom <- say("Concatenate FILE(s) to standard output.");
+    _c: atom <- say("");
+    _d: atom <- say("With no FILE, or when FILE is -, read standard input.");
+    _e: atom <- say("");
+    _f: atom <- say("  -A, --show-all           equivalent to -vET");
+    _g: atom <- say("  -b, --number-nonblank    number nonempty output lines, overrides -n");
+    _h: atom <- say("  -e                       equivalent to -vE");
+    _i: atom <- say("  -E, --show-ends          display $ at end of each line");
+    _j: atom <- say("  -n, --number             number all output lines");
+    _k: atom <- say("  -s, --squeeze-blank      suppress repeated empty output lines");
+    _l: atom <- say("  -t                       equivalent to -vT");
+    _m: atom <- say("  -T, --show-tabs          display TAB characters as ^I");
+    _n: atom <- say("  -u                       (ignored)");
+    _o: atom <- say("  -v, --show-nonprinting   use ^ and M- notation, except for LFD and TAB");
+    _p: atom <- say("      --help        display this help and exit");
+    _q: atom <- say("      --version     output version information and exit");
+    0
+}
+
+// ---- the printer ----------------------------------------------------------------------------
+//
+// Its state:
+//   o      the options           files   the files left, the one being read first
+//   fd     its descriptor        from    what that is (io@description)
+//   phase  the request it waits for
+//   status the exit status so far
+//   place  where the formatting is (cat_format)
+
+fn mk(st: { o: { controls: boolean, tabs: boolean, ends: boolean, squeeze: boolean, number: boolean, nonblank: boolean }, files: List[string, mem(normal)], fd: int64, from: { kind: atom, dev: int64, inode: int64, size: int64, position: int64, append: boolean, terminal: boolean }, phase: atom, status: int64, place: { line: int64, number: int64, held: boolean } }, files: List[string, mem(normal)], fd: int64, phase: atom, status: int64, place: { line: int64, number: int64, held: boolean }) -> { o: { controls: boolean, tabs: boolean, ends: boolean, squeeze: boolean, number: boolean, nonblank: boolean }, files: List[string, mem(normal)], fd: int64, from: { kind: atom, dev: int64, inode: int64, size: int64, position: int64, append: boolean, terminal: boolean }, phase: atom, status: int64, place: { line: int64, number: int64, held: boolean } } {
+    { o: st.o, files: files, fd: fd, from: st.from, phase: phase, status: status, place: place }
+}
+
+fn at_phase(st: { o: { controls: boolean, tabs: boolean, ends: boolean, squeeze: boolean, number: boolean, nonblank: boolean }, files: List[string, mem(normal)], fd: int64, from: { kind: atom, dev: int64, inode: int64, size: int64, position: int64, append: boolean, terminal: boolean }, phase: atom, status: int64, place: { line: int64, number: int64, held: boolean } }, phase: atom) -> { o: { controls: boolean, tabs: boolean, ends: boolean, squeeze: boolean, number: boolean, nonblank: boolean }, files: List[string, mem(normal)], fd: int64, from: { kind: atom, dev: int64, inode: int64, size: int64, position: int64, append: boolean, terminal: boolean }, phase: atom, status: int64, place: { line: int64, number: int64, held: boolean } } {
+    mk(st, st.files, st.fd, phase, st.status, st.place)
+}
+
+fn ask(op: atom, me: actor_ref, a: int64, b: int64, text: string) -> boolean {
+    io@request(op, me, 0, a, b, text)
+}
+
+fn finish(st: { o: { controls: boolean, tabs: boolean, ends: boolean, squeeze: boolean, number: boolean, nonblank: boolean }, files: List[string, mem(normal)], fd: int64, from: { kind: atom, dev: int64, inode: int64, size: int64, position: int64, append: boolean, terminal: boolean }, phase: atom, status: int64, place: { line: int64, number: int64, held: boolean } }, status: int64) -> { o: { controls: boolean, tabs: boolean, ends: boolean, squeeze: boolean, number: boolean, nonblank: boolean }, files: List[string, mem(normal)], fd: int64, from: { kind: atom, dev: int64, inode: int64, size: int64, position: int64, append: boolean, terminal: boolean }, phase: atom, status: int64, place: { line: int64, number: int64, held: boolean } } {
+    sequence proc[concurrency]
+        _: boolean <- cast_exit(status)
+    produces
+        pure mk(st, st.files, st.fd, :done, status, st.place)
+    end
+}
+
+fn first(files: List[string, mem(normal)]) -> string {
+    case files of {
+        []: List[string, mem(normal)] -> "-";
+        [h: string, _t: List[string, mem(normal)]] -> h
+    }
+}
+
+fn rest(files: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case files of {
+        []: List[string, mem(normal)] -> files;
+        [_h: string, t: List[string, mem(normal)]] -> t
+    }
+}
+
+// Opens the first of files, or ends the program when there are none.
+fn open(st: { o: { controls: boolean, tabs: boolean, ends: boolean, squeeze: boolean, number: boolean, nonblank: boolean }, files: List[string, mem(normal)], fd: int64, from: { kind: atom, dev: int64, inode: int64, size: int64, position: int64, append: boolean, terminal: boolean }, phase: atom, status: int64, place: { line: int64, number: int64, held: boolean } }, me: actor_ref, files: List[string, mem(normal)], status: int64) -> { o: { controls: boolean, tabs: boolean, ends: boolean, squeeze: boolean, number: boolean, nonblank: boolean }, files: List[string, mem(normal)], fd: int64, from: { kind: atom, dev: int64, inode: int64, size: int64, position: int64, append: boolean, terminal: boolean }, phase: atom, status: int64, place: { line: int64, number: int64, held: boolean } } {
+    case files of {
+        []: List[string, mem(normal)] -> {
+            last: string <- cat_format@flush(st.place);
+            case last == "" of {
+                true -> finish(st, status);
+                false -> {
+                    _: boolean <- ask(:write, me, 1, 0, last);
+                    mk(st, files, st.fd, :flush, status, st.place)
+                }
+            }
+        };
+        [h: string, _t: List[string, mem(normal)]] -> {
+            _: boolean <- case h == "-" of {
+                true -> ask(:stdin, me, 0, 0, "");
+                false -> ask(:open, me, 0, 0, h)
+            };
+            mk(st, files, st.fd, :open, status, st.place)
+        }
+    }
+}
+
+// Goes on to the next file after closing this one. The answer to :close is not waited for:
+// the next request's follows it, and step passes it over. Standard input stays open.
+fn next(st: { o: { controls: boolean, tabs: boolean, ends: boolean, squeeze: boolean, number: boolean, nonblank: boolean }, files: List[string, mem(normal)], fd: int64, from: { kind: atom, dev: int64, inode: int64, size: int64, position: int64, append: boolean, terminal: boolean }, phase: atom, status: int64, place: { line: int64, number: int64, held: boolean } }, me: actor_ref, status: int64) -> { o: { controls: boolean, tabs: boolean, ends: boolean, squeeze: boolean, number: boolean, nonblank: boolean }, files: List[string, mem(normal)], fd: int64, from: { kind: atom, dev: int64, inode: int64, size: int64, position: int64, append: boolean, terminal: boolean }, phase: atom, status: int64, place: { line: int64, number: int64, held: boolean } } {
+    _: boolean <- case first(st.files) == "-" of { true -> true; false -> ask(:close, me, st.fd, 0, "") };
+    open(st, me, rest(st.files), status)
+}
+
+// Something is wrong with this file: says so.
+fn complain(st: { o: { controls: boolean, tabs: boolean, ends: boolean, squeeze: boolean, number: boolean, nonblank: boolean }, files: List[string, mem(normal)], fd: int64, from: { kind: atom, dev: int64, inode: int64, size: int64, position: int64, append: boolean, terminal: boolean }, phase: atom, status: int64, place: { line: int64, number: int64, held: boolean } }, why: string) -> int64 {
+    _: atom <- warn(concat(concat(first(st.files), ": "), why));
+    1
+}
+
+fn write_failed(st: { o: { controls: boolean, tabs: boolean, ends: boolean, squeeze: boolean, number: boolean, nonblank: boolean }, files: List[string, mem(normal)], fd: int64, from: { kind: atom, dev: int64, inode: int64, size: int64, position: int64, append: boolean, terminal: boolean }, phase: atom, status: int64, place: { line: int64, number: int64, held: boolean } }, why: string) -> { o: { controls: boolean, tabs: boolean, ends: boolean, squeeze: boolean, number: boolean, nonblank: boolean }, files: List[string, mem(normal)], fd: int64, from: { kind: atom, dev: int64, inode: int64, size: int64, position: int64, append: boolean, terminal: boolean }, phase: atom, status: int64, place: { line: int64, number: int64, held: boolean } } {
+    _: atom <- warn(concat("write error: ", why));
+    finish(st, 1)
+}
+
+fn read_more(st: { o: { controls: boolean, tabs: boolean, ends: boolean, squeeze: boolean, number: boolean, nonblank: boolean }, files: List[string, mem(normal)], fd: int64, from: { kind: atom, dev: int64, inode: int64, size: int64, position: int64, append: boolean, terminal: boolean }, phase: atom, status: int64, place: { line: int64, number: int64, held: boolean } }, me: actor_ref) -> { o: { controls: boolean, tabs: boolean, ends: boolean, squeeze: boolean, number: boolean, nonblank: boolean }, files: List[string, mem(normal)], fd: int64, from: { kind: atom, dev: int64, inode: int64, size: int64, position: int64, append: boolean, terminal: boolean }, phase: atom, status: int64, place: { line: int64, number: int64, held: boolean } } {
+    _: boolean <- ask(:read, me, st.fd, 65536, "");
+    at_phase(st, :read)
+}
+
+fn formatted(o: { controls: boolean, tabs: boolean, ends: boolean, squeeze: boolean, number: boolean, nonblank: boolean }) -> boolean {
+    o.controls or o.tabs or o.ends or o.squeeze or o.number
+}
+
+fn on_open(r: { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string }, st: { o: { controls: boolean, tabs: boolean, ends: boolean, squeeze: boolean, number: boolean, nonblank: boolean }, files: List[string, mem(normal)], fd: int64, from: { kind: atom, dev: int64, inode: int64, size: int64, position: int64, append: boolean, terminal: boolean }, phase: atom, status: int64, place: { line: int64, number: int64, held: boolean } }, me: actor_ref) -> { o: { controls: boolean, tabs: boolean, ends: boolean, squeeze: boolean, number: boolean, nonblank: boolean }, files: List[string, mem(normal)], fd: int64, from: { kind: atom, dev: int64, inode: int64, size: int64, position: int64, append: boolean, terminal: boolean }, phase: atom, status: int64, place: { line: int64, number: int64, held: boolean } } {
+    case r.ok of {
+        true -> {
+            _: boolean <- ask(:describe, me, 1, 0, "");
+            { o: st.o, files: st.files, fd: r.value, from: io@description(r.body), phase: :check, status: st.status, place: st.place }
+        };
+        false -> open(st, me, rest(st.files), complain(st, r.error_text))
+    }
+}
+
+// r describes standard output. It is asked for again for each file, as its position moves.
+fn on_check(r: { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string }, st: { o: { controls: boolean, tabs: boolean, ends: boolean, squeeze: boolean, number: boolean, nonblank: boolean }, files: List[string, mem(normal)], fd: int64, from: { kind: atom, dev: int64, inode: int64, size: int64, position: int64, append: boolean, terminal: boolean }, phase: atom, status: int64, place: { line: int64, number: int64, held: boolean } }, me: actor_ref) -> { o: { controls: boolean, tabs: boolean, ends: boolean, squeeze: boolean, number: boolean, nonblank: boolean }, files: List[string, mem(normal)], fd: int64, from: { kind: atom, dev: int64, inode: int64, size: int64, position: int64, append: boolean, terminal: boolean }, phase: atom, status: int64, place: { line: int64, number: int64, held: boolean } } {
+    case r.ok and io@reads_own_output(st.from, io@description(r.body)) of {
+        true -> next(st, me, complain(st, "input file is output file"));
+        false -> case formatted(st.o) of {
+            true -> read_more(st, me);
+            false -> {
+                _: boolean <- ask(:copy, me, st.fd, 1, "");
+                at_phase(st, :copy)
+            }
+        }
+    }
+}
+
+fn on_copy(r: { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string }, st: { o: { controls: boolean, tabs: boolean, ends: boolean, squeeze: boolean, number: boolean, nonblank: boolean }, files: List[string, mem(normal)], fd: int64, from: { kind: atom, dev: int64, inode: int64, size: int64, position: int64, append: boolean, terminal: boolean }, phase: atom, status: int64, place: { line: int64, number: int64, held: boolean } }, me: actor_ref) -> { o: { controls: boolean, tabs: boolean, ends: boolean, squeeze: boolean, number: boolean, nonblank: boolean }, files: List[string, mem(normal)], fd: int64, from: { kind: atom, dev: int64, inode: int64, size: int64, position: int64, append: boolean, terminal: boolean }, phase: atom, status: int64, place: { line: int64, number: int64, held: boolean } } {
+    case r.ok of {
+        true -> next(st, me, st.status);
+        false -> case r.value == 2 of {
+            true -> write_failed(st, r.error_text);
+            false -> next(st, me, complain(st, r.error_text))
+        }
+    }
+}
+
+fn on_read(r: { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string }, st: { o: { controls: boolean, tabs: boolean, ends: boolean, squeeze: boolean, number: boolean, nonblank: boolean }, files: List[string, mem(normal)], fd: int64, from: { kind: atom, dev: int64, inode: int64, size: int64, position: int64, append: boolean, terminal: boolean }, phase: atom, status: int64, place: { line: int64, number: int64, held: boolean } }, me: actor_ref) -> { o: { controls: boolean, tabs: boolean, ends: boolean, squeeze: boolean, number: boolean, nonblank: boolean }, files: List[string, mem(normal)], fd: int64, from: { kind: atom, dev: int64, inode: int64, size: int64, position: int64, append: boolean, terminal: boolean }, phase: atom, status: int64, place: { line: int64, number: int64, held: boolean } } {
+    case r.ok of {
+        false -> next(st, me, complain(st, r.error_text));
+        true -> case r.value == 0 of {
+            true -> next(st, me, st.status);
+            false -> {
+                f: { text: string, place: { line: int64, number: int64, held: boolean } } <- cat_format@format(io@text(r.body), st.o, st.place);
+                moved: { o: { controls: boolean, tabs: boolean, ends: boolean, squeeze: boolean, number: boolean, nonblank: boolean }, files: List[string, mem(normal)], fd: int64, from: { kind: atom, dev: int64, inode: int64, size: int64, position: int64, append: boolean, terminal: boolean }, phase: atom, status: int64, place: { line: int64, number: int64, held: boolean } } <- mk(st, st.files, st.fd, :write, st.status, f.place);
+                case f.text == "" of {
+                    true -> read_more(moved, me);
+                    false -> {
+                        _: boolean <- ask(:write, me, 1, 0, f.text);
+                        moved
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn on_write(r: { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string }, st: { o: { controls: boolean, tabs: boolean, ends: boolean, squeeze: boolean, number: boolean, nonblank: boolean }, files: List[string, mem(normal)], fd: int64, from: { kind: atom, dev: int64, inode: int64, size: int64, position: int64, append: boolean, terminal: boolean }, phase: atom, status: int64, place: { line: int64, number: int64, held: boolean } }, me: actor_ref) -> { o: { controls: boolean, tabs: boolean, ends: boolean, squeeze: boolean, number: boolean, nonblank: boolean }, files: List[string, mem(normal)], fd: int64, from: { kind: atom, dev: int64, inode: int64, size: int64, position: int64, append: boolean, terminal: boolean }, phase: atom, status: int64, place: { line: int64, number: int64, held: boolean } } {
+    case r.ok of {
+        false -> write_failed(st, r.error_text);
+        true -> case st.phase == :flush of {
+            true -> finish(st, st.status);
+            false -> read_more(st, me)
+        }
+    }
+}
+
+// One answer from the worker.
+fn step(r: { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string }, st: { o: { controls: boolean, tabs: boolean, ends: boolean, squeeze: boolean, number: boolean, nonblank: boolean }, files: List[string, mem(normal)], fd: int64, from: { kind: atom, dev: int64, inode: int64, size: int64, position: int64, append: boolean, terminal: boolean }, phase: atom, status: int64, place: { line: int64, number: int64, held: boolean } }, me: actor_ref) -> { o: { controls: boolean, tabs: boolean, ends: boolean, squeeze: boolean, number: boolean, nonblank: boolean }, files: List[string, mem(normal)], fd: int64, from: { kind: atom, dev: int64, inode: int64, size: int64, position: int64, append: boolean, terminal: boolean }, phase: atom, status: int64, place: { line: int64, number: int64, held: boolean } } {
+    case r.op == :close of {
+        true -> st;
+        false -> case st.phase of {
+            :open -> on_open(r, st, me);
+            :check -> on_check(r, st, me);
+            :copy -> on_copy(r, st, me);
+            :read -> on_read(r, st, me);
+            :write -> on_write(r, st, me);
+            :flush -> on_write(r, st, me);
+            _: atom -> st
+        }
+    }
+}
+
+// The answer's bytes come from C, so they are external-danger-touched: they are re-created
+// here, in the handler that receives them, before anything reads them.
+fn printer(msg: (:io_reply, string) | (:start, int64), st: { o: { controls: boolean, tabs: boolean, ends: boolean, squeeze: boolean, number: boolean, nonblank: boolean }, files: List[string, mem(normal)], fd: int64, from: { kind: atom, dev: int64, inode: int64, size: int64, position: int64, append: boolean, terminal: boolean }, phase: atom, status: int64, place: { line: int64, number: int64, held: boolean } }) -> (:no_reply, { o: { controls: boolean, tabs: boolean, ends: boolean, squeeze: boolean, number: boolean, nonblank: boolean }, files: List[string, mem(normal)], fd: int64, from: { kind: atom, dev: int64, inode: int64, size: int64, position: int64, append: boolean, terminal: boolean }, phase: atom, status: int64, place: { line: int64, number: int64, held: boolean } }) {
+    case msg of {
+        (:start, _n: int64) -> {
+            sequence proc[concurrency]
+                me: actor_ref <- self();
+                after: { o: { controls: boolean, tabs: boolean, ends: boolean, squeeze: boolean, number: boolean, nonblank: boolean }, files: List[string, mem(normal)], fd: int64, from: { kind: atom, dev: int64, inode: int64, size: int64, position: int64, append: boolean, terminal: boolean }, phase: atom, status: int64, place: { line: int64, number: int64, held: boolean } } <- open(st, me, st.files, 0)
+            produces
+                pure (:no_reply, after)
+            end
+        };
+        (:io_reply, raw: string) -> {
+            sequence proc[transport, concurrency]
+                me: actor_ref <- self();
+                rc: (:ok, string) | (:rejected, atom) <- recreate(raw, { max_bytes: 1049600 });
+                after: { o: { controls: boolean, tabs: boolean, ends: boolean, squeeze: boolean, number: boolean, nonblank: boolean }, files: List[string, mem(normal)], fd: int64, from: { kind: atom, dev: int64, inode: int64, size: int64, position: int64, append: boolean, terminal: boolean }, phase: atom, status: int64, place: { line: int64, number: int64, held: boolean } } <- case rc of {
+                    (:ok, text: string) -> step(io@decode(text), st, me);
+                    (:rejected, _why: atom) -> step(io@decode(""), st, me)
+                }
+            produces
+                pure (:no_reply, after)
+            end
+        }
+    }
+}
+
+// ---- main -----------------------------------------------------------------------------------
+
+// If an actor fails, its report goes to standard error and the program ends with status 1.
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[device_io, concurrency]
+        _w: atom <- println_stderr(report);
+        _e: boolean <- cast_exit(1)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+fn files_or_stdin(files: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case files of {
+        []: List[string, mem(normal)] -> {
+            sequence proc[mem(normal)]
+                dash: List[string, mem(normal)] <- ["-"]
+            produces
+                pure dash
+            end
+        };
+        [_h: string, _t: List[string, mem(normal)]] -> files
+    }
+}
+
+// Starts the worker and the printer; the printer ends the program.
+fn start(o: { controls: boolean, tabs: boolean, ends: boolean, squeeze: boolean, number: boolean, nonblank: boolean }, files: List[string, mem(normal)]) -> boolean {
+    sequence proc[concurrency]
+        rep: actor_ref <- spawn(0, reporter, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _r: atom <- register_failure_reporter(rep);
+        _w: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_io@worker, :dangerous_io_worker, stack_policy(0, :keep_high_water), state_policy(:keep_state_area));
+        me: actor_ref <- spawn({ o: o, files: files, fd: 0, from: { kind: :unknown, dev: 0, inode: 0, size: 0, position: 0, append: false, terminal: false }, phase: :open, status: 0, place: { line: 0, number: 0, held: false } }, printer, stack_policy(0, :keep_high_water), state_policy(:keep_state_area));
+        _s: boolean <- cast(me, (:start, 0) impl ActorMessage {})
+    produces
+        pure true
+    end
+}
+
+// Waiting in wait_for_exit is safe here though it reads standard input, which is cat's data:
+// using dangerous_io has moved that to another descriptor (its SPEC.md, 1.5).
+fn main() -> int64 {
+    sequence proc[device_io, concurrency]
+        args: List[string, mem(normal)] <- program_args();
+        p: { opts: { controls: boolean, tabs: boolean, ends: boolean, squeeze: boolean, number: boolean, nonblank: boolean }, files: List[string, mem(normal)], act: atom, bad: string } <- cat_options@parse(args);
+        started: boolean <- case p.act == :run of { true -> start(p.opts, files_or_stdin(p.files)); false -> false };
+        code: int64 <- case started of {
+            true -> wait_for_exit();
+            false -> case p.act of {
+                :help -> help();
+                :version -> {
+                    _: atom <- say("cat (silica-examples) 1.0");
+                    0
+                };
+                _: atom -> usage_error(p.bad)
+            }
+        }
+    produces
+        pure code
+    end
+}

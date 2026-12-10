@@ -1,0 +1,597 @@
+// cp_copy: copying one file or folder. The order of the checks, and the messages, are GNU cp's.
+//
+// The state st is threaded through everything:
+//   status  the exit status so far
+//   links   the files with other hard links copied so far, and where to
+//   made    the files written for the operands so far, so that none is overwritten by the next
+//   named   the operands so far
+//   first   the first folder made for this operand: found again in the source, the copy is
+//           going into itself
+//
+// A job j is one thing to copy: src to dst. named is true for an operand, parent is the device
+// of the folder src was found in (-1 for an operand), and top_src and top_dst are the operand's.
+module cp_copy;
+
+use cp_text;
+use cp_sys;
+use cp_same;
+
+export copy/3;
+export say/1;
+export warn/1;
+export problem/2;
+export trouble/4;
+export copied/3;
+export attributes/5;
+export start/0;
+
+// ---- output and state -----------------------------------------------------------------------
+
+fn say(s: string) -> atom {
+    sequence proc[device_io]
+        o: atom <- println(s)
+    produces
+        pure o
+    end
+}
+
+fn warn(s: string) -> atom {
+    sequence proc[device_io]
+        o: atom <- println_stderr(concat("cp: ", s))
+    produces
+        pure o
+    end
+}
+
+fn no_marks() -> List[{ dev: int64, ino: int64, path: string }, mem(normal)] {
+    sequence proc[mem(normal)]
+        xs: List[{ dev: int64, ino: int64, path: string }, mem(normal)] <- empty[{ dev: int64, ino: int64, path: string }, mem(normal)]()
+    produces
+        pure xs
+    end
+}
+
+fn mark(dev: int64, ino: int64, path: string, xs: List[{ dev: int64, ino: int64, path: string }, mem(normal)]) -> List[{ dev: int64, ino: int64, path: string }, mem(normal)] {
+    sequence proc[mem(normal)]
+        more: List[{ dev: int64, ino: int64, path: string }, mem(normal)] <- prepend[{ dev: int64, ino: int64, path: string }, mem(normal)]({ dev: dev, ino: ino, path: path }, xs)
+    produces
+        pure more
+    end
+}
+
+// The path marked with a file, or "".
+fn marked(xs: List[{ dev: int64, ino: int64, path: string }, mem(normal)], dev: int64, ino: int64) -> string {
+    case xs of {
+        []: List[{ dev: int64, ino: int64, path: string }, mem(normal)] -> "";
+        [h: { dev: int64, ino: int64, path: string }, t: List[{ dev: int64, ino: int64, path: string }, mem(normal)]] -> case h.ino == ino and h.dev == dev of {
+            true -> h.path;
+            false -> marked(t, dev, ino)
+        }
+    }
+}
+
+fn no_folder() -> { dev: int64, ino: int64, path: string } {
+    { dev: 0, ino: 0, path: "" }
+}
+
+fn start() -> { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } } {
+    { status: 0, links: no_marks(), made: no_marks(), named: cp_text@none(), first: no_folder() }
+}
+
+fn with_links(st: { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } }, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)]) -> { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } } {
+    { status: st.status, links: links, made: st.made, named: st.named, first: st.first }
+}
+
+fn with_made(st: { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } }, made: List[{ dev: int64, ino: int64, path: string }, mem(normal)]) -> { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } } {
+    { status: st.status, links: st.links, made: made, named: st.named, first: st.first }
+}
+
+fn with_first(st: { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } }, first: { dev: int64, ino: int64, path: string }) -> { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } } {
+    { status: st.status, links: st.links, made: st.made, named: st.named, first: first }
+}
+
+// The state for the next operand, name.
+fn with_named(st: { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } }, name: string) -> { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } } {
+    { status: st.status, links: st.links, made: st.made, named: cp_text@push(name, st.named), first: no_folder() }
+}
+
+fn problem(st: { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } }, s: string) -> { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } } {
+    _: atom <- warn(s);
+    { status: 1, links: st.links, made: st.made, named: st.named, first: st.first }
+}
+
+// "<what> '<path>': <why>", from a failed system call.
+fn trouble(st: { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } }, what: string, path: string, answer: string) -> { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } } {
+    problem(st, cp_text@join3(cp_text@join3(what, " ", cp_text@quoted(path)), ": ", cp_sys@why(answer)))
+}
+
+fn trouble2(st: { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } }, what: string, path: string, between: string, path2: string, answer: string) -> { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } } {
+    problem(st, cp_text@join3(cp_text@join3(cp_text@join3(what, " ", cp_text@quoted(path)), between, cp_text@quoted(path2)), ": ", cp_sys@why(answer)))
+}
+
+fn arrow(src: string, dst: string) -> string {
+    cp_text@join3(cp_text@quoted(src), " -> ", cp_text@quoted(dst))
+}
+
+// -v's line.
+fn copied(o: { recursive: boolean, follow: atom, keep_mode: boolean, keep_owner: boolean, keep_times: boolean, keep_links: boolean, plain_mode: boolean, force: boolean, verbose: boolean, clobber: atom, update: atom, how: atom, backup: atom, suffix: string, into: string, exact: boolean, one_fs: boolean, parents: boolean, remove: boolean, strip: boolean, attr_only: boolean, contents: boolean, sparse: atom, keep_dir_links: boolean, many: boolean, umask: int64, user: int64 }, text: string, after: string) -> atom {
+    case o.verbose of { true -> say(concat(text, after)); false -> :ok }
+}
+
+fn remove_file(path: string) -> string {
+    cp_sys@change(:unlink, 0, 0, 0, path)
+}
+
+// ---- attributes -----------------------------------------------------------------------------
+
+fn keep_times(o: { recursive: boolean, follow: atom, keep_mode: boolean, keep_owner: boolean, keep_times: boolean, keep_links: boolean, plain_mode: boolean, force: boolean, verbose: boolean, clobber: atom, update: atom, how: atom, backup: atom, suffix: string, into: string, exact: boolean, one_fs: boolean, parents: boolean, remove: boolean, strip: boolean, attr_only: boolean, contents: boolean, sparse: atom, keep_dir_links: boolean, many: boolean, umask: int64, user: int64 }, s: { ok: boolean, code: string, why: string, kind: atom, mode: int64, size: int64, dev: int64, ino: int64, links: int64, uid: int64, gid: int64, atime: int64, mtime: int64, rdev: int64, blocks: int64 }, dst: string, follow: int64, st: { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } }) -> { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } } {
+    case o.keep_times of {
+        false -> st;
+        true -> {
+            r: string <- cp_sys@change(:set_times, s.atime, s.mtime, follow, dst);
+            case cp_sys@ok(r) of { true -> st; false -> trouble(st, "preserving times for", dst, r) }
+        }
+    }
+}
+
+// Gives dst the owner of s. A user who may not give files away keeps the file: that is no
+// error, but the set-ID bits must not come with it.
+fn keep_owner(o: { recursive: boolean, follow: atom, keep_mode: boolean, keep_owner: boolean, keep_times: boolean, keep_links: boolean, plain_mode: boolean, force: boolean, verbose: boolean, clobber: atom, update: atom, how: atom, backup: atom, suffix: string, into: string, exact: boolean, one_fs: boolean, parents: boolean, remove: boolean, strip: boolean, attr_only: boolean, contents: boolean, sparse: atom, keep_dir_links: boolean, many: boolean, umask: int64, user: int64 }, s: { ok: boolean, code: string, why: string, kind: atom, mode: int64, size: int64, dev: int64, ino: int64, links: int64, uid: int64, gid: int64, atime: int64, mtime: int64, rdev: int64, blocks: int64 }, dst: string) -> string {
+    case o.keep_owner of {
+        false -> "o";
+        true -> {
+            d: { ok: boolean, code: string, why: string, kind: atom, mode: int64, size: int64, dev: int64, ino: int64, links: int64, uid: int64, gid: int64, atime: int64, mtime: int64, rdev: int64, blocks: int64 } <- cp_sys@info(dst, false);
+            case d.uid == s.uid and d.gid == s.gid of {
+                true -> "o";
+                false -> {
+                    r: string <- cp_sys@change(:chown, s.uid, s.gid, 0, dst);
+                    case cp_sys@ok(r) or o.user == 0 of {
+                        true -> r;
+                        false -> case cp_sys@code(r) == "EPERM" or cp_sys@code(r) == "EINVAL" of {
+                            false -> r;
+                            true -> {
+                                _: string <- cp_sys@change(:chown, 0 - 1, s.gid, 0, dst);
+                                "k"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn keep_mode(o: { recursive: boolean, follow: atom, keep_mode: boolean, keep_owner: boolean, keep_times: boolean, keep_links: boolean, plain_mode: boolean, force: boolean, verbose: boolean, clobber: atom, update: atom, how: atom, backup: atom, suffix: string, into: string, exact: boolean, one_fs: boolean, parents: boolean, remove: boolean, strip: boolean, attr_only: boolean, contents: boolean, sparse: atom, keep_dir_links: boolean, many: boolean, umask: int64, user: int64 }, s: { ok: boolean, code: string, why: string, kind: atom, mode: int64, size: int64, dev: int64, ino: int64, links: int64, uid: int64, gid: int64, atime: int64, mtime: int64, rdev: int64, blocks: int64 }, dst: string, mode: int64, bits: int64, st: { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } }) -> { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } } {
+    case o.keep_mode or bits > 0 of {
+        false -> st;
+        true -> {
+            r: string <- cp_sys@change(:chmod, case o.keep_mode of { true -> cp_text@and_bits(s.mode, mode); false -> mode }, case o.keep_mode of { true -> 4095; false -> bits }, 3, dst);
+            case cp_sys@ok(r) of { true -> st; false -> trouble(st, "preserving permissions for", dst, r) }
+        }
+    }
+}
+
+// Gives dst the attributes of s that the options keep. mode is the mode it should have
+// otherwise, or -1 when its own is right.
+fn attributes(o: { recursive: boolean, follow: atom, keep_mode: boolean, keep_owner: boolean, keep_times: boolean, keep_links: boolean, plain_mode: boolean, force: boolean, verbose: boolean, clobber: atom, update: atom, how: atom, backup: atom, suffix: string, into: string, exact: boolean, one_fs: boolean, parents: boolean, remove: boolean, strip: boolean, attr_only: boolean, contents: boolean, sparse: atom, keep_dir_links: boolean, many: boolean, umask: int64, user: int64 }, s: { ok: boolean, code: string, why: string, kind: atom, mode: int64, size: int64, dev: int64, ino: int64, links: int64, uid: int64, gid: int64, atime: int64, mtime: int64, rdev: int64, blocks: int64 }, dst: string, mode: int64, st: { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } }) -> { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } } {
+    st2: { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } } <- keep_times(o, s, dst, 1, st);
+    owner: string <- keep_owner(o, s, dst);
+    st3: { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } } <- case cp_sys@ok(owner) or owner == "k" of {
+        true -> st2;
+        false -> trouble(st2, "failed to preserve ownership for", dst, owner)
+    };
+    case o.keep_mode of {
+        true -> keep_mode(o, s, dst, case owner == "k" of { true -> 511; false -> 4095 }, 4095, st3);
+        false -> keep_mode(o, s, dst, mode, case mode < 0 of { true -> 0; false -> 511 }, st3)
+    }
+}
+
+// The same for a symbolic link, which has no mode.
+fn link_attributes(o: { recursive: boolean, follow: atom, keep_mode: boolean, keep_owner: boolean, keep_times: boolean, keep_links: boolean, plain_mode: boolean, force: boolean, verbose: boolean, clobber: atom, update: atom, how: atom, backup: atom, suffix: string, into: string, exact: boolean, one_fs: boolean, parents: boolean, remove: boolean, strip: boolean, attr_only: boolean, contents: boolean, sparse: atom, keep_dir_links: boolean, many: boolean, umask: int64, user: int64 }, s: { ok: boolean, code: string, why: string, kind: atom, mode: int64, size: int64, dev: int64, ino: int64, links: int64, uid: int64, gid: int64, atime: int64, mtime: int64, rdev: int64, blocks: int64 }, dst: string, st: { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } }) -> { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } } {
+    owner: string <- keep_owner(o, s, dst);
+    st2: { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } } <- case cp_sys@ok(owner) or owner == "k" of {
+        true -> st;
+        false -> trouble(st, "failed to preserve ownership for", dst, owner)
+    };
+    keep_times(o, s, dst, 0, st2)
+}
+
+// ---- files ----------------------------------------------------------------------------------
+
+// Remembers an operand's copy, so that no later operand overwrites it.
+fn note_made(o: { recursive: boolean, follow: atom, keep_mode: boolean, keep_owner: boolean, keep_times: boolean, keep_links: boolean, plain_mode: boolean, force: boolean, verbose: boolean, clobber: atom, update: atom, how: atom, backup: atom, suffix: string, into: string, exact: boolean, one_fs: boolean, parents: boolean, remove: boolean, strip: boolean, attr_only: boolean, contents: boolean, sparse: atom, keep_dir_links: boolean, many: boolean, umask: int64, user: int64 }, j: { src: string, dst: string, named: boolean, parent: int64, top_src: string, top_dst: string }, st: { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } }) -> { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } } {
+    case j.named and o.many of {
+        false -> st;
+        true -> {
+            d: { ok: boolean, code: string, why: string, kind: atom, mode: int64, size: int64, dev: int64, ino: int64, links: int64, uid: int64, gid: int64, atime: int64, mtime: int64, rdev: int64, blocks: int64 } <- cp_sys@info(j.dst, false);
+            with_made(st, mark(d.dev, d.ino, j.dst, st.made))
+        }
+    }
+}
+
+fn copy_flags(o: { recursive: boolean, follow: atom, keep_mode: boolean, keep_owner: boolean, keep_times: boolean, keep_links: boolean, plain_mode: boolean, force: boolean, verbose: boolean, clobber: atom, update: atom, how: atom, backup: atom, suffix: string, into: string, exact: boolean, one_fs: boolean, parents: boolean, remove: boolean, strip: boolean, attr_only: boolean, contents: boolean, sparse: atom, keep_dir_links: boolean, many: boolean, umask: int64, user: int64 }, s: { ok: boolean, code: string, why: string, kind: atom, mode: int64, size: int64, dev: int64, ino: int64, links: int64, uid: int64, gid: int64, atime: int64, mtime: int64, rdev: int64, blocks: int64 }, new: boolean) -> int64 {
+    open: int64 <- case new of { true -> 1; false -> case o.attr_only of { true -> 0; false -> 2 } };
+    holes: boolean <- o.sparse == :always or (o.sparse == :auto and s.kind == :file and s.blocks * 512 < s.size);
+    open + case o.attr_only of { true -> 4; false -> 0 } + case holes of { true -> 8; false -> 0 }
+}
+
+// The message for a failed copy of the bytes.
+fn not_copied(j: { src: string, dst: string, named: boolean, parent: int64, top_src: string, top_dst: string }, new: boolean, r: string, st: { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } }) -> { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } } {
+    case cp_text@at(r, 0) of {
+        114 -> problem(st, cp_text@join3(cp_text@join3("cannot open ", cp_text@quoted(j.src), " for reading"), ": ", cp_sys@why(r)));
+        82 -> trouble(st, "error reading", j.src, r);
+        87 -> trouble(st, "error writing", j.dst, r);
+        _: int64 -> {
+            l: { ok: boolean, code: string, why: string, kind: atom, mode: int64, size: int64, dev: int64, ino: int64, links: int64, uid: int64, gid: int64, atime: int64, mtime: int64, rdev: int64, blocks: int64 } <- cp_sys@info(j.dst, false);
+            case new and l.kind == :link of {
+                true -> problem(st, concat("not writing through dangling symlink ", cp_text@quoted(j.dst)));
+                false -> trouble(st, "cannot create regular file", j.dst, case new and ends_with(j.dst, "/") of { true -> "eENOTDIR Not a directory"; false -> r })
+            }
+        }
+    }
+}
+
+fn copy_file(o: { recursive: boolean, follow: atom, keep_mode: boolean, keep_owner: boolean, keep_times: boolean, keep_links: boolean, plain_mode: boolean, force: boolean, verbose: boolean, clobber: atom, update: atom, how: atom, backup: atom, suffix: string, into: string, exact: boolean, one_fs: boolean, parents: boolean, remove: boolean, strip: boolean, attr_only: boolean, contents: boolean, sparse: atom, keep_dir_links: boolean, many: boolean, umask: int64, user: int64 }, j: { src: string, dst: string, named: boolean, parent: int64, top_src: string, top_dst: string }, s: { ok: boolean, code: string, why: string, kind: atom, mode: int64, size: int64, dev: int64, ino: int64, links: int64, uid: int64, gid: int64, atime: int64, mtime: int64, rdev: int64, blocks: int64 }, new: boolean, st: { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } }) -> { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } } {
+    wanted: int64 <- case o.plain_mode of { true -> 438; false -> cp_text@and_bits(s.mode, 511) };
+    mode: int64 <- case o.keep_owner of { true -> cp_text@and_bits(wanted, 448); false -> wanted };
+    r: string <- cp_sys@copy_bytes(j.src, j.dst, copy_flags(o, s, new), mode);
+    case starts_with(r, "w") and o.force and not new of {
+        true -> {
+            u: string <- remove_file(j.dst);
+            case cp_sys@ok(u) of {
+                false -> trouble(st, "cannot remove", j.dst, u);
+                true -> {
+                    _: atom <- copied(o, concat("removed ", cp_text@quoted(j.dst)), "");
+                    copy_file(o, j, s, true, st)
+                }
+            }
+        };
+        false -> case cp_sys@ok(r) of {
+            false -> not_copied(j, new, r, st);
+            true -> attributes(o, s, j.dst, case new and o.keep_owner of { true -> cp_text@without(wanted, o.umask); false -> 0 - 1 }, note_made(o, j, st))
+        }
+    }
+}
+
+// ---- links and special files ----------------------------------------------------------------
+
+// Makes dst with operation op (:symlink or :hard_link) to target, in place of what is
+// there when replace.
+fn linked(op: atom, target: string, dst: string, flag: int64, replace: boolean) -> string {
+    r: string <- cp_sys@change2(op, flag, target, dst);
+    case not cp_sys@ok(r) and cp_sys@code(r) == "EEXIST" and replace of {
+        false -> r;
+        true -> {
+            u: string <- remove_file(dst);
+            case cp_sys@ok(u) of { true -> cp_sys@change2(op, flag, target, dst); false -> u }
+        }
+    }
+}
+
+fn hard_link(o: { recursive: boolean, follow: atom, keep_mode: boolean, keep_owner: boolean, keep_times: boolean, keep_links: boolean, plain_mode: boolean, force: boolean, verbose: boolean, clobber: atom, update: atom, how: atom, backup: atom, suffix: string, into: string, exact: boolean, one_fs: boolean, parents: boolean, remove: boolean, strip: boolean, attr_only: boolean, contents: boolean, sparse: atom, keep_dir_links: boolean, many: boolean, umask: int64, user: int64 }, target: string, j: { src: string, dst: string, named: boolean, parent: int64, top_src: string, top_dst: string }, replace: boolean, st: { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } }) -> { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } } {
+    r: string <- linked(:hard_link, target, j.dst, case o.follow == :always of { true -> 1; false -> 0 }, replace);
+    case cp_sys@ok(r) of {
+        true -> note_made(o, j, st);
+        false -> trouble2(st, "cannot create hard link", j.dst, " to ", target, r)
+    }
+}
+
+fn symbolic_link(o: { recursive: boolean, follow: atom, keep_mode: boolean, keep_owner: boolean, keep_times: boolean, keep_links: boolean, plain_mode: boolean, force: boolean, verbose: boolean, clobber: atom, update: atom, how: atom, backup: atom, suffix: string, into: string, exact: boolean, one_fs: boolean, parents: boolean, remove: boolean, strip: boolean, attr_only: boolean, contents: boolean, sparse: atom, keep_dir_links: boolean, many: boolean, umask: int64, user: int64 }, j: { src: string, dst: string, named: boolean, parent: int64, top_src: string, top_dst: string }, st: { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } }) -> { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } } {
+    case starts_with(j.src, "/") or cp_text@folder(j.dst) == "." or cp_same@same(cp_sys@info(".", true), cp_sys@info(cp_text@folder(j.dst), true)) of {
+        false -> problem(st, concat(j.dst, ": can make relative symbolic links only in current directory"));
+        true -> {
+            r: string <- linked(:symlink, j.src, j.dst, 0, o.force);
+            case cp_sys@ok(r) of {
+                true -> note_made(o, j, st);
+                false -> trouble2(st, "cannot create symbolic link", j.dst, " to ", j.src, r)
+            }
+        }
+    }
+}
+
+fn copy_link(o: { recursive: boolean, follow: atom, keep_mode: boolean, keep_owner: boolean, keep_times: boolean, keep_links: boolean, plain_mode: boolean, force: boolean, verbose: boolean, clobber: atom, update: atom, how: atom, backup: atom, suffix: string, into: string, exact: boolean, one_fs: boolean, parents: boolean, remove: boolean, strip: boolean, attr_only: boolean, contents: boolean, sparse: atom, keep_dir_links: boolean, many: boolean, umask: int64, user: int64 }, j: { src: string, dst: string, named: boolean, parent: int64, top_src: string, top_dst: string }, s: { ok: boolean, code: string, why: string, kind: atom, mode: int64, size: int64, dev: int64, ino: int64, links: int64, uid: int64, gid: int64, atime: int64, mtime: int64, rdev: int64, blocks: int64 }, st: { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } }) -> { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } } {
+    r: string <- cp_sys@read_link(j.src);
+    case cp_sys@ok(r) of {
+        false -> trouble(st, "cannot read symbolic link", j.src, r);
+        true -> {
+            target: string <- cp_text@slice(r, 1, length_bytes(r));
+            m: string <- linked(:symlink, target, j.dst, 0, o.force);
+            case cp_sys@ok(m) of {
+                true -> link_attributes(o, s, j.dst, note_made(o, j, st));
+                false -> trouble2(st, "cannot create symbolic link", j.dst, " to ", target, m)
+            }
+        }
+    }
+}
+
+fn copy_special(o: { recursive: boolean, follow: atom, keep_mode: boolean, keep_owner: boolean, keep_times: boolean, keep_links: boolean, plain_mode: boolean, force: boolean, verbose: boolean, clobber: atom, update: atom, how: atom, backup: atom, suffix: string, into: string, exact: boolean, one_fs: boolean, parents: boolean, remove: boolean, strip: boolean, attr_only: boolean, contents: boolean, sparse: atom, keep_dir_links: boolean, many: boolean, umask: int64, user: int64 }, j: { src: string, dst: string, named: boolean, parent: int64, top_src: string, top_dst: string }, s: { ok: boolean, code: string, why: string, kind: atom, mode: int64, size: int64, dev: int64, ino: int64, links: int64, uid: int64, gid: int64, atime: int64, mtime: int64, rdev: int64, blocks: int64 }, st: { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } }) -> { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } } {
+    letter: int64 <- case s.kind of { :fifo -> 112; :char -> 99; :block -> 98; _: atom -> 115 };
+    r: string <- cp_sys@change(:make_node, case o.plain_mode of { true -> 438; false -> cp_text@and_bits(s.mode, 511) }, s.rdev, letter, j.dst);
+    case cp_sys@ok(r) of {
+        true -> attributes(o, s, j.dst, 0 - 1, note_made(o, j, st));
+        false -> trouble(st, case s.kind of { :fifo -> "cannot create fifo"; _: atom -> "cannot create special file" }, j.dst, r)
+    }
+}
+
+// ---- folders --------------------------------------------------------------------------------
+
+fn entries(o: { recursive: boolean, follow: atom, keep_mode: boolean, keep_owner: boolean, keep_times: boolean, keep_links: boolean, plain_mode: boolean, force: boolean, verbose: boolean, clobber: atom, update: atom, how: atom, backup: atom, suffix: string, into: string, exact: boolean, one_fs: boolean, parents: boolean, remove: boolean, strip: boolean, attr_only: boolean, contents: boolean, sparse: atom, keep_dir_links: boolean, many: boolean, umask: int64, user: int64 }, j: { src: string, dst: string, named: boolean, parent: int64, top_src: string, top_dst: string }, dev: int64, names: List[string, mem(normal)], st: { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } }) -> { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } } {
+    case names of {
+        []: List[string, mem(normal)] -> st;
+        [h: string, t: List[string, mem(normal)]] -> {
+            inner: { src: string, dst: string, named: boolean, parent: int64, top_src: string, top_dst: string } <- { src: cp_text@inside(j.src, h), dst: cp_text@inside(j.dst, h), named: false, parent: dev, top_src: j.top_src, top_dst: j.top_dst };
+            entries(o, j, dev, t, copy(o, inner, st))
+        }
+    }
+}
+
+fn contents(o: { recursive: boolean, follow: atom, keep_mode: boolean, keep_owner: boolean, keep_times: boolean, keep_links: boolean, plain_mode: boolean, force: boolean, verbose: boolean, clobber: atom, update: atom, how: atom, backup: atom, suffix: string, into: string, exact: boolean, one_fs: boolean, parents: boolean, remove: boolean, strip: boolean, attr_only: boolean, contents: boolean, sparse: atom, keep_dir_links: boolean, many: boolean, umask: int64, user: int64 }, j: { src: string, dst: string, named: boolean, parent: int64, top_src: string, top_dst: string }, s: { ok: boolean, code: string, why: string, kind: atom, mode: int64, size: int64, dev: int64, ino: int64, links: int64, uid: int64, gid: int64, atime: int64, mtime: int64, rdev: int64, blocks: int64 }, st: { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } }) -> { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } } {
+    case o.one_fs and j.parent >= 0 and not (j.parent == s.dev) of {
+        true -> st;
+        false -> {
+            r: string <- cp_sys@listing(j.src);
+            case cp_sys@ok(r) of {
+                false -> trouble(st, "cannot access", j.src, r);
+                true -> entries(o, j, s.dev, cp_text@names(r), st)
+            }
+        }
+    }
+}
+
+fn new_folder(o: { recursive: boolean, follow: atom, keep_mode: boolean, keep_owner: boolean, keep_times: boolean, keep_links: boolean, plain_mode: boolean, force: boolean, verbose: boolean, clobber: atom, update: atom, how: atom, backup: atom, suffix: string, into: string, exact: boolean, one_fs: boolean, parents: boolean, remove: boolean, strip: boolean, attr_only: boolean, contents: boolean, sparse: atom, keep_dir_links: boolean, many: boolean, umask: int64, user: int64 }, j: { src: string, dst: string, named: boolean, parent: int64, top_src: string, top_dst: string }, s: { ok: boolean, code: string, why: string, kind: atom, mode: int64, size: int64, dev: int64, ino: int64, links: int64, uid: int64, gid: int64, atime: int64, mtime: int64, rdev: int64, blocks: int64 }, st: { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } }) -> { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } } {
+    wanted: int64 <- case o.plain_mode of { true -> 511; false -> cp_text@and_bits(s.mode, 511) };
+    // Nobody else may write in it, nor (when it will be given away) look, until it is done.
+    r: string <- cp_sys@change(:make_dir, case o.keep_owner of { true -> 448; false -> cp_text@or_bits(cp_text@without(wanted, 18), 448) }, 0 - 1, 0, j.dst);
+    case cp_sys@ok(r) of {
+        false -> trouble(st, "cannot create directory", j.dst, r);
+        true -> {
+            _v: atom <- copied(o, arrow(j.src, j.dst), "");
+            _u: string <- case cp_text@and_bits(o.umask, 448) > 0 of { true -> cp_sys@change(:chmod, 448, 448, 3, j.dst); false -> "o" };
+            d: { ok: boolean, code: string, why: string, kind: atom, mode: int64, size: int64, dev: int64, ino: int64, links: int64, uid: int64, gid: int64, atime: int64, mtime: int64, rdev: int64, blocks: int64 } <- cp_sys@info(j.dst, false);
+            st2: { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } } <- case st.first.path == "" of { true -> with_first(st, { dev: d.dev, ino: d.ino, path: j.dst }); false -> st };
+            attributes(o, s, j.dst, cp_text@without(wanted, o.umask), contents(o, j, s, st2))
+        }
+    }
+}
+
+fn copy_folder(o: { recursive: boolean, follow: atom, keep_mode: boolean, keep_owner: boolean, keep_times: boolean, keep_links: boolean, plain_mode: boolean, force: boolean, verbose: boolean, clobber: atom, update: atom, how: atom, backup: atom, suffix: string, into: string, exact: boolean, one_fs: boolean, parents: boolean, remove: boolean, strip: boolean, attr_only: boolean, contents: boolean, sparse: atom, keep_dir_links: boolean, many: boolean, umask: int64, user: int64 }, j: { src: string, dst: string, named: boolean, parent: int64, top_src: string, top_dst: string }, s: { ok: boolean, code: string, why: string, kind: atom, mode: int64, size: int64, dev: int64, ino: int64, links: int64, uid: int64, gid: int64, atime: int64, mtime: int64, rdev: int64, blocks: int64 }, new: boolean, st: { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } }) -> { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } } {
+    case not (st.first.path == "") and st.first.dev == s.dev and st.first.ino == s.ino of {
+        true -> problem(st, cp_text@join3(cp_text@join3("cannot copy a directory, ", cp_text@quoted(j.top_src), ", into itself, "), cp_text@quoted(j.top_dst), ""));
+        false -> case new of {
+            true -> new_folder(o, j, s, st);
+            false -> attributes(o, s, j.dst, 0 - 1, contents(o, j, s, st))
+        }
+    }
+}
+
+// ---- making the copy ------------------------------------------------------------------------
+
+fn make(o: { recursive: boolean, follow: atom, keep_mode: boolean, keep_owner: boolean, keep_times: boolean, keep_links: boolean, plain_mode: boolean, force: boolean, verbose: boolean, clobber: atom, update: atom, how: atom, backup: atom, suffix: string, into: string, exact: boolean, one_fs: boolean, parents: boolean, remove: boolean, strip: boolean, attr_only: boolean, contents: boolean, sparse: atom, keep_dir_links: boolean, many: boolean, umask: int64, user: int64 }, j: { src: string, dst: string, named: boolean, parent: int64, top_src: string, top_dst: string }, s: { ok: boolean, code: string, why: string, kind: atom, mode: int64, size: int64, dev: int64, ino: int64, links: int64, uid: int64, gid: int64, atime: int64, mtime: int64, rdev: int64, blocks: int64 }, new: boolean, st: { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } }) -> { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } } {
+    case o.how of {
+        :symbolic -> symbolic_link(o, j, st);
+        :hard -> hard_link(o, j.src, j, o.force or o.clobber == :ask, st);
+        _: atom -> case s.kind == :link of {
+            true -> copy_link(o, j, s, st);
+            false -> case s.kind == :file or not o.recursive or o.contents of {
+                true -> copy_file(o, j, s, new, st);
+                false -> copy_special(o, j, s, st)
+            }
+        }
+    }
+}
+
+// Copies src to dst, which is out of the way when new. With --preserve=links, another link to
+// a file already copied becomes a link to its copy.
+fn place(o: { recursive: boolean, follow: atom, keep_mode: boolean, keep_owner: boolean, keep_times: boolean, keep_links: boolean, plain_mode: boolean, force: boolean, verbose: boolean, clobber: atom, update: atom, how: atom, backup: atom, suffix: string, into: string, exact: boolean, one_fs: boolean, parents: boolean, remove: boolean, strip: boolean, attr_only: boolean, contents: boolean, sparse: atom, keep_dir_links: boolean, many: boolean, umask: int64, user: int64 }, j: { src: string, dst: string, named: boolean, parent: int64, top_src: string, top_dst: string }, s: { ok: boolean, code: string, why: string, kind: atom, mode: int64, size: int64, dev: int64, ino: int64, links: int64, uid: int64, gid: int64, atime: int64, mtime: int64, rdev: int64, blocks: int64 }, new: boolean, backup: string, st: { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } }) -> { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } } {
+    case s.kind == :folder of {
+        true -> copy_folder(o, j, s, new, st);
+        false -> {
+            _: atom <- copied(o, arrow(j.src, j.dst), case backup == "" of { true -> ""; false -> cp_text@join3(" (backup: ", cp_text@quoted(backup), ")") });
+            linkable: boolean <- o.keep_links and o.how == :copy and (s.links > 1 or o.follow == :always or (o.follow == :named and j.named));
+            earlier: string <- case linkable of { true -> marked(st.links, s.dev, s.ino); false -> "" };
+            case earlier == "" of {
+                false -> hard_link(o, earlier, j, true, st);
+                true -> make(o, j, s, new, case linkable of { true -> with_links(st, mark(s.dev, s.ino, j.dst, st.links)); false -> st })
+            }
+        }
+    }
+}
+
+// ---- what is there already ------------------------------------------------------------------
+
+fn perm(mode: int64, bit: int64, letter: string) -> string {
+    case mode / bit % 2 == 1 of { true -> letter; false -> "-" }
+}
+
+fn rwx(mode: int64, place: int64) -> string {
+    cp_text@join3(perm(mode, 4 * place, "r"), perm(mode, 2 * place, "w"), perm(mode, place, "x"))
+}
+
+// GNU's last column shows the set-ID bits; -i's prompt is the only place that needs this.
+fn mode_text(mode: int64) -> string {
+    cp_text@join3(rwx(mode, 64), rwx(mode, 8), rwx(mode, 1))
+}
+
+// -i's question.
+fn agreed(o: { recursive: boolean, follow: atom, keep_mode: boolean, keep_owner: boolean, keep_times: boolean, keep_links: boolean, plain_mode: boolean, force: boolean, verbose: boolean, clobber: atom, update: atom, how: atom, backup: atom, suffix: string, into: string, exact: boolean, one_fs: boolean, parents: boolean, remove: boolean, strip: boolean, attr_only: boolean, contents: boolean, sparse: atom, keep_dir_links: boolean, many: boolean, umask: int64, user: int64 }, dst: string, d: { ok: boolean, code: string, why: string, kind: atom, mode: int64, size: int64, dev: int64, ino: int64, links: int64, uid: int64, gid: int64, atime: int64, mtime: int64, rdev: int64, blocks: int64 }) -> boolean {
+    writable: boolean <- d.kind == :link or cp_sys@writable(dst);
+    name: string <- cp_text@quoted(dst);
+    prompt: string <- case writable of {
+        true -> cp_text@join3("cp: overwrite ", name, "? ");
+        false -> case o.force or o.remove of {
+            true -> concat(cp_text@join3("cp: replace ", name, ", overriding mode "), cp_text@join3(cp_text@octal4(d.mode), cp_text@join3(" (", mode_text(d.mode), ")"), "? "));
+            false -> concat(cp_text@join3("cp: unwritable ", name, " (mode "), cp_text@join3(cp_text@octal4(d.mode), cp_text@join3(", ", mode_text(d.mode), ")"), "; try anyway? "))
+        }
+    };
+    reply: string <- cp_sys@ask(prompt);
+    starts_with(reply, "y") or starts_with(reply, "Y")
+}
+
+// Whether to overwrite d with s: :go, :skip (that is fine) or :stop (that is a failure).
+fn decision(o: { recursive: boolean, follow: atom, keep_mode: boolean, keep_owner: boolean, keep_times: boolean, keep_links: boolean, plain_mode: boolean, force: boolean, verbose: boolean, clobber: atom, update: atom, how: atom, backup: atom, suffix: string, into: string, exact: boolean, one_fs: boolean, parents: boolean, remove: boolean, strip: boolean, attr_only: boolean, contents: boolean, sparse: atom, keep_dir_links: boolean, many: boolean, umask: int64, user: int64 }, j: { src: string, dst: string, named: boolean, parent: int64, top_src: string, top_dst: string }, s: { ok: boolean, code: string, why: string, kind: atom, mode: int64, size: int64, dev: int64, ino: int64, links: int64, uid: int64, gid: int64, atime: int64, mtime: int64, rdev: int64, blocks: int64 }, d: { ok: boolean, code: string, why: string, kind: atom, mode: int64, size: int64, dev: int64, ino: int64, links: int64, uid: int64, gid: int64, atime: int64, mtime: int64, rdev: int64, blocks: int64 }) -> atom {
+    case s.kind == :folder of {
+        true -> :go;
+        false -> case o.update == :older and d.mtime >= s.mtime of {
+            true -> :skip;
+            false -> case o.update == :none or o.clobber == :no of {
+                true -> :skip;
+                false -> case o.update == :fail of {
+                    true -> {
+                        _: atom <- warn(concat("not replacing ", cp_text@quoted(j.dst)));
+                        :stop
+                    };
+                    false -> case o.clobber == :ask and not (d.kind == :folder) of {
+                        true -> case agreed(o, j.dst, d) of { true -> :go; false -> :stop };
+                        false -> :go
+                    }
+                }
+            }
+        }
+    }
+}
+
+// What is wrong with putting s in the place of d; "" when nothing.
+fn clash(o: { recursive: boolean, follow: atom, keep_mode: boolean, keep_owner: boolean, keep_times: boolean, keep_links: boolean, plain_mode: boolean, force: boolean, verbose: boolean, clobber: atom, update: atom, how: atom, backup: atom, suffix: string, into: string, exact: boolean, one_fs: boolean, parents: boolean, remove: boolean, strip: boolean, attr_only: boolean, contents: boolean, sparse: atom, keep_dir_links: boolean, many: boolean, umask: int64, user: int64 }, j: { src: string, dst: string, named: boolean, parent: int64, top_src: string, top_dst: string }, s: { ok: boolean, code: string, why: string, kind: atom, mode: int64, size: int64, dev: int64, ino: int64, links: int64, uid: int64, gid: int64, atime: int64, mtime: int64, rdev: int64, blocks: int64 }, d: { ok: boolean, code: string, why: string, kind: atom, mode: int64, size: int64, dev: int64, ino: int64, links: int64, uid: int64, gid: int64, atime: int64, mtime: int64, rdev: int64, blocks: int64 }, st: { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } }) -> string {
+    case d.kind == :folder of {
+        true -> case s.kind == :folder of {
+            true -> "";
+            false -> concat("cannot overwrite directory ", concat(cp_text@quoted(j.dst), " with non-directory"))
+        };
+        false -> case s.kind == :folder of {
+            true -> cp_text@join3(cp_text@join3("cannot overwrite non-directory ", cp_text@quoted(j.dst), " with directory "), cp_text@quoted(j.src), "");
+            false -> case o.many and j.named and not (marked(st.made, d.dev, d.ino) == "") of {
+                true -> cp_text@join3(cp_text@join3("will not overwrite just-created ", cp_text@quoted(j.dst), " with "), cp_text@quoted(j.src), "");
+                false -> ""
+            }
+        }
+    }
+}
+
+// The highest N of the backups "<name>.~N~" among names, or 0.
+fn highest(names: List[string, mem(normal)], name: string, top: int64) -> int64 {
+    case names of {
+        []: List[string, mem(normal)] -> top;
+        [h: string, t: List[string, mem(normal)]] -> {
+            head: string <- concat(name, ".~");
+            n: int64 <- case starts_with(h, head) and ends_with(h, "~") and length_bytes(h) > length_bytes(head) + 1 of {
+                true -> cp_text@number(h, length_bytes(head));
+                false -> 0
+            };
+            highest(t, name, case n > top of { true -> n; false -> top })
+        }
+    }
+}
+
+fn backup_name(o: { recursive: boolean, follow: atom, keep_mode: boolean, keep_owner: boolean, keep_times: boolean, keep_links: boolean, plain_mode: boolean, force: boolean, verbose: boolean, clobber: atom, update: atom, how: atom, backup: atom, suffix: string, into: string, exact: boolean, one_fs: boolean, parents: boolean, remove: boolean, strip: boolean, attr_only: boolean, contents: boolean, sparse: atom, keep_dir_links: boolean, many: boolean, umask: int64, user: int64 }, dst: string) -> string {
+    n: int64 <- case o.backup == :simple of {
+        true -> 0;
+        false -> {
+            r: string <- cp_sys@listing(cp_text@folder(dst));
+            case cp_sys@ok(r) of { true -> highest(cp_text@names(r), cp_text@base(dst), 0); false -> 0 }
+        }
+    };
+    case o.backup == :numbered or (o.backup == :existing and n > 0) of {
+        true -> cp_text@join3(concat(dst, ".~"), cp_text@decimal(n + 1), "~");
+        false -> concat(dst, o.suffix)
+    }
+}
+
+// Moves dst out of the way, to its backup, and copies.
+fn back_up(o: { recursive: boolean, follow: atom, keep_mode: boolean, keep_owner: boolean, keep_times: boolean, keep_links: boolean, plain_mode: boolean, force: boolean, verbose: boolean, clobber: atom, update: atom, how: atom, backup: atom, suffix: string, into: string, exact: boolean, one_fs: boolean, parents: boolean, remove: boolean, strip: boolean, attr_only: boolean, contents: boolean, sparse: atom, keep_dir_links: boolean, many: boolean, umask: int64, user: int64 }, j: { src: string, dst: string, named: boolean, parent: int64, top_src: string, top_dst: string }, s: { ok: boolean, code: string, why: string, kind: atom, mode: int64, size: int64, dev: int64, ino: int64, links: int64, uid: int64, gid: int64, atime: int64, mtime: int64, rdev: int64, blocks: int64 }, st: { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } }) -> { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } } {
+    name: string <- backup_name(o, j.dst);
+    case cp_same@same(cp_sys@info(name, false), s) of {
+        true -> problem(st, cp_text@join3(cp_text@join3("backing up ", cp_text@quoted(j.dst), " might destroy source;  "), cp_text@quoted(j.src), " not copied"));
+        false -> {
+            r: string <- cp_sys@change2(:rename, 0, j.dst, name);
+            case cp_sys@ok(r) of {
+                true -> place(o, j, s, true, name, st);
+                false -> trouble(st, "cannot backup", j.dst, r)
+            }
+        }
+    }
+}
+
+// dst is there already, as d.
+fn replace(o: { recursive: boolean, follow: atom, keep_mode: boolean, keep_owner: boolean, keep_times: boolean, keep_links: boolean, plain_mode: boolean, force: boolean, verbose: boolean, clobber: atom, update: atom, how: atom, backup: atom, suffix: string, into: string, exact: boolean, one_fs: boolean, parents: boolean, remove: boolean, strip: boolean, attr_only: boolean, contents: boolean, sparse: atom, keep_dir_links: boolean, many: boolean, umask: int64, user: int64 }, j: { src: string, dst: string, named: boolean, parent: int64, top_src: string, top_dst: string }, s: { ok: boolean, code: string, why: string, kind: atom, mode: int64, size: int64, dev: int64, ino: int64, links: int64, uid: int64, gid: int64, atime: int64, mtime: int64, rdev: int64, blocks: int64 }, d: { ok: boolean, code: string, why: string, kind: atom, mode: int64, size: int64, dev: int64, ino: int64, links: int64, uid: int64, gid: int64, atime: int64, mtime: int64, rdev: int64, blocks: int64 }, st: { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } }) -> { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } } {
+    wrong: string <- clash(o, j, s, d, st);
+    case wrong == "" of {
+        false -> problem(st, wrong);
+        true -> case d.kind == :folder of {
+            true -> place(o, j, s, false, "", st);
+            false -> case o.backup == :none of {
+                false -> back_up(o, j, s, st);
+                true -> case o.remove or (o.keep_links and d.links > 1) or (o.follow == :never and not (s.kind == :file)) of {
+                    false -> place(o, j, s, false, "", st);
+                    true -> {
+                        r: string <- remove_file(j.dst);
+                        case cp_sys@ok(r) of {
+                            false -> trouble(st, "cannot remove", j.dst, r);
+                            true -> {
+                                _: atom <- copied(o, concat("removed ", cp_text@quoted(j.dst)), "");
+                                place(o, j, s, true, "", st)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Whether to look at dst itself, when it is a symbolic link, and not at what it leads to.
+fn unfollowed(o: { recursive: boolean, follow: atom, keep_mode: boolean, keep_owner: boolean, keep_times: boolean, keep_links: boolean, plain_mode: boolean, force: boolean, verbose: boolean, clobber: atom, update: atom, how: atom, backup: atom, suffix: string, into: string, exact: boolean, one_fs: boolean, parents: boolean, remove: boolean, strip: boolean, attr_only: boolean, contents: boolean, sparse: atom, keep_dir_links: boolean, many: boolean, umask: int64, user: int64 }, s: { ok: boolean, code: string, why: string, kind: atom, mode: int64, size: int64, dev: int64, ino: int64, links: int64, uid: int64, gid: int64, atime: int64, mtime: int64, rdev: int64, blocks: int64 }) -> boolean {
+    special: boolean <- case s.kind of {
+        :file -> false;
+        :folder -> not o.keep_dir_links;
+        :link -> true;
+        _: atom -> o.recursive and not o.contents
+    };
+    special or not (o.how == :copy) or not (o.backup == :none) or o.remove
+}
+
+fn onto(o: { recursive: boolean, follow: atom, keep_mode: boolean, keep_owner: boolean, keep_times: boolean, keep_links: boolean, plain_mode: boolean, force: boolean, verbose: boolean, clobber: atom, update: atom, how: atom, backup: atom, suffix: string, into: string, exact: boolean, one_fs: boolean, parents: boolean, remove: boolean, strip: boolean, attr_only: boolean, contents: boolean, sparse: atom, keep_dir_links: boolean, many: boolean, umask: int64, user: int64 }, j: { src: string, dst: string, named: boolean, parent: int64, top_src: string, top_dst: string }, s: { ok: boolean, code: string, why: string, kind: atom, mode: int64, size: int64, dev: int64, ino: int64, links: int64, uid: int64, gid: int64, atime: int64, mtime: int64, rdev: int64, blocks: int64 }, st: { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } }) -> { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } } {
+    d: { ok: boolean, code: string, why: string, kind: atom, mode: int64, size: int64, dev: int64, ino: int64, links: int64, uid: int64, gid: int64, atime: int64, mtime: int64, rdev: int64, blocks: int64 } <- cp_sys@info(j.dst, not unfollowed(o, s));
+    case d.ok of {
+        false -> case d.code == "ENOENT" of {
+            true -> place(o, j, s, true, "", st);
+            false -> problem(st, cp_text@join3(concat("cannot stat ", cp_text@quoted(j.dst)), ": ", d.why))
+        };
+        true -> case cp_same@verdict(o, j.src, j.dst, s, d) of {
+            :bad -> problem(st, cp_text@join3(cp_text@join3(cp_text@quoted(j.src), " and ", cp_text@quoted(j.dst)), " are the same file", ""));
+            :already -> st;
+            _: atom -> case decision(o, j, s, d) of {
+                :go -> replace(o, j, s, d, st);
+                :skip -> st;
+                _: atom -> { status: 1, links: st.links, made: st.made, named: st.named, first: st.first }
+            }
+        }
+    }
+}
+
+fn includes(xs: List[string, mem(normal)], s: string) -> boolean {
+    case xs of {
+        []: List[string, mem(normal)] -> false;
+        [h: string, t: List[string, mem(normal)]] -> h == s or includes(t, s)
+    }
+}
+
+// Copies j.src to j.dst.
+fn copy(o: { recursive: boolean, follow: atom, keep_mode: boolean, keep_owner: boolean, keep_times: boolean, keep_links: boolean, plain_mode: boolean, force: boolean, verbose: boolean, clobber: atom, update: atom, how: atom, backup: atom, suffix: string, into: string, exact: boolean, one_fs: boolean, parents: boolean, remove: boolean, strip: boolean, attr_only: boolean, contents: boolean, sparse: atom, keep_dir_links: boolean, many: boolean, umask: int64, user: int64 }, j: { src: string, dst: string, named: boolean, parent: int64, top_src: string, top_dst: string }, st: { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } }) -> { status: int64, links: List[{ dev: int64, ino: int64, path: string }, mem(normal)], made: List[{ dev: int64, ino: int64, path: string }, mem(normal)], named: List[string, mem(normal)], first: { dev: int64, ino: int64, path: string } } {
+    s: { ok: boolean, code: string, why: string, kind: atom, mode: int64, size: int64, dev: int64, ino: int64, links: int64, uid: int64, gid: int64, atime: int64, mtime: int64, rdev: int64, blocks: int64 } <- cp_sys@info(j.src, o.follow == :always or (o.follow == :named and j.named));
+    case s.ok of {
+        false -> problem(st, cp_text@join3(concat("cannot stat ", cp_text@quoted(j.src)), ": ", s.why));
+        true -> case s.kind == :folder and not o.recursive of {
+            true -> problem(st, concat("-r not specified; omitting directory ", cp_text@quoted(j.src)));
+            false -> case j.named of {
+                false -> onto(o, j, s, st);
+                true -> case o.many and o.backup == :none and includes(st.named, j.src) of {
+                    true -> {
+                        _: atom <- warn(concat(cp_text@join3("warning: source ", case s.kind of { :folder -> "directory "; _: atom -> "file " }, cp_text@quoted(j.src)), " specified more than once"));
+                        st
+                    };
+                    false -> onto(o, j, s, with_named(st, j.src))
+                }
+            }
+        }
+    }
+}

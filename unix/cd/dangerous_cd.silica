@@ -1,0 +1,439 @@
+// cd: find the folder that cd should go to, in Silica.
+//
+//   silica run unix/cd -- [-L | -P [-e]] [directory]
+//
+// A program cannot change the current folder of the shell that started it, so this one goes to
+// the folder itself, which proves that it can be done, and prints its path. The shell function
+// in cd.sh then moves the shell there; see README.md. This is bash's cd, step for step.
+//
+// Silica cannot read the environment or change folder, so the workers of two extensions ask the
+// operating system: extension-process ($PWD and the like, chdir, getcwd) and extension-path (what
+// a path leads to). The mover actor below casts one of them one request at a time, and goes on
+// when the answer comes back, as (:process_reply, raw) or (:path_reply, raw). It never has two
+// requests out, so a chdir, which moves both workers, has happened before the next. Its phases:
+//
+//   :pwd, :pwd_folder, :here, :cwd   the current folder: $PWD if that is right, else getcwd's
+//   :home, :oldpwd               the directory for no operand, and for "-"
+//   :cdpath, :cdpath_home        the places to look for a relative one
+//   :check, :chdir, :verbatim    go to the first of those that works
+//   :landed                      ask where that is, when it cannot be told from the path
+//
+// Exit status: 0, 1 when it failed, or 2 when an option was wrong.
+module dangerous_cd;
+
+use path_fs;
+use dangerous_path_fs;
+use process;
+use dangerous_process;
+use cd_options;
+use cd_path;
+
+// ---- output ---------------------------------------------------------------------------------
+
+fn say(s: string) -> atom {
+    sequence proc[device_io]
+        o: atom <- println(s)
+    produces
+        pure o
+    end
+}
+
+fn say_part(s: string) -> atom {
+    sequence proc[device_io]
+        o: atom <- print(s)
+    produces
+        pure o
+    end
+}
+
+fn warn(s: string) -> atom {
+    sequence proc[device_io]
+        o: atom <- println_stderr(s)
+    produces
+        pure o
+    end
+}
+
+fn complain(s: string) -> atom {
+    warn(concat("cd: ", s))
+}
+
+// The folder, on a line of its own; or for cd.sh, a letter (p when the shell should print it,
+// as for "cd -", else q), the path, and an x, so that a newline at the path's end is not lost.
+fn announce(o: { shell: boolean, physical: boolean, strict: boolean, named: boolean, dir: string }, path: string, show: boolean) -> atom {
+    case o.shell of {
+        false -> say(path);
+        true -> say_part(concat(concat(case show of { true -> "p"; false -> "q" }, path), "x"))
+    }
+}
+
+// ---- the mover ------------------------------------------------------------------------------
+//
+// Its state:
+//   o      the options          phase  what it waits for
+//   base   the current folder (while in :here, the identity of $PWD)
+//  held   a value kept for the next phase: $PWD, $CDPATH, or why
+//                                      a chdir failed
+//   tries  the places left to try, the current one first
+//   now    the current one's canonical path, and the checks of it left (cd_path@canonical)
+//   sure   whether now.path is where a chdir leads
+//   outcome  the actor that main asks for the exit status
+
+fn set(st: { o: { shell: boolean, physical: boolean, strict: boolean, named: boolean, dir: string }, phase: atom, base: string, held: string, tries: List[{ path: string, show: boolean }, mem(normal)], now: { path: string, checks: List[string, mem(normal)] }, sure: boolean, outcome: actor_ref }, phase: atom, base: string, held: string) -> { o: { shell: boolean, physical: boolean, strict: boolean, named: boolean, dir: string }, phase: atom, base: string, held: string, tries: List[{ path: string, show: boolean }, mem(normal)], now: { path: string, checks: List[string, mem(normal)] }, sure: boolean, outcome: actor_ref } {
+    { o: st.o, phase: phase, base: base, held: held, tries: st.tries, now: st.now, sure: st.sure, outcome: st.outcome }
+}
+
+// Asks the worker that op belongs to.
+fn ask(op: atom, me: actor_ref, text: string) -> boolean {
+    case op of {
+        :stat_follow -> path_fs@request(op, me, 0, text);
+        _: atom -> process@request(op, me, 0, text)
+    }
+}
+
+// Asks, and waits for the answer in phase.
+fn go(st: { o: { shell: boolean, physical: boolean, strict: boolean, named: boolean, dir: string }, phase: atom, base: string, held: string, tries: List[{ path: string, show: boolean }, mem(normal)], now: { path: string, checks: List[string, mem(normal)] }, sure: boolean, outcome: actor_ref }, me: actor_ref, phase: atom, op: atom, text: string) -> { o: { shell: boolean, physical: boolean, strict: boolean, named: boolean, dir: string }, phase: atom, base: string, held: string, tries: List[{ path: string, show: boolean }, mem(normal)], now: { path: string, checks: List[string, mem(normal)] }, sure: boolean, outcome: actor_ref } {
+    _: boolean <- ask(op, me, text);
+    set(st, phase, st.base, st.held)
+}
+
+// Records the exit status, which main is waiting for.
+fn settle(outcome: actor_ref, status: int64) -> int64 {
+    sequence proc[concurrency]
+        r: int64 <- call(outcome, status impl ActorMessage {})
+    produces
+        pure r
+    end
+}
+
+fn finish(st: { o: { shell: boolean, physical: boolean, strict: boolean, named: boolean, dir: string }, phase: atom, base: string, held: string, tries: List[{ path: string, show: boolean }, mem(normal)], now: { path: string, checks: List[string, mem(normal)] }, sure: boolean, outcome: actor_ref }, status: int64) -> { o: { shell: boolean, physical: boolean, strict: boolean, named: boolean, dir: string }, phase: atom, base: string, held: string, tries: List[{ path: string, show: boolean }, mem(normal)], now: { path: string, checks: List[string, mem(normal)] }, sure: boolean, outcome: actor_ref } {
+    _: int64 <- settle(st.outcome, status);
+    set(st, :done, st.base, st.held)
+}
+
+fn fail(st: { o: { shell: boolean, physical: boolean, strict: boolean, named: boolean, dir: string }, phase: atom, base: string, held: string, tries: List[{ path: string, show: boolean }, mem(normal)], now: { path: string, checks: List[string, mem(normal)] }, sure: boolean, outcome: actor_ref }, why: string) -> { o: { shell: boolean, physical: boolean, strict: boolean, named: boolean, dir: string }, phase: atom, base: string, held: string, tries: List[{ path: string, show: boolean }, mem(normal)], now: { path: string, checks: List[string, mem(normal)] }, sure: boolean, outcome: actor_ref } {
+    _: atom <- complain(why);
+    finish(st, 1)
+}
+
+fn first_path(xs: List[{ path: string, show: boolean }, mem(normal)]) -> string {
+    case xs of {
+        []: List[{ path: string, show: boolean }, mem(normal)] -> "";
+        [h: { path: string, show: boolean }, _t: List[{ path: string, show: boolean }, mem(normal)]] -> h.path
+    }
+}
+
+fn first_show(xs: List[{ path: string, show: boolean }, mem(normal)]) -> boolean {
+    case xs of {
+        []: List[{ path: string, show: boolean }, mem(normal)] -> false;
+        [h: { path: string, show: boolean }, _t: List[{ path: string, show: boolean }, mem(normal)]] -> h.show
+    }
+}
+
+fn others(xs: List[{ path: string, show: boolean }, mem(normal)]) -> List[{ path: string, show: boolean }, mem(normal)] {
+    case xs of {
+        []: List[{ path: string, show: boolean }, mem(normal)] -> xs;
+        [_h: { path: string, show: boolean }, t: List[{ path: string, show: boolean }, mem(normal)]] -> t
+    }
+}
+
+fn count(xs: List[{ path: string, show: boolean }, mem(normal)]) -> int64 {
+    case xs of {
+        []: List[{ path: string, show: boolean }, mem(normal)] -> 0;
+        [_h: { path: string, show: boolean }, t: List[{ path: string, show: boolean }, mem(normal)]] -> 1 + count(t)
+    }
+}
+
+fn arrive(st: { o: { shell: boolean, physical: boolean, strict: boolean, named: boolean, dir: string }, phase: atom, base: string, held: string, tries: List[{ path: string, show: boolean }, mem(normal)], now: { path: string, checks: List[string, mem(normal)] }, sure: boolean, outcome: actor_ref }, path: string, status: int64) -> { o: { shell: boolean, physical: boolean, strict: boolean, named: boolean, dir: string }, phase: atom, base: string, held: string, tries: List[{ path: string, show: boolean }, mem(normal)], now: { path: string, checks: List[string, mem(normal)] }, sure: boolean, outcome: actor_ref } {
+    _: atom <- announce(st.o, path, first_show(st.tries));
+    finish(st, status)
+}
+
+// ---- trying a place -------------------------------------------------------------------------
+
+fn no_strings() -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        xs: List[string, mem(normal)] <- empty[string, mem(normal)]()
+    produces
+        pure xs
+    end
+}
+
+// Makes the checks left, then goes to the canonical path.
+fn check(st: { o: { shell: boolean, physical: boolean, strict: boolean, named: boolean, dir: string }, phase: atom, base: string, held: string, tries: List[{ path: string, show: boolean }, mem(normal)], now: { path: string, checks: List[string, mem(normal)] }, sure: boolean, outcome: actor_ref }, me: actor_ref) -> { o: { shell: boolean, physical: boolean, strict: boolean, named: boolean, dir: string }, phase: atom, base: string, held: string, tries: List[{ path: string, show: boolean }, mem(normal)], now: { path: string, checks: List[string, mem(normal)] }, sure: boolean, outcome: actor_ref } {
+    case st.now.checks of {
+        []: List[string, mem(normal)] -> go(st, me, :chdir, :chdir, st.now.path);
+        [h: string, _t: List[string, mem(normal)]] -> go(st, me, :check, :stat_follow, h)
+    }
+}
+
+// Starts on the first of tries.
+fn try_first(st: { o: { shell: boolean, physical: boolean, strict: boolean, named: boolean, dir: string }, phase: atom, base: string, held: string, tries: List[{ path: string, show: boolean }, mem(normal)], now: { path: string, checks: List[string, mem(normal)] }, sure: boolean, outcome: actor_ref }, me: actor_ref, tries: List[{ path: string, show: boolean }, mem(normal)]) -> { o: { shell: boolean, physical: boolean, strict: boolean, named: boolean, dir: string }, phase: atom, base: string, held: string, tries: List[{ path: string, show: boolean }, mem(normal)], now: { path: string, checks: List[string, mem(normal)] }, sure: boolean, outcome: actor_ref } {
+    whole: string <- cd_path@absolute(first_path(tries), st.base);
+    case st.o.physical of {
+        true -> {
+            ready: { o: { shell: boolean, physical: boolean, strict: boolean, named: boolean, dir: string }, phase: atom, base: string, held: string, tries: List[{ path: string, show: boolean }, mem(normal)], now: { path: string, checks: List[string, mem(normal)] }, sure: boolean, outcome: actor_ref } <- { o: st.o, phase: st.phase, base: st.base, held: "", tries: tries, now: { path: whole, checks: no_strings() }, sure: false, outcome: st.outcome };
+            go(ready, me, :verbatim, :chdir, first_path(tries))
+        };
+        false -> check({ o: st.o, phase: st.phase, base: st.base, held: "", tries: tries, now: cd_path@canonical(whole), sure: true, outcome: st.outcome }, me)
+    }
+}
+
+fn on_check(ok: boolean, st: { o: { shell: boolean, physical: boolean, strict: boolean, named: boolean, dir: string }, phase: atom, base: string, held: string, tries: List[{ path: string, show: boolean }, mem(normal)], now: { path: string, checks: List[string, mem(normal)] }, sure: boolean, outcome: actor_ref }, me: actor_ref) -> { o: { shell: boolean, physical: boolean, strict: boolean, named: boolean, dir: string }, phase: atom, base: string, held: string, tries: List[{ path: string, show: boolean }, mem(normal)], now: { path: string, checks: List[string, mem(normal)] }, sure: boolean, outcome: actor_ref } {
+    case ok of {
+        true -> case st.now.checks of {
+            []: List[string, mem(normal)] -> check(st, me);
+            [_h: string, t: List[string, mem(normal)]] -> check({ o: st.o, phase: st.phase, base: st.base, held: st.held, tries: st.tries, now: { path: st.now.path, checks: t }, sure: st.sure, outcome: st.outcome }, me)
+        };
+        // The path cannot be made canonical: let the system make sense of it.
+        false -> check({ o: st.o, phase: st.phase, base: st.base, held: st.held, tries: st.tries, now: { path: cd_path@absolute(first_path(st.tries), st.base), checks: no_strings() }, sure: false, outcome: st.outcome }, me)
+    }
+}
+
+fn on_chdir(ok: boolean, why: string, st: { o: { shell: boolean, physical: boolean, strict: boolean, named: boolean, dir: string }, phase: atom, base: string, held: string, tries: List[{ path: string, show: boolean }, mem(normal)], now: { path: string, checks: List[string, mem(normal)] }, sure: boolean, outcome: actor_ref }, me: actor_ref) -> { o: { shell: boolean, physical: boolean, strict: boolean, named: boolean, dir: string }, phase: atom, base: string, held: string, tries: List[{ path: string, show: boolean }, mem(normal)], now: { path: string, checks: List[string, mem(normal)] }, sure: boolean, outcome: actor_ref } {
+    case ok of {
+        true -> case st.sure of {
+            true -> arrive(st, st.now.path, 0);
+            false -> go(st, me, :landed, :cwd, "")
+        };
+        false -> go(set(st, st.phase, st.base, why), me, :verbatim, :chdir, first_path(st.tries))
+    }
+}
+
+fn on_verbatim(ok: boolean, why: string, st: { o: { shell: boolean, physical: boolean, strict: boolean, named: boolean, dir: string }, phase: atom, base: string, held: string, tries: List[{ path: string, show: boolean }, mem(normal)], now: { path: string, checks: List[string, mem(normal)] }, sure: boolean, outcome: actor_ref }, me: actor_ref) -> { o: { shell: boolean, physical: boolean, strict: boolean, named: boolean, dir: string }, phase: atom, base: string, held: string, tries: List[{ path: string, show: boolean }, mem(normal)], now: { path: string, checks: List[string, mem(normal)] }, sure: boolean, outcome: actor_ref } {
+    case ok of {
+        true -> go(st, me, :landed, :cwd, "");
+        false -> case count(st.tries) > 1 of {
+            true -> try_first(st, me, others(st.tries));
+            // The first chdir's reason, when there was one before this.
+            false -> fail(st, concat(concat(first_path(st.tries), ": "), case st.held == "" of { true -> why; false -> st.held }))
+        }
+    }
+}
+
+fn on_landed(ok: boolean, text: string, st: { o: { shell: boolean, physical: boolean, strict: boolean, named: boolean, dir: string }, phase: atom, base: string, held: string, tries: List[{ path: string, show: boolean }, mem(normal)], now: { path: string, checks: List[string, mem(normal)] }, sure: boolean, outcome: actor_ref }) -> { o: { shell: boolean, physical: boolean, strict: boolean, named: boolean, dir: string }, phase: atom, base: string, held: string, tries: List[{ path: string, show: boolean }, mem(normal)], now: { path: string, checks: List[string, mem(normal)] }, sure: boolean, outcome: actor_ref } {
+    case ok of {
+        true -> arrive(st, text, 0);
+        false -> arrive(st, st.now.path, case st.o.strict of { true -> 1; false -> 0 })
+    }
+}
+
+// ---- the directory --------------------------------------------------------------------------
+
+// The current folder is base: now, which directory?
+fn directory(st: { o: { shell: boolean, physical: boolean, strict: boolean, named: boolean, dir: string }, phase: atom, base: string, held: string, tries: List[{ path: string, show: boolean }, mem(normal)], now: { path: string, checks: List[string, mem(normal)] }, sure: boolean, outcome: actor_ref }, me: actor_ref, base: string) -> { o: { shell: boolean, physical: boolean, strict: boolean, named: boolean, dir: string }, phase: atom, base: string, held: string, tries: List[{ path: string, show: boolean }, mem(normal)], now: { path: string, checks: List[string, mem(normal)] }, sure: boolean, outcome: actor_ref } {
+    here: { o: { shell: boolean, physical: boolean, strict: boolean, named: boolean, dir: string }, phase: atom, base: string, held: string, tries: List[{ path: string, show: boolean }, mem(normal)], now: { path: string, checks: List[string, mem(normal)] }, sure: boolean, outcome: actor_ref } <- set(st, st.phase, base, "");
+    case st.o.named of {
+        false -> go(here, me, :home, :env, "HOME");
+        true -> case st.o.dir == "-" of {
+            true -> go(here, me, :oldpwd, :env, "OLDPWD");
+            false -> case cd_path@rooted(st.o.dir) of {
+                true -> try_first(here, me, cd_path@only(st.o.dir, false));
+                false -> go(here, me, :cdpath, :env, "CDPATH")
+            }
+        }
+    }
+}
+
+fn on_pwd(text: string, st: { o: { shell: boolean, physical: boolean, strict: boolean, named: boolean, dir: string }, phase: atom, base: string, held: string, tries: List[{ path: string, show: boolean }, mem(normal)], now: { path: string, checks: List[string, mem(normal)] }, sure: boolean, outcome: actor_ref }, me: actor_ref) -> { o: { shell: boolean, physical: boolean, strict: boolean, named: boolean, dir: string }, phase: atom, base: string, held: string, tries: List[{ path: string, show: boolean }, mem(normal)], now: { path: string, checks: List[string, mem(normal)] }, sure: boolean, outcome: actor_ref } {
+    case starts_with(text, "/") of {
+        true -> go(set(st, st.phase, "", text), me, :pwd_folder, :stat_follow, text);
+        false -> go(st, me, :cwd, :cwd, "")
+    }
+}
+
+// Goes to the directory in a variable, which was (or not) set.
+fn on_variable(ok: boolean, text: string, st: { o: { shell: boolean, physical: boolean, strict: boolean, named: boolean, dir: string }, phase: atom, base: string, held: string, tries: List[{ path: string, show: boolean }, mem(normal)], now: { path: string, checks: List[string, mem(normal)] }, sure: boolean, outcome: actor_ref }, me: actor_ref) -> { o: { shell: boolean, physical: boolean, strict: boolean, named: boolean, dir: string }, phase: atom, base: string, held: string, tries: List[{ path: string, show: boolean }, mem(normal)], now: { path: string, checks: List[string, mem(normal)] }, sure: boolean, outcome: actor_ref } {
+    back: boolean <- st.phase == :oldpwd;
+    case ok of {
+        true -> try_first(st, me, cd_path@only(text, back));
+        false -> fail(st, case back of { true -> "OLDPWD not set"; false -> "HOME not set" })
+    }
+}
+
+fn on_cdpath(text: string, st: { o: { shell: boolean, physical: boolean, strict: boolean, named: boolean, dir: string }, phase: atom, base: string, held: string, tries: List[{ path: string, show: boolean }, mem(normal)], now: { path: string, checks: List[string, mem(normal)] }, sure: boolean, outcome: actor_ref }, me: actor_ref) -> { o: { shell: boolean, physical: boolean, strict: boolean, named: boolean, dir: string }, phase: atom, base: string, held: string, tries: List[{ path: string, show: boolean }, mem(normal)], now: { path: string, checks: List[string, mem(normal)] }, sure: boolean, outcome: actor_ref } {
+    case text == "" of {
+        true -> try_first(st, me, cd_path@only(st.o.dir, false));
+        false -> go(set(st, st.phase, st.base, text), me, :cdpath_home, :env, "HOME")
+    }
+}
+
+// One answer: whether it is yes, and its text, which is a value, a folder's identity, or why
+// something failed.
+fn step(ok: boolean, text: string, st: { o: { shell: boolean, physical: boolean, strict: boolean, named: boolean, dir: string }, phase: atom, base: string, held: string, tries: List[{ path: string, show: boolean }, mem(normal)], now: { path: string, checks: List[string, mem(normal)] }, sure: boolean, outcome: actor_ref }, me: actor_ref) -> { o: { shell: boolean, physical: boolean, strict: boolean, named: boolean, dir: string }, phase: atom, base: string, held: string, tries: List[{ path: string, show: boolean }, mem(normal)], now: { path: string, checks: List[string, mem(normal)] }, sure: boolean, outcome: actor_ref } {
+    case st.phase of {
+        :pwd -> on_pwd(text, st, me);
+        :pwd_folder -> case ok of {
+            true -> go(set(st, st.phase, text, st.held), me, :here, :stat_follow, ".");
+            false -> go(st, me, :cwd, :cwd, "")
+        };
+        :here -> case ok and text == st.base of {
+            true -> directory(st, me, st.held);
+            false -> go(st, me, :cwd, :cwd, "")
+        };
+        // In a folder that has been removed there is no telling but by $PWD.
+        :cwd -> directory(st, me, case ok of { true -> text; false -> st.held });
+        :home -> on_variable(ok, text, st, me);
+        :oldpwd -> on_variable(ok, text, st, me);
+        :cdpath -> on_cdpath(text, st, me);
+        :cdpath_home -> try_first(st, me, cd_path@tries(st.o.dir, st.held, text));
+        :check -> on_check(ok, st, me);
+        :chdir -> on_chdir(ok, text, st, me);
+        :verbatim -> on_verbatim(ok, text, st, me);
+        :landed -> on_landed(ok, text, st);
+        _: atom -> st
+    }
+}
+
+fn on_process(raw: string, st: { o: { shell: boolean, physical: boolean, strict: boolean, named: boolean, dir: string }, phase: atom, base: string, held: string, tries: List[{ path: string, show: boolean }, mem(normal)], now: { path: string, checks: List[string, mem(normal)] }, sure: boolean, outcome: actor_ref }, me: actor_ref) -> { o: { shell: boolean, physical: boolean, strict: boolean, named: boolean, dir: string }, phase: atom, base: string, held: string, tries: List[{ path: string, show: boolean }, mem(normal)], now: { path: string, checks: List[string, mem(normal)] }, sure: boolean, outcome: actor_ref } {
+    r: { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string } <- process@decode(raw);
+    case r.ok of {
+        false -> step(false, r.error_text, st, me);
+        true -> case r.op of {
+            :env -> {
+                v: { found: boolean, value: string } <- process@var(r.body, 0);
+                step(v.found, v.value, st, me)
+            };
+            :cwd -> step(true, process@text(r.body), st, me);
+            _: atom -> step(true, "", st, me)
+        }
+    }
+}
+
+// In :check it is yes only when the path leads to a folder.
+fn on_path(raw: string, st: { o: { shell: boolean, physical: boolean, strict: boolean, named: boolean, dir: string }, phase: atom, base: string, held: string, tries: List[{ path: string, show: boolean }, mem(normal)], now: { path: string, checks: List[string, mem(normal)] }, sure: boolean, outcome: actor_ref }, me: actor_ref) -> { o: { shell: boolean, physical: boolean, strict: boolean, named: boolean, dir: string }, phase: atom, base: string, held: string, tries: List[{ path: string, show: boolean }, mem(normal)], now: { path: string, checks: List[string, mem(normal)] }, sure: boolean, outcome: actor_ref } {
+    r: { id: int64, op: atom, ok: boolean, error_code: int64, error_text: string, value: int64, body: string } <- path_fs@decode(raw);
+    case r.ok of {
+        false -> step(false, r.error_text, st, me);
+        true -> {
+            s: { name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, dev: int64, ino: int64, identity: string, rdev: int64, modified_ns: int64, accessed_ns: int64, changed_ns: int64, blocks: int64, error: string } <- path_fs@stat(r.body);
+            step(st.phase != :check or s.kind == :dir, s.identity, st, me)
+        }
+    }
+}
+
+fn on_reply(process: boolean, rc: (:ok, string) | (:rejected, atom), st: { o: { shell: boolean, physical: boolean, strict: boolean, named: boolean, dir: string }, phase: atom, base: string, held: string, tries: List[{ path: string, show: boolean }, mem(normal)], now: { path: string, checks: List[string, mem(normal)] }, sure: boolean, outcome: actor_ref }, me: actor_ref) -> { o: { shell: boolean, physical: boolean, strict: boolean, named: boolean, dir: string }, phase: atom, base: string, held: string, tries: List[{ path: string, show: boolean }, mem(normal)], now: { path: string, checks: List[string, mem(normal)] }, sure: boolean, outcome: actor_ref } {
+    case rc of {
+        (:ok, text: string) -> case process of {
+            true -> on_process(text, st, me);
+            false -> on_path(text, st, me)
+        };
+        (:rejected, _why: atom) -> fail(st, "answer too large")
+    }
+}
+
+// The answer's bytes come from C, so they are external-danger-touched: they are re-created
+// here, in the handler that receives them, before anything reads them.
+fn mover(msg: (:process_reply, string) | (:path_reply, string), st: { o: { shell: boolean, physical: boolean, strict: boolean, named: boolean, dir: string }, phase: atom, base: string, held: string, tries: List[{ path: string, show: boolean }, mem(normal)], now: { path: string, checks: List[string, mem(normal)] }, sure: boolean, outcome: actor_ref }) -> (:no_reply, { o: { shell: boolean, physical: boolean, strict: boolean, named: boolean, dir: string }, phase: atom, base: string, held: string, tries: List[{ path: string, show: boolean }, mem(normal)], now: { path: string, checks: List[string, mem(normal)] }, sure: boolean, outcome: actor_ref }) {
+    case msg of {
+        (:process_reply, raw: string) -> {
+            sequence proc[transport, concurrency]
+                me: actor_ref <- self();
+                rc: (:ok, string) | (:rejected, atom) <- recreate(raw, { max_bytes: 4194304 });
+                after: { o: { shell: boolean, physical: boolean, strict: boolean, named: boolean, dir: string }, phase: atom, base: string, held: string, tries: List[{ path: string, show: boolean }, mem(normal)], now: { path: string, checks: List[string, mem(normal)] }, sure: boolean, outcome: actor_ref } <- on_reply(true, rc, st, me)
+            produces
+                pure (:no_reply, after)
+            end
+        };
+        (:path_reply, raw: string) -> {
+            sequence proc[transport, concurrency]
+                me: actor_ref <- self();
+                rc: (:ok, string) | (:rejected, atom) <- recreate(raw, { max_bytes: 4194304 });
+                after: { o: { shell: boolean, physical: boolean, strict: boolean, named: boolean, dir: string }, phase: atom, base: string, held: string, tries: List[{ path: string, show: boolean }, mem(normal)], now: { path: string, checks: List[string, mem(normal)] }, sure: boolean, outcome: actor_ref } <- on_reply(false, rc, st, me)
+            produces
+                pure (:no_reply, after)
+            end
+        }
+    }
+}
+
+// ---- the end of the program -----------------------------------------------------------------
+//
+// wait_for_exit would be the usual way for main to wait, but it reads standard input, which
+// belongs to the shell. So main calls the outcome actor until the exit status is there.
+
+// Called with a status (0 or more) it keeps the first one; called with -1 it only answers.
+// The answer is the status, or -1 while there is none.
+fn outcome(msg: int64, state: int64) -> (:reply, int64, int64) {
+    now: int64 <- case state < 0 of { true -> msg; false -> state };
+    (:reply, now, now)
+}
+
+fn wait_for(out: actor_ref) -> int64 {
+    status: int64 <- settle(out, 0 - 1);
+    case status < 0 of {
+        true -> wait_for(out);
+        false -> status
+    }
+}
+
+// If an actor fails, its report goes to standard error and the program ends with status 1. The
+// reporter has to start before any other actor, so it reaches the outcome actor by its name.
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[device_io, concurrency]
+        _w: atom <- println_stderr(report);
+        _s: int64 <- call_registered(:cd_outcome, 1 impl ActorMessage {})
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// ---- main -----------------------------------------------------------------------------------
+
+fn run(o: { shell: boolean, physical: boolean, strict: boolean, named: boolean, dir: string }) -> int64 {
+    sequence proc[concurrency]
+        rep: actor_ref <- spawn(0, reporter, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _r: atom <- register_failure_reporter(rep);
+        out: actor_ref <- spawn_registered(0 - 1, outcome, :cd_outcome, stack_policy(0, :keep_high_water), state_policy(:keep_state_area));
+        _w1: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_process@worker, :dangerous_process_worker, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _w2: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_path_fs@worker, :dangerous_path_worker, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        me: actor_ref <- spawn({ o: o, phase: :pwd, base: "", held: "", tries: cd_path@only("", false), now: cd_path@canonical("/"), sure: false, outcome: out }, mover, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _a: boolean <- ask(:env, me, "PWD");
+        status: int64 <- wait_for(out)
+    produces
+        pure status
+    end
+}
+
+fn usage() -> atom {
+    warn("cd: usage: cd [-L|[-P [-e]]] [dir]")
+}
+
+fn usage_error(message: string) -> int64 {
+    _m: atom <- complain(message);
+    _u: atom <- usage();
+    2
+}
+
+// On standard error, because standard output is the folder to go to. Status 2, as in bash.
+fn help() -> int64 {
+    _a: atom <- usage();
+    _b: atom <- warn("Change the current folder to dir: by default $HOME, and for - the last one, $OLDPWD.");
+    _c: atom <- warn("A relative dir is looked for in the folders of $CDPATH first.");
+    _d: atom <- warn("  -L  follow symbolic links by name: .. undoes one (the default)");
+    _e: atom <- warn("  -P  use the physical path, without symbolic links");
+    _f: atom <- warn("  -e  with -P, status 1 if the folder cannot be told afterwards");
+    2
+}
+
+fn main() -> int64 {
+    sequence proc[device_io]
+        args: List[string, mem(normal)] <- program_args();
+        p: { opts: { shell: boolean, physical: boolean, strict: boolean, named: boolean, dir: string }, act: atom, bad: string } <- cd_options@parse(args);
+        code: int64 <- case p.act of {
+            :run -> run(p.opts);
+            :help -> help();
+            :usage -> usage_error(p.bad);
+            _: atom -> {
+                _: atom <- complain(p.bad);
+                1
+            }
+        }
+    produces
+        pure code
+    end
+}

@@ -1,0 +1,314 @@
+// chmod_options: the command line of chmod. Pure.
+//
+//   chmod [-cfvRhHLP] [--long-option ...] [--] mode file ...
+//   chmod [options] -mode file ...          such as "chmod -w file"
+//   chmod [options] --reference=rfile file ...
+//
+// Options and files may be mixed. Short options may be grouped. A long option may be shortened
+// to any prefix that fits only one. "--" ends the options.
+//
+// The options are one record (Silica has no type aliases, so its type is written out):
+//   recurse   -R        silent  -f       preserve  --preserve-root
+//   show      :no, :changes (-c) or :all (-v)
+//   walk      which links to folders -R goes into: :h (-H, operands), :l (-L, all), :p (-P, none)
+//   links     :follow (--dereference), :self (-h), or :auto: follow operands, skip links in -R
+//   moded, mode           whether a mode was written as an option, and the mode either way
+//   referred, reference   whether --reference was given, and its file
+//
+// The result's act is :run, :help, :version, or :bad with the message (after "chmod: ") in
+// bad, or :fatal, which is :bad without the hint to try --help.
+module chmod_options;
+
+export parse/1;
+
+fn at(s: string, i: int64) -> int64 {
+    sequence proc[transport]
+        b: int64 <- byte_at(s, i)
+    produces
+        pure b
+    end
+}
+
+fn slice(s: string, start: int64, stop: int64) -> string {
+    sequence proc[mem(normal), transport]
+        out: string <- byte_slice(s, start, stop)
+    produces
+        pure out
+    end
+}
+
+fn join3(a: string, b: string, c: string) -> string {
+    concat(concat(a, b), c)
+}
+
+fn no_strings() -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        xs: List[string, mem(normal)] <- empty[string, mem(normal)]()
+    produces
+        pure xs
+    end
+}
+
+fn push(s: string, xs: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        more: List[string, mem(normal)] <- prepend[string, mem(normal)](s, xs)
+    produces
+        pure more
+    end
+}
+
+fn reverse_strings(xs: List[string, mem(normal)], acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case xs of {
+        []: List[string, mem(normal)] -> acc;
+        [h: string, t: List[string, mem(normal)]] -> reverse_strings(t, push(h, acc))
+    }
+}
+
+fn count(xs: List[string, mem(normal)]) -> int64 {
+    case xs of {
+        []: List[string, mem(normal)] -> 0;
+        [_h: string, t: List[string, mem(normal)]] -> 1 + count(t)
+    }
+}
+
+fn first(xs: List[string, mem(normal)]) -> string {
+    case xs of {
+        []: List[string, mem(normal)] -> "";
+        [h: string, _t: List[string, mem(normal)]] -> h
+    }
+}
+
+fn tail(xs: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case xs of {
+        []: List[string, mem(normal)] -> xs;
+        [_h: string, t: List[string, mem(normal)]] -> t
+    }
+}
+
+fn result(o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], act: atom, bad: string) -> { opts: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], act: atom, bad: string } {
+    { opts: o, files: files, act: act, bad: bad }
+}
+
+// ---- the options ----------------------------------------------------------------------------
+
+// o with the option c; a long option without a letter of its own has a letter of ours:
+// d --dereference, N --no-preserve-root, K --preserve-root.
+fn with_flag(o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, c: int64) -> { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string } {
+    walk: atom <- case c of { 72 -> :h; 76 -> :l; 80 -> :p; _: int64 -> o.walk };
+    links: atom <- case c of { 104 -> :self; 100 -> :follow; _: int64 -> o.links };
+    show: atom <- case c of { 99 -> :changes; 118 -> :all; _: int64 -> o.show };
+    preserve: boolean <- case c of { 75 -> true; 78 -> false; _: int64 -> o.preserve };
+    {
+        recurse: o.recurse or c == 82,
+        walk: walk,
+        links: links,
+        show: show,
+        silent: o.silent or c == 102,
+        preserve: preserve,
+        moded: o.moded,
+        mode: o.mode,
+        referred: o.referred,
+        reference: o.reference
+    }
+}
+
+// o with a mode, or with one more when it has one. option says it was written as an option.
+fn with_mode(o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, mode: string, option: boolean) -> { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string } {
+    all: string <- case o.moded of { true -> join3(o.mode, ",", mode); false -> mode };
+    { recurse: o.recurse, walk: o.walk, links: o.links, show: o.show, silent: o.silent, preserve: o.preserve, moded: option, mode: all, referred: o.referred, reference: o.reference }
+}
+
+fn with_reference(o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, file: string) -> { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string } {
+    { recurse: o.recurse, walk: o.walk, links: o.links, show: o.show, silent: o.silent, preserve: o.preserve, moded: o.moded, mode: o.mode, referred: true, reference: file }
+}
+
+// ---- short options --------------------------------------------------------------------------
+
+// R c f v h H L P
+fn is_flag(c: int64) -> boolean {
+    c == 82 or c == 99 or c == 102 or c == 118 or c == 104 or c == 72 or c == 76 or c == 80
+}
+
+// r w x X s t u g o a , + = and the octal digits
+fn is_mode_byte(c: int64) -> boolean {
+    c == 114 or c == 119 or c == 120 or c == 88 or c == 115 or c == 116 or c == 117 or c == 103
+        or c == 111 or c == 97 or c == 44 or c == 43 or c == 61 or (c >= 48 and c <= 55)
+}
+
+// The letters of a group from index i; rest is the arguments after it.
+fn letters(arg: string, i: int64, rest: List[string, mem(normal)], o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)]) -> { opts: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], act: atom, bad: string } {
+    case i >= length_bytes(arg) of {
+        true -> walk(rest, o, files);
+        false -> {
+            c: int64 <- at(arg, i);
+            case is_flag(c) of {
+                true -> letters(arg, i + 1, rest, with_flag(o, c), files);
+                false -> case is_mode_byte(c) of {
+                    // The whole argument is the mode, '-' and all.
+                    true -> walk(rest, with_mode(o, arg, true), files);
+                    false -> result(o, files, :bad, join3("invalid option -- '", slice(arg, i, i + 1), "'"))
+                }
+            }
+        }
+    }
+}
+
+// ---- long options ---------------------------------------------------------------------------
+
+fn long_names() -> List[string, mem(normal)] {
+    a: List[string, mem(normal)] <- push("silent", push("verbose", push("help", push("version", no_strings()))));
+    b: List[string, mem(normal)] <- push("no-preserve-root", push("preserve-root", push("quiet", push("reference", a))));
+    push("changes", push("dereference", push("recursive", push("no-dereference", b))))
+}
+
+fn matching(name: string, names: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case names of {
+        []: List[string, mem(normal)] -> names;
+        [h: string, t: List[string, mem(normal)]] -> case starts_with(h, name) of {
+            true -> push(h, matching(name, t));
+            false -> matching(name, t)
+        }
+    }
+}
+
+// The names name is short for; only itself when it is one of them.
+fn candidates(name: string) -> List[string, mem(normal)] {
+    found: List[string, mem(normal)] <- matching(name, long_names());
+    case has_string(name, found) of {
+        true -> push(name, no_strings());
+        false -> found
+    }
+}
+
+fn has_string(s: string, xs: List[string, mem(normal)]) -> boolean {
+    case xs of {
+        []: List[string, mem(normal)] -> false;
+        [h: string, t: List[string, mem(normal)]] -> h == s or has_string(s, t)
+    }
+}
+
+fn listed(names: List[string, mem(normal)]) -> string {
+    case names of {
+        []: List[string, mem(normal)] -> "";
+        [h: string, t: List[string, mem(normal)]] -> concat(join3(" '--", h, "'"), listed(t))
+    }
+}
+
+// The index of the first '=' in s, or its length.
+fn equals_at(s: string, i: int64) -> int64 {
+    case i >= length_bytes(s) of {
+        true -> i;
+        false -> case at(s, i) == 61 of { true -> i; false -> equals_at(s, i + 1) }
+    }
+}
+
+fn long_letter(name: string) -> int64 {
+    case name of {
+        "changes" -> 99;
+        "recursive" -> 82;
+        "verbose" -> 118;
+        "quiet" -> 102;
+        "silent" -> 102;
+        "dereference" -> 100;
+        "no-dereference" -> 104;
+        "preserve-root" -> 75;
+        _: string -> 78
+    }
+}
+
+// The long option name, spelled out, without a value.
+fn long_flag(name: string, rest: List[string, mem(normal)], o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)]) -> { opts: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], act: atom, bad: string } {
+    case name of {
+        "help" -> result(o, files, :help, "");
+        "version" -> result(o, files, :version, "");
+        _: string -> walk(rest, with_flag(o, long_letter(name)), files)
+    }
+}
+
+// --reference's file is the next of args.
+fn reference_next(args: List[string, mem(normal)], o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)]) -> { opts: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], act: atom, bad: string } {
+    case count(args) of {
+        0 -> result(o, files, :bad, "option '--reference' requires an argument");
+        _: int64 -> walk(tail(args), with_reference(o, first(args)), files)
+    }
+}
+
+// valued says whether "=value" came with the option.
+fn long_option(name: string, valued: boolean, value: string, rest: List[string, mem(normal)], o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)]) -> { opts: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], act: atom, bad: string } {
+    case name == "reference" of {
+        true -> case valued of {
+            true -> walk(rest, with_reference(o, value), files);
+            false -> reference_next(rest, o, files)
+        };
+        false -> case valued of {
+            true -> result(o, files, :bad, join3("option '--", name, "' doesn't allow an argument"));
+            false -> long_flag(name, rest, o, files)
+        }
+    }
+}
+
+// The argument arg, which starts with "--" and is longer.
+fn long(arg: string, rest: List[string, mem(normal)], o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)]) -> { opts: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], act: atom, bad: string } {
+    n: int64 <- length_bytes(arg);
+    eq: int64 <- equals_at(arg, 2);
+    valued: boolean <- eq < n;
+    value: string <- case valued of { true -> slice(arg, eq + 1, n); false -> "" };
+    found: List[string, mem(normal)] <- candidates(slice(arg, 2, eq));
+    case count(found) of {
+        0 -> result(o, files, :bad, join3("unrecognized option '", arg, "'"));
+        1 -> long_option(first(found), valued, value, rest, o, files);
+        _: int64 -> result(o, files, :bad, concat(join3("option '", arg, "' is ambiguous; possibilities:"), listed(found)))
+    }
+}
+
+// ---- the command line -----------------------------------------------------------------------
+
+fn all_files(args: List[string, mem(normal)], o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)]) -> { opts: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], act: atom, bad: string } {
+    case args of {
+        []: List[string, mem(normal)] -> operands(o, reverse_strings(files, no_strings()));
+        [h: string, t: List[string, mem(normal)]] -> all_files(t, o, push(h, files))
+    }
+}
+
+// files holds the operands so far, the last first.
+fn walk(args: List[string, mem(normal)], o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)]) -> { opts: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], act: atom, bad: string } {
+    case args of {
+        []: List[string, mem(normal)] -> operands(o, reverse_strings(files, no_strings()));
+        [h: string, t: List[string, mem(normal)]] -> case starts_with(h, "-") and length_bytes(h) > 1 of {
+            false -> walk(t, o, push(h, files));
+            true -> case h == "--" of {
+                true -> all_files(t, o, files);
+                false -> case starts_with(h, "--") of {
+                    true -> long(h, t, o, files);
+                    false -> letters(h, 1, t, o, files)
+                }
+            }
+        }
+    }
+}
+
+// All the options are known: the mode is the first operand unless something else gave it.
+fn operands(o: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)]) -> { opts: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], act: atom, bad: string } {
+    case o.recurse and o.walk == :p and o.links == :follow of {
+        true -> result(o, files, :fatal, "-R --dereference requires either -H or -L");
+        false -> case o.referred and o.moded of {
+            true -> result(o, files, :bad, "cannot combine mode and --reference options");
+            false -> case o.referred or o.moded of {
+                true -> case count(files) of {
+                    0 -> result(o, files, :bad, "missing operand");
+                    _: int64 -> result(o, files, :run, "")
+                };
+                false -> case count(files) of {
+                    0 -> result(o, files, :bad, "missing operand");
+                    1 -> result(o, files, :bad, join3("missing operand after '", first(files), "'"));
+                    _: int64 -> result(with_mode(o, first(files), false), tail(files), :run, "")
+                }
+            }
+        }
+    }
+}
+
+// The options and files of a command line (program_args()).
+fn parse(args: List[string, mem(normal)]) -> { opts: { recurse: boolean, walk: atom, links: atom, show: atom, silent: boolean, preserve: boolean, moded: boolean, mode: string, referred: boolean, reference: string }, files: List[string, mem(normal)], act: atom, bad: string } {
+    walk(args, { recurse: false, walk: :h, links: :auto, show: :no, silent: false, preserve: false, moded: false, mode: "", referred: false, reference: "" }, no_strings())
+}

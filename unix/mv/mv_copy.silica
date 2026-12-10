@@ -1,0 +1,379 @@
+// mv_copy: a move to another file system, which rename(2) cannot make. The steps keep the
+// source whole until its copy is complete, and the target until it can be replaced:
+//
+//   1. copy the source, with everything below it, to a new name beside the target
+//   2. rename that copy to the target
+//   3. delete the source: only what was copied, name by name
+//
+// If step 1 or 2 fails the copy is deleted, and source and target are as they were.
+module mv_copy;
+
+use mv_text;
+use mv_sys;
+
+export across/5;
+
+fn say(s: string) -> atom {
+    sequence proc[device_io]
+        o: atom <- println(s)
+    produces
+        pure o
+    end
+}
+
+fn warn(s: string) -> atom {
+    sequence proc[device_io]
+        o: atom <- println_stderr(concat("mv: ", s))
+    produces
+        pure o
+    end
+}
+
+// "<what> '<path>': <why>"
+fn complain(what: string, path: string, why: string) -> atom {
+    warn(concat(concat(concat(what, concat(" ", mv_text@quoted(path))), ": "), why))
+}
+
+// ---- lists ----------------------------------------------------------------------------------
+
+fn no_done() -> List[{ src: string, to: string, dir: boolean }, mem(normal)] {
+    sequence proc[mem(normal)]
+        xs: List[{ src: string, to: string, dir: boolean }, mem(normal)] <- empty[{ src: string, to: string, dir: boolean }, mem(normal)]()
+    produces
+        pure xs
+    end
+}
+
+fn push_done(d: { src: string, to: string, dir: boolean }, xs: List[{ src: string, to: string, dir: boolean }, mem(normal)]) -> List[{ src: string, to: string, dir: boolean }, mem(normal)] {
+    sequence proc[mem(normal)]
+        more: List[{ src: string, to: string, dir: boolean }, mem(normal)] <- prepend[{ src: string, to: string, dir: boolean }, mem(normal)](d, xs)
+    produces
+        pure more
+    end
+}
+
+fn reverse_done(xs: List[{ src: string, to: string, dir: boolean }, mem(normal)], acc: List[{ src: string, to: string, dir: boolean }, mem(normal)]) -> List[{ src: string, to: string, dir: boolean }, mem(normal)] {
+    case xs of {
+        []: List[{ src: string, to: string, dir: boolean }, mem(normal)] -> acc;
+        [h: { src: string, to: string, dir: boolean }, t: List[{ src: string, to: string, dir: boolean }, mem(normal)]] -> reverse_done(t, push_done(h, acc))
+    }
+}
+
+fn push_link(id: string, path: string, xs: List[{ id: string, path: string }, mem(normal)]) -> List[{ id: string, path: string }, mem(normal)] {
+    sequence proc[mem(normal)]
+        more: List[{ id: string, path: string }, mem(normal)] <- prepend[{ id: string, path: string }, mem(normal)]({ id: id, path: path }, xs)
+    produces
+        pure more
+    end
+}
+
+// What to know a file with several hard links by when its next name comes up. Its first names may
+// be deleted by then, and the time guards against an id that was given to a new file since.
+fn link_key(si: { ok: boolean, err: string, why: string, kind: string, mode: int64, nlink: int64, mtime: int64, mnsec: int64, id: string }) -> string {
+    concat(concat(si.id, " "), concat(concat(mv_text@decimal(case si.mtime < 0 of { true -> 0; false -> si.mtime }), "."), mv_text@decimal(si.mnsec)))
+}
+
+// Where the file id was copied to, "" when it was not.
+fn copy_of(id: string, xs: List[{ id: string, path: string }, mem(normal)]) -> string {
+    case xs of {
+        []: List[{ id: string, path: string }, mem(normal)] -> "";
+        [h: { id: string, path: string }, t: List[{ id: string, path: string }, mem(normal)]] -> case h.id == id of { true -> h.path; false -> copy_of(id, t) }
+    }
+}
+
+// The path that temp, or a path below it, has once temp is renamed to dst.
+fn renamed(path: string, temp: string, dst: string) -> string {
+    case path == temp or starts_with(path, concat(temp, "/")) of {
+        true -> concat(dst, mv_text@slice(path, length_bytes(temp), length_bytes(path)));
+        false -> path
+    }
+}
+
+fn rename_links(xs: List[{ id: string, path: string }, mem(normal)], temp: string, dst: string) -> List[{ id: string, path: string }, mem(normal)] {
+    case xs of {
+        []: List[{ id: string, path: string }, mem(normal)] -> xs;
+        [h: { id: string, path: string }, t: List[{ id: string, path: string }, mem(normal)]] -> push_link(h.id, renamed(h.path, temp, dst), rename_links(t, temp, dst))
+    }
+}
+
+// ---- 1: the copy ----------------------------------------------------------------------------
+//
+// Its state: ok is false once something failed; links is where each file with several hard
+// links was copied to; done is what was copied, the last first, a folder after its contents;
+// top is the id of the copy's own top folder.
+
+fn failed(st: { ok: boolean, links: List[{ id: string, path: string }, mem(normal)], done: List[{ src: string, to: string, dir: boolean }, mem(normal)], top: string }) -> { ok: boolean, links: List[{ id: string, path: string }, mem(normal)], done: List[{ src: string, to: string, dir: boolean }, mem(normal)], top: string } {
+    { ok: false, links: st.links, done: st.done, top: st.top }
+}
+
+fn copied(st: { ok: boolean, links: List[{ id: string, path: string }, mem(normal)], done: List[{ src: string, to: string, dir: boolean }, mem(normal)], top: string }, src: string, to: string, si: { ok: boolean, err: string, why: string, kind: string, mode: int64, nlink: int64, mtime: int64, mnsec: int64, id: string }) -> { ok: boolean, links: List[{ id: string, path: string }, mem(normal)], done: List[{ src: string, to: string, dir: boolean }, mem(normal)], top: string } {
+    links: List[{ id: string, path: string }, mem(normal)] <- case si.kind != "d" and si.nlink > 1 of {
+        true -> push_link(link_key(si), to, st.links);
+        false -> st.links
+    };
+    { ok: st.ok, links: links, done: push_done({ src: src, to: to, dir: si.kind == "d" }, st.done), top: st.top }
+}
+
+// Makes to a copy of src, which is not a folder.
+fn duplicate(src: string, to: string, kind: string) -> { ok: boolean, err: string, why: string, body: string } {
+    case kind of {
+        "f" -> mv_sys@copy_file(src, to);
+        "l" -> mv_sys@copy_link(src, to);
+        _: string -> mv_sys@copy_node(src, to)
+    }
+}
+
+fn copy_error(r: { ok: boolean, err: string, why: string, body: string }, src: string, show: string) -> atom {
+    case r.err of {
+        "OPEN" -> warn(concat(concat("cannot open ", mv_text@quoted(src)), concat(" for reading: ", r.why)));
+        "READ" -> complain("error reading", src, r.why);
+        "CREATE" -> complain("cannot create regular file", show, r.why);
+        "WRITE" -> complain("error writing", show, r.why);
+        _: string -> complain("cannot create", show, r.why)
+    }
+}
+
+fn keep_attrs(src: string, to: string, show: string) -> atom {
+    r: { ok: boolean, err: string, why: string, body: string } <- mv_sys@copy_attrs(src, to);
+    case r.ok of {
+        true -> :ok;
+        false -> complain("preserving attributes for", show, r.why)
+    }
+}
+
+fn copy_plain(src: string, to: string, show: string, si: { ok: boolean, err: string, why: string, kind: string, mode: int64, nlink: int64, mtime: int64, mnsec: int64, id: string }, verbose: boolean, st: { ok: boolean, links: List[{ id: string, path: string }, mem(normal)], done: List[{ src: string, to: string, dir: boolean }, mem(normal)], top: string }) -> { ok: boolean, links: List[{ id: string, path: string }, mem(normal)], done: List[{ src: string, to: string, dir: boolean }, mem(normal)], top: string } {
+    twin: string <- copy_of(link_key(si), st.links);
+    r: { ok: boolean, err: string, why: string, body: string } <- case twin == "" of {
+        true -> duplicate(src, to, si.kind);
+        false -> mv_sys@hard_link(twin, to)
+    };
+    case r.ok of {
+        false -> {
+            _: atom <- copy_error(r, src, show);
+            failed(st)
+        };
+        true -> {
+            _a: atom <- case twin == "" of { true -> keep_attrs(src, to, show); false -> :ok };
+            _v: atom <- case verbose of {
+                true -> say(concat(concat("copied ", mv_text@quoted(src)), concat(" -> ", mv_text@quoted(show))));
+                false -> :ok
+            };
+            copied(st, src, to, si)
+        }
+    }
+}
+
+fn copy_names(names: List[string, mem(normal)], src: string, to: string, show: string, verbose: boolean, st: { ok: boolean, links: List[{ id: string, path: string }, mem(normal)], done: List[{ src: string, to: string, dir: boolean }, mem(normal)], top: string }) -> { ok: boolean, links: List[{ id: string, path: string }, mem(normal)], done: List[{ src: string, to: string, dir: boolean }, mem(normal)], top: string } {
+    case st.ok of {
+        false -> st;
+        true -> case names of {
+            []: List[string, mem(normal)] -> st;
+            [h: string, t: List[string, mem(normal)]] -> copy_names(t, src, to, show, verbose, copy_tree(mv_text@join(src, h), mv_text@join(to, h), mv_text@join(show, h), verbose, st))
+        }
+    }
+}
+
+// The folder src, whose copy to has just been made. Its mode and times are set at the end, since
+// a folder without write permission could not be filled, nor emptied again after a failure.
+fn fill_dir(src: string, to: string, show: string, si: { ok: boolean, err: string, why: string, kind: string, mode: int64, nlink: int64, mtime: int64, mnsec: int64, id: string }, verbose: boolean, st: { ok: boolean, links: List[{ id: string, path: string }, mem(normal)], done: List[{ src: string, to: string, dir: boolean }, mem(normal)], top: string }) -> { ok: boolean, links: List[{ id: string, path: string }, mem(normal)], done: List[{ src: string, to: string, dir: boolean }, mem(normal)], top: string } {
+    _v: atom <- case verbose of {
+        true -> say(concat("created directory ", mv_text@quoted(show)));
+        false -> :ok
+    };
+    here: { ok: boolean, links: List[{ id: string, path: string }, mem(normal)], done: List[{ src: string, to: string, dir: boolean }, mem(normal)], top: string } <- case st.top == "" of {
+        true -> { ok: st.ok, links: st.links, done: st.done, top: id_of(to) };
+        false -> st
+    };
+    r: { ok: boolean, err: string, why: string, body: string } <- mv_sys@names(src);
+    case r.ok of {
+        false -> {
+            _: atom <- complain("cannot access", src, r.why);
+            failed(here)
+        };
+        true -> copied(copy_names(mv_text@split(r.body, 47), src, to, show, verbose, here), src, to, si)
+    }
+}
+
+fn id_of(path: string) -> string {
+    i: { ok: boolean, err: string, why: string, kind: string, mode: int64, nlink: int64, mtime: int64, mnsec: int64, id: string } <- mv_sys@lstat(path);
+    i.id
+}
+
+fn copy_dir(src: string, to: string, show: string, si: { ok: boolean, err: string, why: string, kind: string, mode: int64, nlink: int64, mtime: int64, mnsec: int64, id: string }, verbose: boolean, st: { ok: boolean, links: List[{ id: string, path: string }, mem(normal)], done: List[{ src: string, to: string, dir: boolean }, mem(normal)], top: string }) -> { ok: boolean, links: List[{ id: string, path: string }, mem(normal)], done: List[{ src: string, to: string, dir: boolean }, mem(normal)], top: string } {
+    // Only when the target is inside the source (on a file system mounted there) does the
+    // copy meet itself.
+    case si.id == st.top of {
+        true -> {
+            _: atom <- warn(concat("cannot move a directory to a subdirectory of itself, ", mv_text@quoted(show)));
+            failed(st)
+        };
+        false -> {
+            r: { ok: boolean, err: string, why: string, body: string } <- mv_sys@make_dir(to);
+            case r.ok of {
+                true -> fill_dir(src, to, show, si, verbose, st);
+                false -> {
+                    _: atom <- complain("cannot create directory", show, r.why);
+                    failed(st)
+                }
+            }
+        }
+    }
+}
+
+// Copies src, and everything below it, to to; show is what messages call to.
+fn copy_tree(src: string, to: string, show: string, verbose: boolean, st: { ok: boolean, links: List[{ id: string, path: string }, mem(normal)], done: List[{ src: string, to: string, dir: boolean }, mem(normal)], top: string }) -> { ok: boolean, links: List[{ id: string, path: string }, mem(normal)], done: List[{ src: string, to: string, dir: boolean }, mem(normal)], top: string } {
+    si: { ok: boolean, err: string, why: string, kind: string, mode: int64, nlink: int64, mtime: int64, mnsec: int64, id: string } <- mv_sys@lstat(src);
+    case si.ok of {
+        false -> {
+            _: atom <- complain("cannot stat", src, si.why);
+            failed(st)
+        };
+        true -> case si.kind == "d" of {
+            true -> copy_dir(src, to, show, si, verbose, st);
+            false -> copy_plain(src, to, show, si, verbose, st)
+        }
+    }
+}
+
+// Gives the copied folders in xs (a folder after its contents) their modes and times.
+fn finish_dirs(xs: List[{ src: string, to: string, dir: boolean }, mem(normal)]) -> atom {
+    case xs of {
+        []: List[{ src: string, to: string, dir: boolean }, mem(normal)] -> :ok;
+        [h: { src: string, to: string, dir: boolean }, t: List[{ src: string, to: string, dir: boolean }, mem(normal)]] -> {
+            _: atom <- case h.dir of { true -> keep_attrs(h.src, h.to, h.to); false -> :ok };
+            finish_dirs(t)
+        }
+    }
+}
+
+// Deletes the copy again, what is left of it.
+fn discard_names(names: List[string, mem(normal)], dir: string) -> atom {
+    case names of {
+        []: List[string, mem(normal)] -> :ok;
+        [h: string, t: List[string, mem(normal)]] -> {
+            _: atom <- discard(mv_text@join(dir, h));
+            discard_names(t, dir)
+        }
+    }
+}
+
+fn discard(path: string) -> atom {
+    i: { ok: boolean, err: string, why: string, kind: string, mode: int64, nlink: int64, mtime: int64, mnsec: int64, id: string } <- mv_sys@lstat(path);
+    case i.kind of {
+        "d" -> {
+            r: { ok: boolean, err: string, why: string, body: string } <- mv_sys@names(path);
+            _n: atom <- discard_names(mv_text@split(r.body, 47), path);
+            report_left(mv_sys@rmdir(path), path)
+        };
+        "" -> :ok;
+        _: string -> report_left(mv_sys@unlink(path), path)
+    }
+}
+
+fn report_left(r: { ok: boolean, err: string, why: string, body: string }, path: string) -> atom {
+    case r.ok of {
+        true -> :ok;
+        false -> complain("cannot remove", path, r.why)
+    }
+}
+
+// ---- 3: the deletion ------------------------------------------------------------------------
+
+// Deletes the sources in xs (a folder after its contents). The result is whether all went.
+fn delete(xs: List[{ src: string, to: string, dir: boolean }, mem(normal)], verbose: boolean, good: boolean) -> boolean {
+    case xs of {
+        []: List[{ src: string, to: string, dir: boolean }, mem(normal)] -> good;
+        [h: { src: string, to: string, dir: boolean }, t: List[{ src: string, to: string, dir: boolean }, mem(normal)]] -> {
+            r: { ok: boolean, err: string, why: string, body: string } <- case h.dir of { true -> mv_sys@rmdir(h.src); false -> mv_sys@unlink(h.src) };
+            _: atom <- case r.ok of {
+                true -> case verbose of {
+                    true -> say(concat(case h.dir of { true -> "removed directory "; false -> "removed " }, mv_text@quoted(h.src)));
+                    false -> :ok
+                };
+                // A folder is not empty because something in it was already complained about.
+                false -> case good or r.err != "ENOTEMPTY" of {
+                    true -> complain("cannot remove", h.src, r.why);
+                    false -> :ok
+                }
+            };
+            delete(t, verbose, good and r.ok)
+        }
+    }
+}
+
+// ---- all of it ------------------------------------------------------------------------------
+
+// The target, when it is a folder, has to be empty. The result is what is wrong, or "".
+fn target_trouble(dst: string, exists: boolean) -> string {
+    i: { ok: boolean, err: string, why: string, kind: string, mode: int64, nlink: int64, mtime: int64, mnsec: int64, id: string } <- mv_sys@lstat(dst);
+    case exists and i.kind == "d" of {
+        false -> "";
+        true -> {
+            r: { ok: boolean, err: string, why: string, body: string } <- mv_sys@names(dst);
+            case r.ok of {
+                false -> r.why;
+                true -> case r.body == "" of { true -> ""; false -> "Directory not empty" }
+            }
+        }
+    }
+}
+
+fn time() -> int64 {
+    sequence proc[concurrency]
+        t: int64 <- current_time()
+    produces
+        pure t
+    end
+}
+
+// A name beside dst that nothing has.
+fn temp_name(dst: string, n: int64) -> string {
+    name: string <- mv_text@join(mv_text@parent(dst), concat(concat(".mv-", mv_text@decimal(n)), ".tmp"));
+    i: { ok: boolean, err: string, why: string, kind: string, mode: int64, nlink: int64, mtime: int64, mnsec: int64, id: string } <- mv_sys@lstat(name);
+    case i.ok of {
+        true -> temp_name(dst, n + 1);
+        false -> name
+    }
+}
+
+fn commit(src: string, temp: string, dst: string, exists: boolean, verbose: boolean, st: { ok: boolean, links: List[{ id: string, path: string }, mem(normal)], done: List[{ src: string, to: string, dir: boolean }, mem(normal)], top: string }) -> { ok: boolean, moved: boolean, links: List[{ id: string, path: string }, mem(normal)] } {
+    in_order: List[{ src: string, to: string, dir: boolean }, mem(normal)] <- reverse_done(st.done, no_done());
+    _d: atom <- finish_dirs(in_order);
+    r: { ok: boolean, err: string, why: string, body: string } <- case exists of {
+        true -> mv_sys@move_over(temp, dst);
+        false -> mv_sys@move_new(temp, dst)
+    };
+    case r.ok of {
+        true -> { ok: delete(in_order, verbose, true), moved: true, links: rename_links(st.links, temp, dst) };
+        false -> {
+            _m: atom <- warn(concat(concat(concat("inter-device move failed: ", mv_text@quoted(src)), concat(" to ", mv_text@quoted(dst))), concat("; unable to replace target: ", r.why)));
+            _t: atom <- discard(temp);
+            { ok: false, moved: false, links: st.links }
+        }
+    }
+}
+
+// Moves src to dst by copying. exists says whether dst is there, to be replaced. ok is whether
+// all went well, and moved whether dst now is the copy, which it can be when some of the
+// source could not be deleted. links is the hard links of this run so far (see copy_of).
+fn across(src: string, to: string, exists: boolean, verbose: boolean, links: List[{ id: string, path: string }, mem(normal)]) -> { ok: boolean, moved: boolean, links: List[{ id: string, path: string }, mem(normal)] } {
+    dst: string <- mv_text@stripped(to);
+    trouble: string <- target_trouble(dst, exists);
+    case trouble == "" of {
+        false -> {
+            _: atom <- warn(concat(concat(concat("inter-device move failed: ", mv_text@quoted(src)), concat(" to ", mv_text@quoted(dst))), concat("; unable to remove target: ", trouble)));
+            { ok: false, moved: false, links: links }
+        };
+        true -> {
+            temp: string <- temp_name(dst, time());
+            st: { ok: boolean, links: List[{ id: string, path: string }, mem(normal)], done: List[{ src: string, to: string, dir: boolean }, mem(normal)], top: string } <- copy_tree(src, temp, dst, verbose, { ok: true, links: links, done: no_done(), top: "" });
+            case st.ok of {
+                true -> commit(src, temp, dst, exists, verbose, st);
+                false -> {
+                    _: atom <- discard(temp);
+                    { ok: false, moved: false, links: links }
+                }
+            }
+        }
+    }
+}

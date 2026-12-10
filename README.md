@@ -18,7 +18,17 @@ Small, runnable programs written in [Silica](https://github.com/Silica-Language-
 | [`route-planner`](route-planner/) | Dijkstra shortest paths and Prim's minimum spanning tree over a European road network, using the standard library's weighted graph and Brodal–Okasaki priority queue |
 | [`sensor-telemetry`](sensor-telemetry/) | Timer-driven sensor actors send `wire_etf`-encoded readings over the `(:udp)` carrier to a collector that prints a live min/max/mean dashboard |
 | [`parallel-wordcount`](parallel-wordcount/) | Map-reduce word count: one mapper actor pinned to each CPU core, merged by a reducer into totals and a top-10 list |
+| [`unix/cat`](unix/cat/) | `cat` rewritten from scratch with every GNU option: binary-safe, streaming in 64 KiB chunks, with the `-n`, `-b`, `-s`, `-E`, `-T` and `-v` formatting in Silica |
+| [`unix/cd`](unix/cd/) | `cd` rewritten from scratch: `-L`, `-P`, `-`, `CDPATH` and logical `..`, with a small bash and zsh function that moves the shell to the folder the Silica program finds |
+| [`unix/chmod`](unix/chmod/) | `chmod` rewritten from scratch with every GNU option: octal and symbolic modes, `-R` with `-H`/`-L`/`-P`, `-v`, `-c` and `--reference` |
+| [`unix/cp`](unix/cp/) | `cp` rewritten from scratch with GNU's options: `-r`, `-a`, `-p`, `-i`, `-u`, backups, hard and symbolic links and `--parents` |
+| [`unix/echo`](unix/echo/) | `echo` rewritten from scratch in pure Silica, with no C: `-n`, `-e`, `-E` and every GNU escape, byte for byte (NUL included) |
+| [`unix/grep`](unix/grep/) | `grep` rewritten from scratch with GNU's options and its own UTF-8 regular-expression engine: a lazy DFA in a mutable buffer, and a backtracker for back-references |
 | [`unix/ls`](unix/ls/) | `ls` rewritten from scratch: `-l`, `-a`, `-R`, `-t`, `-S`, `-h`, `-F` and terminal-width columns, reading the file system through the `path` extension's FFI worker, with an actor that runs one request at a time |
+| [`unix/mkdir`](unix/mkdir/) | `mkdir` rewritten from scratch with every GNU option: `-p`, `-v` and `-m` with octal and symbolic modes |
+| [`unix/mv`](unix/mv/) | `mv` rewritten from scratch with GNU's options: prompts, `-u`, backups, and moves between file systems that delete the source only after a complete copy |
+| [`unix/pwd`](unix/pwd/) | `pwd` rewritten from scratch with every GNU option: `-P`, and `-L` that believes `$PWD` only when it names the current folder |
+| [`unix/rm`](unix/rm/) | `rm` rewritten from scratch with every GNU option: `-r`, `-f`, `-i`, `-I`, `-d` and `-v`, walking folders through open descriptors so that it never follows a symbolic link |
 | [`glass-mine`](glass-mine/) | A choose-your-own-adventure played from the keyboard: standard input through the `(:serial) (:stdin)` carrier, put back into lines with `wireframe`'s `:lines` framing (needs a compiler from `compiler-84b6e087` on; see its README) |
 | [`tempus-viewer`](tempus-viewer/) | A larger project: a macOS viewer for TEMPUS networks, a SwiftUI app around a Silica core of supervised actors, with a local test network of Silica nodes built on BEES. Built with its own scripts, not the `silica` CLI, and needs [project-bees](https://github.com/Silica-Language-and-Compiler/project-bees) beside this repository; see its [RUNNING.md](tempus-viewer/RUNNING.md) |
 
@@ -95,7 +105,7 @@ $ silica sildat read-log-file/app.log read-log-file/__ignore__app.sildat --capac
 $ silica run read-log-file
 ```
 
-`unix/ls` uses the [`path` extension](https://github.com/Silica-Language-and-Compiler/extension-path), so install it first. Arguments after `--` go to the program:
+The `unix` commands (all but `echo`) reach the operating system through the extensions [`path`](https://github.com/Silica-Language-and-Compiler/extension-path), [`fs`](https://github.com/Silica-Language-and-Compiler/extension-fs), [`io`](https://github.com/Silica-Language-and-Compiler/extension-io) and [`process`](https://github.com/Silica-Language-and-Compiler/extension-process). Each has a `ci-setup.sh` that installs the ones it uses, so run that first. Arguments after `--` go to the program:
 
 ```console
 $ bash unix/ls/ci-setup.sh

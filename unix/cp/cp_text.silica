@@ -1,0 +1,244 @@
+// cp_text: bytes, numbers and path names. Pure.
+module cp_text;
+
+export at/2;
+export slice/3;
+export number/2;
+export decimal/1;
+export octal4/1;
+export join3/3;
+export quoted/1;
+export base/1;
+export folder/1;
+export inside/2;
+export strip/1;
+export names/1;
+export none/0;
+export push/2;
+export reverse/1;
+export count/1;
+export first/1;
+export last/1;
+export all_but_last/1;
+export has_bits/2;
+export and_bits/2;
+export or_bits/2;
+export without/2;
+
+fn at(s: string, i: int64) -> int64 {
+    sequence proc[transport]
+        b: int64 <- byte_at(s, i)
+    produces
+        pure b
+    end
+}
+
+fn slice(s: string, start: int64, stop: int64) -> string {
+    sequence proc[mem(normal), transport]
+        out: string <- byte_slice(s, start, stop)
+    produces
+        pure out
+    end
+}
+
+fn join3(a: string, b: string, c: string) -> string {
+    concat(concat(a, b), c)
+}
+
+fn quoted(s: string) -> string {
+    join3("'", s, "'")
+}
+
+// ---- numbers --------------------------------------------------------------------------------
+
+fn is_digit(b: int64) -> boolean {
+    b >= 48 and b <= 57
+}
+
+fn digits(s: string, i: int64, acc: int64) -> int64 {
+    case i < length_bytes(s) and is_digit(at_or_end(s, i)) of {
+        true -> digits(s, i + 1, acc * 10 + (at(s, i) - 48));
+        false -> acc
+    }
+}
+
+fn at_or_end(s: string, i: int64) -> int64 {
+    case i < length_bytes(s) of { true -> at(s, i); false -> 0 - 1 }
+}
+
+// The decimal number at s[i..], with an optional '-'; 0 when there is none.
+fn number(s: string, i: int64) -> int64 {
+    case at_or_end(s, i) == 45 of {
+        true -> 0 - digits(s, i + 1, 0);
+        false -> digits(s, i, 0)
+    }
+}
+
+fn digit(n: int64) -> string {
+    slice("0123456789", n, n + 1)
+}
+
+// n in decimal (n >= 0).
+fn decimal(n: int64) -> string {
+    case n < 10 of {
+        true -> digit(n);
+        false -> concat(decimal(n / 10), digit(n % 10))
+    }
+}
+
+// A mode as four octal digits.
+fn octal4(m: int64) -> string {
+    concat(join3(digit(m / 512 % 8), digit(m / 64 % 8), digit(m / 8 % 8)), digit(m % 8))
+}
+
+fn and_bits(a: int64, b: int64) -> int64 {
+    to_int64(to_uint64(a) band to_uint64(b))
+}
+
+fn or_bits(a: int64, b: int64) -> int64 {
+    to_int64(to_uint64(a) bor to_uint64(b))
+}
+
+// a less the bits of b.
+fn without(a: int64, b: int64) -> int64 {
+    to_int64(to_uint64(a) band bnot to_uint64(b))
+}
+
+fn has_bits(a: int64, b: int64) -> boolean {
+    and_bits(a, b) == b
+}
+
+// ---- lists of strings -----------------------------------------------------------------------
+
+fn none() -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        xs: List[string, mem(normal)] <- empty[string, mem(normal)]()
+    produces
+        pure xs
+    end
+}
+
+fn push(s: string, xs: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        more: List[string, mem(normal)] <- prepend[string, mem(normal)](s, xs)
+    produces
+        pure more
+    end
+}
+
+fn reverse_onto(xs: List[string, mem(normal)], acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case xs of {
+        []: List[string, mem(normal)] -> acc;
+        [h: string, t: List[string, mem(normal)]] -> reverse_onto(t, push(h, acc))
+    }
+}
+
+fn reverse(xs: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    reverse_onto(xs, none())
+}
+
+fn count(xs: List[string, mem(normal)]) -> int64 {
+    case xs of {
+        []: List[string, mem(normal)] -> 0;
+        [_h: string, t: List[string, mem(normal)]] -> 1 + count(t)
+    }
+}
+
+fn first(xs: List[string, mem(normal)]) -> string {
+    case xs of {
+        []: List[string, mem(normal)] -> "";
+        [h: string, _t: List[string, mem(normal)]] -> h
+    }
+}
+
+fn last(xs: List[string, mem(normal)]) -> string {
+    first(reverse(xs))
+}
+
+fn tail(xs: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case xs of {
+        []: List[string, mem(normal)] -> xs;
+        [_h: string, t: List[string, mem(normal)]] -> t
+    }
+}
+
+fn all_but_last(xs: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    reverse(tail(reverse(xs)))
+}
+
+// The index of byte b in s from i, or the length of s.
+fn index(s: string, i: int64, b: int64) -> int64 {
+    case i >= length_bytes(s) of {
+        true -> i;
+        false -> case at(s, i) == b of { true -> i; false -> index(s, i + 1, b) }
+    }
+}
+
+// The fields "<length>:<bytes>" of s from i.
+fn fields(s: string, i: int64, acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case i >= length_bytes(s) of {
+        true -> reverse(acc);
+        false -> {
+            start: int64 <- index(s, i, 58) + 1;
+            stop: int64 <- start + number(s, i);
+            fields(s, stop, push(slice(s, start, stop), acc))
+        }
+    }
+}
+
+// The names in the answer of a folder listing.
+fn names(answer: string) -> List[string, mem(normal)] {
+    fields(answer, 1, none())
+}
+
+// ---- path names -----------------------------------------------------------------------------
+
+fn strip_to(s: string, n: int64) -> int64 {
+    case n > 1 and at(s, n - 1) == 47 of {
+        true -> strip_to(s, n - 1);
+        false -> n
+    }
+}
+
+// s without the slashes at its end ("/" stays).
+fn strip(s: string) -> string {
+    case ends_with(s, "/") of {
+        true -> slice(s, 0, strip_to(s, length_bytes(s)));
+        false -> s
+    }
+}
+
+fn after_slash(s: string, n: int64) -> int64 {
+    case n > 0 of {
+        true -> case at(s, n - 1) == 47 of { true -> n; false -> after_slash(s, n - 1) };
+        false -> 0
+    }
+}
+
+// The last name in a path.
+fn base(path: string) -> string {
+    s: string <- strip(path);
+    n: int64 <- length_bytes(s);
+    case s == "/" of {
+        true -> s;
+        false -> slice(s, after_slash(s, n), n)
+    }
+}
+
+// The folder a path's last name is in.
+fn folder(path: string) -> string {
+    s: string <- strip(path);
+    i: int64 <- after_slash(s, length_bytes(s));
+    case i == 0 of {
+        true -> ".";
+        false -> strip(slice(s, 0, i))
+    }
+}
+
+// name in the folder dir.
+fn inside(dir: string, name: string) -> string {
+    case ends_with(dir, "/") of {
+        true -> concat(dir, name);
+        false -> join3(dir, "/", name)
+    }
+}

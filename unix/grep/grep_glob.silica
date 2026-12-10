@@ -1,0 +1,100 @@
+// grep_glob: the file name patterns of --include, --exclude and --exclude-dir. Pure.
+//
+// The rules are the command line's, the last first: an event (grep_options) whose k is 200 for
+// --include, 201 for --exclude or 202 for --exclude-dir. As in GNU grep the last rule that fits
+// a name decides, and a name no rule fits is left out only when the first rule is an --include.
+module grep_glob;
+
+use grep_text;
+
+export excluded/4;
+
+// The index after the bracket expression that starts at i (after its '['), or -1.
+fn bracket_end(p: string, i: int64, n: int64, first: boolean) -> int64 {
+    case i >= n of {
+        true -> 0 - 1;
+        false -> case grep_text@at(p, i) == 93 and not first of {
+            true -> i + 1;
+            false -> bracket_end(p, i + 1, n, false)
+        }
+    }
+}
+
+fn in_bracket(p: string, i: int64, stop: int64, c: int64) -> boolean {
+    case i >= stop of {
+        true -> false;
+        false -> case i + 2 < stop and grep_text@at(p, i + 1) == 45 of {
+            true -> (c >= grep_text@at(p, i) and c <= grep_text@at(p, i + 2)) or in_bracket(p, i + 3, stop, c);
+            false -> c == grep_text@at(p, i) or in_bracket(p, i + 1, stop, c)
+        }
+    }
+}
+
+// Whether the pattern from i on fits all of the name from j on.
+fn fits(p: string, i: int64, s: string, j: int64) -> boolean {
+    n: int64 <- length_bytes(p);
+    left: boolean <- j < length_bytes(s);
+    case i >= n of {
+        true -> not left;
+        false -> case grep_text@at(p, i) of {
+            42 -> fits(p, i + 1, s, j) or (left and fits(p, i, s, j + 1));
+            63 -> left and fits(p, i + 1, s, j + 1);
+            91 -> {
+                negate: boolean <- i + 1 < n and (grep_text@at(p, i + 1) == 33 or grep_text@at(p, i + 1) == 94);
+                start: int64 <- case negate of { true -> i + 2; false -> i + 1 };
+                e: int64 <- bracket_end(p, start, n, true);
+                case e < 0 of {
+                    true -> left and grep_text@at(s, j) == 91 and fits(p, i + 1, s, j + 1);
+                    false -> left and in_bracket(p, start, e - 1, grep_text@at(s, j)) != negate and fits(p, e, s, j + 1)
+                }
+            };
+            c: int64 -> {
+                k: int64 <- case c == 92 and i + 1 < n of { true -> i + 1; false -> i };
+                left and grep_text@at(s, j) == grep_text@at(p, k) and fits(p, k + 1, s, j + 1)
+            }
+        }
+    }
+}
+
+// Whether the pattern fits the name, or with tails what is after one of its slashes.
+fn fits_tail(p: string, s: string, j: int64, tails: boolean) -> boolean {
+    case fits(p, 0, s, j) of {
+        true -> true;
+        false -> {
+            n: int64 <- length_bytes(s);
+            k: int64 <- grep_text@find(s, j, n, 47);
+            tails and k < n and fits_tail(p, s, k + 1, tails)
+        }
+    }
+}
+
+fn trimmed(s: string) -> string {
+    n: int64 <- length_bytes(s);
+    case n > 1 and ends_with(s, "/") of {
+        true -> trimmed(grep_text@slice(s, 0, n - 1));
+        false -> s
+    }
+}
+
+// first is the kind of the first rule seen so far, 0 when there is none.
+fn decide(rules: List[{ k: int64, n: int64, s: string }, mem(normal)], dir: boolean, name: string, top: boolean, first: int64) -> boolean {
+    case rules of {
+        []: List[{ k: int64, n: int64, s: string }, mem(normal)] -> first == 200;
+        [h: { k: int64, n: int64, s: string }, t: List[{ k: int64, n: int64, s: string }, mem(normal)]] -> case dir == (h.k == 202) of {
+            false -> decide(t, dir, name, top, first);
+            true -> case fits_tail(trimmed(h.s), name, 0, top) of {
+                true -> h.k != 200;
+                false -> decide(t, dir, name, top, h.k)
+            }
+        }
+    }
+}
+
+// Whether the rules leave out a file, or with dir a folder. top says that the name is an
+// operand: then a pattern may also fit only the end of it.
+fn excluded(rules: List[{ k: int64, n: int64, s: string }, mem(normal)], dir: boolean, name: string, top: boolean) -> boolean {
+    case rules of {
+        []: List[{ k: int64, n: int64, s: string }, mem(normal)] -> false;
+        [_h: { k: int64, n: int64, s: string }, _t: List[{ k: int64, n: int64, s: string }, mem(normal)]] -> decide(rules, dir, trimmed(name), top, 0)
+    }
+}

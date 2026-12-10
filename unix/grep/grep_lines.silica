@@ -1,0 +1,404 @@
+// grep_lines: goes through a piece of a file, finds the lines to select and prints them.
+//
+// search/6 gets the text of a piece that starts with a line's start, and works in memory of its
+// own (grep_cells), where it compiles the patterns first. What must last from one piece to the
+// next is in the file's record:
+//   selected  lines selected so far      pending  lines of -A still to print
+//   lastout   where the last printed line ended in the text (-1: before it)
+//   used      whether anything was printed yet, in any file
+//   line      the number of the text's first line (only with -n)
+//   offset    the text's place in the file
+//   binary    whether the file is binary
+//   stop      0 no, 1 only the lines of -A are wanted, 2 nothing more is
+//   scanned   how much of the start of the text was searched before
+//   rest      the text to keep: lines for -B, and the start of a line that is not complete
+//   names, color   whether to print file names, and in color
+//
+// The registers, from the options and that record:
+//   100 -v   101 print no lines   102 -B   103 -A   104 -n   105 -b   106 names   107 -o
+//   108 color   109 -Z   110 -T   111 binary files   112 -m   113 a separator between groups
+//   114 one line is enough   120 selected   121 pending   122 lastout   123 used
+//   124 the line number at 125   126 offset   127 binary   128 stop
+module grep_lines;
+
+use grep_cells;
+use grep_text;
+use grep_regex;
+use grep_match;
+
+export search/6;
+export check/3;
+export name_part/4;
+
+fn say(s: string) -> atom {
+    sequence proc[device_io]
+        o: atom <- print(s)
+    produces
+        pure o
+    end
+}
+
+fn joined(parts: List[string, mem(normal)]) -> string {
+    sequence proc[mem(normal), transport]
+        out: string <- join_bytes(parts)
+    produces
+        pure out
+    end
+}
+
+fn push(s: string, xs: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        more: List[string, mem(normal)] <- prepend[string, mem(normal)](s, xs)
+    produces
+        pure more
+    end
+}
+
+fn no_strings() -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        xs: List[string, mem(normal)] <- empty[string, mem(normal)]()
+    produces
+        pure xs
+    end
+}
+
+fn reversed(xs: List[string, mem(normal)], acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case xs of {
+        []: List[string, mem(normal)] -> acc;
+        [h: string, t: List[string, mem(normal)]] -> reversed(t, push(h, acc))
+    }
+}
+
+// ---- what is in front of a line -------------------------------------------------------------
+
+// s in one of the terminal's colors.
+fn painted(s: string, code: string) -> string {
+    esc: string <- grep_text@byte_string(27);
+    clear: string <- concat(esc, "[K");
+    concat(concat(concat(concat(esc, code), clear), s), concat(concat(esc, "[m"), clear))
+}
+
+fn paint(s: string, code: string, color: boolean) -> string {
+    case color of { true -> painted(s, code); false -> s }
+}
+
+// A file's name and what follows it: ':' or '-', or a NUL with -Z.
+fn name_part(name: string, separator: string, zname: boolean, color: boolean) -> string {
+    concat(paint(name, "[35m", color), case zname of {
+        true -> grep_text@byte_string(0);
+        false -> paint(separator, "[36m", color)
+    })
+}
+
+fn newlines(s: string, i: int64, stop: int64, acc: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    case i >= stop of {
+        true -> acc;
+        false -> {
+            j: int64 <- grep_text@find(s, i, stop, grep_cells@get(rg, b, 5));
+            newlines(s, j + 1, stop, case j < stop of { true -> acc + 1; false -> acc }, rg, b)
+        }
+    }
+}
+
+// The number of the line that starts at i, which is never before the last one asked for.
+fn line_number(s: string, i: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    n: int64 <- grep_cells@get(rg, b, 124) + newlines(s, grep_cells@get(rg, b, 125), i, 0, rg, b);
+    _n: int64 <- grep_cells@put(rg, b, 124, n);
+    _i: int64 <- grep_cells@put(rg, b, 125, i);
+    n
+}
+
+fn numbered(n: int64, separator: string, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> string {
+    color: boolean <- grep_cells@get(rg, b, 108) == 1;
+    concat(paint(grep_text@decimal(n), "[32m", color), paint(separator, "[36m", color))
+}
+
+// What is in front of the line at start, or with -o of the match at i in it.
+fn prefix(s: string, name: string, start: int64, i: int64, separator: string, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> string {
+    color: boolean <- grep_cells@get(rg, b, 108) == 1;
+    a: string <- case grep_cells@get(rg, b, 106) of { 1 -> name_part(name, separator, grep_cells@get(rg, b, 109) == 1, color); _: int64 -> "" };
+    c: string <- case grep_cells@get(rg, b, 104) of { 1 -> concat(a, numbered(line_number(s, start, rg, b), separator, rg, b)); _: int64 -> a };
+    d: string <- case grep_cells@get(rg, b, 105) of { 1 -> concat(c, numbered(grep_cells@get(rg, b, 126) + i, separator, rg, b)); _: int64 -> c };
+    case grep_cells@get(rg, b, 110) == 1 and d != "" of { true -> concat(d, "\t"); false -> d }
+}
+
+// ---- printing -------------------------------------------------------------------------------
+
+// The line from start to stop in pieces, the matches from i on in color, the last piece first.
+fn colored(s: string, i: int64, done: int64, start: int64, stop: int64, acc: List[string, mem(normal)], rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> List[string, mem(normal)] {
+    at: int64 <- grep_match@span(s, i, start, stop, rg, b);
+    e: int64 <- grep_cells@get(rg, b, 23);
+    case at < 0 of {
+        true -> push(grep_text@slice(s, done, stop), acc);
+        false -> case e == at of {
+            true -> colored(s, at + 1, done, start, stop, acc, rg, b);
+            false -> colored(s, e, e, start, stop, push(painted(grep_text@slice(s, at, e), "[01;31m"), push(grep_text@slice(s, done, at), acc)), rg, b)
+        }
+    }
+}
+
+// Prints each match from i on in the line from start to stop.
+fn print_matches(s: string, name: string, i: int64, start: int64, stop: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    at: int64 <- grep_match@span(s, i, start, stop, rg, b);
+    e: int64 <- grep_cells@get(rg, b, 23);
+    case at < 0 of {
+        true -> 0;
+        false -> case e == at of {
+            true -> print_matches(s, name, at + 1, start, stop, rg, b);
+            false -> {
+                text: string <- paint(grep_text@slice(s, at, e), "[01;31m", grep_cells@get(rg, b, 108) == 1);
+                _: atom <- say(concat(concat(prefix(s, name, start, at, ":", rg, b), text), grep_text@slice(s, stop, stop + 1)));
+                print_matches(s, name, e, start, stop, rg, b)
+            }
+        }
+    }
+}
+
+// Prints the line from start to stop, separator being ':' for a selected line and '-' for one
+// around it.
+fn print_line(s: string, name: string, start: int64, stop: int64, separator: string, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    selected: boolean <- separator == ":";
+    matching: boolean <- selected != (grep_cells@get(rg, b, 100) == 1);
+    front: string <- prefix(s, name, start, start, separator, rg, b);
+    line: string <- case grep_cells@get(rg, b, 108) == 1 and matching of {
+        false -> grep_text@slice(s, start, stop + 1);
+        true -> joined(reversed(colored(s, start, start, start, stop, push(grep_text@slice(s, start, start), no_strings()), rg, b), push(grep_text@slice(s, stop, stop + 1), no_strings())))
+    };
+    _: atom <- say(case front == "" of { true -> line; false -> concat(front, line) });
+    _l: int64 <- grep_cells@put(rg, b, 122, stop + 1);
+    grep_cells@put(rg, b, 123, 1)
+}
+
+// Prints the lines of context from i to stop.
+fn print_context(s: string, name: string, i: int64, stop: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    case i >= stop of {
+        true -> 0;
+        false -> {
+            e: int64 <- grep_text@find(s, i, stop, grep_cells@get(rg, b, 5));
+            _: int64 <- case grep_cells@get(rg, b, 107) of { 0 -> print_line(s, name, i, e, "-", rg, b); _: int64 -> grep_cells@put(rg, b, 122, e + 1) };
+            print_context(s, name, e + 1, stop, rg, b)
+        }
+    }
+}
+
+// The start of the line k lines before the one at i, but not before low.
+fn lines_back(s: string, i: int64, k: int64, low: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    case k <= 0 or i <= low of {
+        true -> i;
+        false -> lines_back(s, grep_text@find_back(s, i - 2, low, grep_cells@get(rg, b, 5)) + 1, k - 1, low, rg, b)
+    }
+}
+
+fn max(a: int64, c: int64) -> int64 {
+    case a > c of { true -> a; false -> c }
+}
+
+// Prints what goes before the selected line at i: a separator, and the lines of -B.
+fn print_before(s: string, name: string, i: int64, separator: string, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    last: int64 <- grep_cells@get(rg, b, 122);
+    from: int64 <- lines_back(s, i, grep_cells@get(rg, b, 102), max(last, 0), rg, b);
+    _: atom <- case (grep_cells@get(rg, b, 102) >= 0 or grep_cells@get(rg, b, 103) >= 0) and grep_cells@get(rg, b, 123) == 1 and from != last and grep_cells@get(rg, b, 113) == 1 of {
+        true -> say(concat(paint(separator, "[36m", grep_cells@get(rg, b, 108) == 1), "\n"));
+        false -> :ok
+    };
+    print_context(s, name, from, i, rg, b)
+}
+
+fn is_binary(s: string, start: int64, stop: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> boolean {
+    grep_cells@get(rg, b, 111) != 1 and (grep_cells@get(rg, b, 127) == 1 or not grep_text@valid(s, start, stop) or (grep_cells@get(rg, b, 5) != 0 and grep_text@find(s, start, stop, 0) < stop))
+}
+
+// Prints the selected line from start to stop, or that the file is binary.
+fn print_selected(s: string, name: string, start: int64, stop: int64, separator: string, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    case is_binary(s, start, stop, rg, b) of {
+        true -> {
+            _: atom <- say(concat(concat("grep: ", name), ": binary file matches\n"));
+            grep_cells@put(rg, b, 128, 2)
+        };
+        false -> {
+            _b: int64 <- print_before(s, name, start, separator, rg, b);
+            _l: int64 <- case grep_cells@get(rg, b, 107) == 1 of {
+                false -> print_line(s, name, start, stop, ":", rg, b);
+                true -> {
+                    _m: int64 <- case grep_cells@get(rg, b, 100) of { 0 -> print_matches(s, name, start, start, stop, rg, b); _: int64 -> 0 };
+                    _o: int64 <- grep_cells@put(rg, b, 122, stop + 1);
+                    grep_cells@put(rg, b, 123, 1)
+                }
+            };
+            grep_cells@put(rg, b, 121, max(grep_cells@get(rg, b, 103), 0))
+        }
+    }
+}
+
+// ---- lines ----------------------------------------------------------------------------------
+
+// The line from start to stop is selected.
+fn select(s: string, name: string, start: int64, stop: int64, separator: string, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    case grep_cells@get(rg, b, 128) of {
+        0 -> {
+            n: int64 <- grep_cells@put(rg, b, 120, grep_cells@get(rg, b, 120) + 1);
+            _p: int64 <- case grep_cells@get(rg, b, 101) of { 0 -> print_selected(s, name, start, stop, separator, rg, b); _: int64 -> 0 };
+            case grep_cells@get(rg, b, 114) == 1 of {
+                true -> grep_cells@put(rg, b, 128, 2);
+                false -> case n == grep_cells@get(rg, b, 112) and grep_cells@get(rg, b, 128) == 0 of {
+                    true -> grep_cells@put(rg, b, 128, case grep_cells@get(rg, b, 121) > 0 of { true -> 1; false -> 2 });
+                    false -> 0
+                }
+            }
+        };
+        _: int64 -> grep_cells@put(rg, b, 128, 2)
+    }
+}
+
+fn select_all(s: string, name: string, i: int64, stop: int64, separator: string, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    case i >= stop or grep_cells@get(rg, b, 128) == 2 of {
+        true -> 0;
+        false -> {
+            e: int64 <- grep_text@find(s, i, stop, grep_cells@get(rg, b, 5));
+            _: int64 <- select(s, name, i, e, separator, rg, b);
+            select_all(s, name, e + 1, stop, separator, rg, b)
+        }
+    }
+}
+
+// The lines from i to stop are not selected: those that -A still wants are printed.
+fn reject_all(s: string, name: string, i: int64, stop: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    case i >= stop or grep_cells@get(rg, b, 121) <= 0 of {
+        true -> 0;
+        false -> {
+            e: int64 <- grep_text@find(s, i, stop, grep_cells@get(rg, b, 5));
+            _c: int64 <- print_context(s, name, i, e + 1, rg, b);
+            left: int64 <- grep_cells@put(rg, b, 121, grep_cells@get(rg, b, 121) - 1);
+            _s: int64 <- case left == 0 and grep_cells@get(rg, b, 128) == 1 of { true -> grep_cells@put(rg, b, 128, 2); false -> 0 };
+            reject_all(s, name, e + 1, stop, rg, b)
+        }
+    }
+}
+
+fn pass(s: string, name: string, i: int64, stop: int64, selected: boolean, separator: string, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    case selected of {
+        true -> select_all(s, name, i, stop, separator, rg, b);
+        false -> reject_all(s, name, i, stop, rg, b)
+    }
+}
+
+// Goes through the lines from i to n.
+fn lines(s: string, name: string, i: int64, n: int64, separator: string, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    case i >= n or grep_cells@get(rg, b, 128) == 2 of {
+        true -> 0;
+        false -> {
+            start: int64 <- grep_match@next_line(s, i, n, rg, b);
+            e: int64 <- case start < n of { true -> grep_cells@get(rg, b, 22) + 1; false -> n };
+            invert: boolean <- grep_cells@get(rg, b, 100) == 1;
+            _b: int64 <- pass(s, name, i, start, invert, separator, rg, b);
+            _m: int64 <- pass(s, name, start, e, not invert, separator, rg, b);
+            lines(s, name, e, n, separator, rg, b)
+        }
+    }
+}
+
+// ---- pieces ---------------------------------------------------------------------------------
+
+fn set_syntax(o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    _a: int64 <- grep_cells@put(rg, b, 2, o.syntax);
+    _b: int64 <- grep_cells@put(rg, b, 3, o.icase);
+    _c: int64 <- grep_cells@put(rg, b, 4, o.whole);
+    grep_cells@put(rg, b, 5, o.eol)
+}
+
+fn one_if(x: boolean) -> int64 {
+    case x of { true -> 1; false -> 0 }
+}
+
+fn set_registers(o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    enough: boolean <- o.quiet == 1 or o.list > 0;
+    _a: int64 <- grep_cells@put(rg, b, 100, o.invert);
+    _b: int64 <- grep_cells@put(rg, b, 101, one_if(enough or o.count == 1));
+    _c: int64 <- grep_cells@put(rg, b, 102, o.before);
+    _d: int64 <- grep_cells@put(rg, b, 103, o.after);
+    _e: int64 <- grep_cells@put(rg, b, 104, o.numbers);
+    _f: int64 <- grep_cells@put(rg, b, 105, o.offsets);
+    _g: int64 <- grep_cells@put(rg, b, 106, f.names);
+    _h: int64 <- grep_cells@put(rg, b, 107, o.only);
+    _i: int64 <- grep_cells@put(rg, b, 108, f.color);
+    _j: int64 <- grep_cells@put(rg, b, 109, o.zname);
+    _k: int64 <- grep_cells@put(rg, b, 110, o.tab);
+    _l: int64 <- grep_cells@put(rg, b, 111, o.binary);
+    _m: int64 <- grep_cells@put(rg, b, 112, o.max);
+    _n: int64 <- grep_cells@put(rg, b, 113, o.separated);
+    _o: int64 <- grep_cells@put(rg, b, 114, one_if(enough));
+    _p: int64 <- grep_cells@put(rg, b, 120, f.selected);
+    _q: int64 <- grep_cells@put(rg, b, 121, f.pending);
+    _r: int64 <- grep_cells@put(rg, b, 122, f.lastout);
+    _s: int64 <- grep_cells@put(rg, b, 123, f.used);
+    _t: int64 <- grep_cells@put(rg, b, 124, f.line);
+    _u: int64 <- grep_cells@put(rg, b, 125, 0);
+    _v: int64 <- grep_cells@put(rg, b, 126, f.offset);
+    _w: int64 <- grep_cells@put(rg, b, 127, f.binary);
+    grep_cells@put(rg, b, 128, f.stop)
+}
+
+// The end of the last whole line in s.
+fn lines_end(s: string, eol: int64) -> int64 {
+    grep_text@find_back(s, length_bytes(s) - 1, 0, eol) + 1
+}
+
+// The record after the lines of s up to n were searched.
+fn after(s: string, n: int64, o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string } {
+    last: int64 <- grep_cells@get(rg, b, 122);
+    from: int64 <- lines_back(s, n, o.before, max(last, 0), rg, b);
+    {
+        selected: grep_cells@get(rg, b, 120),
+        pending: grep_cells@get(rg, b, 121),
+        lastout: case last >= from of { true -> last - from; false -> 0 - 1 },
+        used: grep_cells@get(rg, b, 123),
+        line: case o.numbers of { 1 -> line_number(s, from, rg, b); _: int64 -> 1 },
+        offset: f.offset + from,
+        binary: f.binary,
+        stop: grep_cells@get(rg, b, 128),
+        scanned: n - from,
+        names: f.names,
+        color: f.color,
+        rest: grep_text@slice(s, from, length_bytes(s))
+    }
+}
+
+fn keep(f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }, text: string) -> { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string } {
+    { selected: f.selected, pending: f.pending, lastout: f.lastout, used: f.used, line: f.line, offset: f.offset, binary: f.binary, stop: f.stop, scanned: f.scanned, names: f.names, color: f.color, rest: text }
+}
+
+// Searches the lines that are complete in s.
+fn search(s: string, name: string, pats: string, none: boolean, o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }, f: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string }) -> { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string } {
+    n: int64 <- lines_end(s, o.eol);
+    case n <= f.scanned of {
+        true -> keep(f, s);
+        false -> {
+            sequence proc[mem(normal)]
+                L: lifetime <- fresh_lifetime();
+                rg: region(L, normal) <- alloc_region(normal);
+                b: buf(L, normal, int64, 2097152) <- alloc_buf(rg, 2097152);
+                _s: int64 <- set_syntax(o, rg, b);
+                _c: int64 <- grep_regex@compile(pats, none, rg, b);
+                _p: int64 <- grep_match@prepare(rg, b);
+                _r: int64 <- set_registers(o, f, rg, b);
+                _l: int64 <- lines(s, name, f.scanned, n, o.separator, rg, b);
+                out: { selected: int64, pending: int64, lastout: int64, used: int64, line: int64, offset: int64, binary: int64, stop: int64, scanned: int64, names: int64, color: int64, rest: string } <- after(s, n, o, f, rg, b)
+            produces
+                pure out
+            end
+        }
+    }
+}
+
+// What is wrong with the patterns: the number of an error (grep_regex), or 0.
+fn check(pats: string, none: boolean, o: { syntax: int64, icase: int64, whole: int64, invert: int64, count: int64, list: int64, quiet: int64, silent: int64, only: int64, numbers: int64, offsets: int64, zname: int64, eol: int64, before: int64, after: int64, max: int64, names: int64, color: int64, binary: int64, dirs: int64, devices: int64, tab: int64, separated: int64, separator: string, label: string }) -> int64 {
+    sequence proc[mem(normal)]
+        L: lifetime <- fresh_lifetime();
+        rg: region(L, normal) <- alloc_region(normal);
+        b: buf(L, normal, int64, 2097152) <- alloc_buf(rg, 2097152);
+        _s: int64 <- set_syntax(o, rg, b);
+        r: int64 <- grep_regex@compile(pats, none, rg, b)
+    produces
+        pure r
+    end
+}

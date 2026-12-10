@@ -1,0 +1,180 @@
+// mkdir_mode: the mode argument of -m, octal ("750") or symbolic ("u=rwx,g+s,o-w"), read as
+// chmod reads it, starting from a=rwx. Pure.
+//
+//   octal     [0-7]+                               at most 7777
+//   symbolic  [ugoa]* ( [-+=] ( [rwxXst]* | [ugo] | [0-7]+ ) )+   clauses, separated by commas
+//
+// A clause with no [ugoa] means everyone, less the bits of the umask.
+//
+// Besides the mode, parse/2 gives the bits the argument decides. The set-user-ID and
+// set-group-ID bits are among them only when the argument names them: a folder inherits
+// set-group-ID from its parent on some systems, and `-m 755` leaves that alone.
+module mkdir_mode;
+
+export parse/2;
+
+fn at(s: string, i: int64) -> int64 {
+    sequence proc[transport]
+        b: int64 <- byte_at(s, i)
+    produces
+        pure b
+    end
+}
+
+// The byte at i, or -1 at the end.
+fn peek_at(s: string, i: int64) -> int64 {
+    case i < length_bytes(s) of {
+        true -> at(s, i);
+        false -> 0 - 1
+    }
+}
+
+fn is_octal(b: int64) -> boolean {
+    b >= 48 and b <= 55
+}
+
+fn is_op(b: int64) -> boolean {
+    b == 43 or b == 45 or b == 61
+}
+
+// What the mode is so far (mode, and the bits decided). next is the next byte to read,
+// or -1 when the argument is wrong.
+fn invalid() -> { next: int64, mode: uint64, bits: uint64 } {
+    { next: 0 - 1, mode: 0, bits: 0 }
+}
+
+// The octal digits from i: their value (above 4095 when too large) and the index after them.
+fn octal(s: string, i: int64, acc: int64) -> (int64, int64) {
+    case is_octal(peek_at(s, i)) and acc <= 4095 of {
+        true -> octal(s, i + 1, acc * 8 + (at(s, i) - 48));
+        false -> (acc, i)
+    }
+}
+
+// ---- one change -----------------------------------------------------------------------------
+
+// The change "op value" applied to r, going on at next. who is the bits the clause is about,
+// 0 for none given. named is the bits the change spells out.
+fn apply(r: { next: int64, mode: uint64, bits: uint64 }, op: int64, value: uint64, named: uint64, who: uint64, mask: uint64, next: int64) -> { next: int64, mode: uint64, bits: uint64 } {
+    left_alone: uint64 <- 3072 band bnot named;
+    reach: uint64 <- case who == 0 of { true -> bnot mask; false -> who };
+    v: uint64 <- value band reach band bnot left_alone band 4095;
+    case op of {
+        43 -> { next: next, mode: r.mode bor v, bits: r.bits bor v };
+        45 -> { next: next, mode: r.mode band bnot v, bits: r.bits bor v };
+        _: int64 -> {
+            others: uint64 <- case who == 0 of { true -> 0; false -> bnot who };
+            kept: uint64 <- others bor left_alone;
+            { next: next, mode: (r.mode band kept) bor v, bits: r.bits bor (4095 band bnot kept) }
+        }
+    }
+}
+
+// The bits of the permission letters from i, and the index after them. X is x: a folder is
+// always searchable by X's rule.
+fn letters(s: string, i: int64, acc: uint64) -> { bits: uint64, next: int64 } {
+    case peek_at(s, i) of {
+        114 -> letters(s, i + 1, acc bor 292);
+        119 -> letters(s, i + 1, acc bor 146);
+        120 -> letters(s, i + 1, acc bor 73);
+        88 -> letters(s, i + 1, acc bor 73);
+        115 -> letters(s, i + 1, acc bor 3072);
+        116 -> letters(s, i + 1, acc bor 512);
+        _: int64 -> { bits: acc, next: i }
+    }
+}
+
+// The permissions (0 to 7) as user, group and other bits at once.
+fn spread(p: uint64) -> uint64 {
+    three: uint64 <- p band 7;
+    (three shl 6) bor (three shl 3) bor three
+}
+
+// "g=u": the permissions of user (6), group (3) or other (0) so far.
+fn copied(r: { next: int64, mode: uint64, bits: uint64 }, s: string, i: int64, who: uint64, mask: uint64, shift: int64) -> { next: int64, mode: uint64, bits: uint64 } {
+    apply(r, at(s, i), spread(r.mode shr shift), 0, who, mask, i + 2)
+}
+
+// ---- clauses --------------------------------------------------------------------------------
+
+// The change whose operator is at i.
+fn change(s: string, i: int64, who: uint64, mask: uint64, r: { next: int64, mode: uint64, bits: uint64 }) -> { next: int64, mode: uint64, bits: uint64 } {
+    case peek_at(s, i + 1) of {
+        117 -> copied(r, s, i, who, mask, 6);
+        103 -> copied(r, s, i, who, mask, 3);
+        111 -> copied(r, s, i, who, mask, 0);
+        b: int64 -> case is_octal(b) of {
+            true -> {
+                d: (int64, int64) <- octal(s, i + 1, 0);
+                (value: int64, next: int64) <- d;
+                after: int64 <- peek_at(s, next);
+                case value <= 4095 and who == 0 and (after == 44 or after < 0) of {
+                    true -> apply(r, at(s, i), to_uint64(value), 4095, 4095, mask, next);
+                    false -> invalid()
+                }
+            };
+            false -> {
+                p: { bits: uint64, next: int64 } <- letters(s, i + 1, 0);
+                named: uint64 <- case who == 0 of { true -> p.bits; false -> p.bits band who };
+                apply(r, at(s, i), p.bits, named, who, mask, p.next)
+            }
+        }
+    }
+}
+
+// The changes of one clause, from the operator at i, then the clauses after it.
+fn changes(s: string, i: int64, who: uint64, mask: uint64, r: { next: int64, mode: uint64, bits: uint64 }) -> { next: int64, mode: uint64, bits: uint64 } {
+    done: { next: int64, mode: uint64, bits: uint64 } <- change(s, i, who, mask, r);
+    case done.next < 0 of {
+        true -> done;
+        false -> {
+            b: int64 <- peek_at(s, done.next);
+            case is_op(b) of {
+                true -> changes(s, done.next, who, mask, done);
+                false -> case b of {
+                    44 -> clause(s, done.next + 1, 0, mask, done);
+                    _: int64 -> case b < 0 of { true -> done; false -> invalid() }
+                }
+            }
+        }
+    }
+}
+
+// A clause: the [ugoa] letters from i, then its changes.
+fn clause(s: string, i: int64, who: uint64, mask: uint64, r: { next: int64, mode: uint64, bits: uint64 }) -> { next: int64, mode: uint64, bits: uint64 } {
+    b: int64 <- peek_at(s, i);
+    case b of {
+        117 -> clause(s, i + 1, who bor 2496, mask, r);
+        103 -> clause(s, i + 1, who bor 1080, mask, r);
+        111 -> clause(s, i + 1, who bor 519, mask, r);
+        97 -> clause(s, i + 1, who bor 4095, mask, r);
+        _: int64 -> case is_op(b) of {
+            true -> changes(s, i, who, mask, r);
+            false -> invalid()
+        }
+    }
+}
+
+fn octal_mode(s: string) -> { next: int64, mode: uint64, bits: uint64 } {
+    d: (int64, int64) <- octal(s, 0, 0);
+    (value: int64, next: int64) <- d;
+    case value <= 4095 and next == length_bytes(s) of {
+        false -> invalid();
+        true -> {
+            v: uint64 <- to_uint64(value);
+            // Five digits or more spell out the set-ID bits even when they are 0.
+            named: uint64 <- case next < 5 of { true -> (v band 3072) bor 1023; false -> 4095 };
+            { next: next, mode: v, bits: named }
+        }
+    }
+}
+
+// The mode -m asks for, and the bits it decides, under the umask mask. ok is false when s is
+// not a mode.
+fn parse(s: string, mask: int64) -> { ok: boolean, mode: int64, bits: int64 } {
+    r: { next: int64, mode: uint64, bits: uint64 } <- case is_octal(peek_at(s, 0)) of {
+        true -> octal_mode(s);
+        false -> clause(s, 0, 0, to_uint64(mask), { next: 0, mode: 511, bits: 0 })
+    };
+    { ok: r.next >= 0, mode: to_int64(r.mode), bits: to_int64(r.bits) }
+}

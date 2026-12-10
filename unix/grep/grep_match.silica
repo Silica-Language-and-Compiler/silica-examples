@@ -1,0 +1,528 @@
+// grep_match: finds matches with a program of grep_regex.
+//
+// A program without back-references runs as a DFA, built as the text needs it: a state is a set
+// of instructions, and the table has where each byte leads from each state. Reading a byte is
+// one step through the table, whatever the pattern. When the table is full it is cleared.
+//
+// A state also knows what was before it (0 the start of the line, 1 not a word, 2 a word), for
+// ^, \<, \b and the like; a byte's closure is made knowing what is after, too. 4 is added for an
+// anchored state, which finds how far a match goes; the others find whether the line has one.
+//
+// A table entry, 0 until it is made:
+//   searching   256 * state, or 1: the line matches, or 2: the line ended without a match
+//   anchored    256 * state (0: no state, the match can not go on) + 1, or + 2 when the text up to
+//               here matches
+//
+// With back-references the DFA only picks the lines that could match (it takes a back-reference
+// for any text at all), and a backtracker decides.
+module grep_match;
+
+use grep_cells;
+use grep_text;
+
+export prepare/2;
+export next_line/5;
+export span/6;
+
+// ---- closures -------------------------------------------------------------------------------
+
+// Whether an assertion holds between what is before (0 line start, 1 other, 2 word) and what is
+// after (0 line end, 1 other, 2 word).
+fn holds(kind: int64, before: int64, next: int64) -> boolean {
+    case kind of {
+        0 -> before == 0;
+        1 -> next == 0;
+        2 -> before != 2 and next == 2;
+        3 -> before == 2 and next != 2;
+        4 -> (before == 2) != (next == 2);
+        5 -> (before == 2) == (next == 2);
+        6 -> before != 2;
+        _: int64 -> next != 2
+    }
+}
+
+fn keep(pc: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    n: int64 <- grep_cells@get(rg, b, 16);
+    _: int64 <- grep_cells@put(rg, b, 1290240 + n, pc);
+    grep_cells@put(rg, b, 16, n + 1)
+}
+
+// Adds the instructions that can be reached from pc without reading to the list.
+fn reach(pc: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    case grep_cells@get(rg, b, 1228800 + pc) == grep_cells@get(rg, b, 15) of {
+        true -> 0;
+        false -> {
+            _m: int64 <- grep_cells@put(rg, b, 1228800 + pc, grep_cells@get(rg, b, 15));
+            x: int64 <- grep_cells@get(rg, b, 1048577 + 3 * pc);
+            case grep_cells@get(rg, b, 1048576 + 3 * pc) of {
+                0 -> grep_cells@put(rg, b, 17, 1);
+                1 -> keep(pc, rg, b);
+                2 -> {
+                    _: int64 <- reach(pc + x, rg, b);
+                    reach(pc + grep_cells@get(rg, b, 1048578 + 3 * pc), rg, b)
+                };
+                3 -> reach(pc + x, rg, b);
+                4 -> case holds(x, grep_cells@get(rg, b, 30), grep_cells@get(rg, b, 31)) of {
+                    true -> reach(pc + 1, rg, b);
+                    false -> 0
+                };
+                6 -> {
+                    _: int64 <- keep(pc, rg, b);
+                    reach(pc + 1, rg, b)
+                };
+                _: int64 -> reach(pc + 1, rg, b)
+            }
+        }
+    }
+}
+
+fn reach_all(cell: int64, stop: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    case cell >= stop of {
+        true -> 0;
+        false -> {
+            _: int64 <- reach(grep_cells@get(rg, b, cell), rg, b);
+            reach_all(cell + 1, stop, rg, b)
+        }
+    }
+}
+
+// The instructions after the listed ones that read byte c, written over the list: their number.
+fn read_byte(i: int64, n: int64, c: int64, kept: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    case i >= n of {
+        true -> kept;
+        false -> {
+            pc: int64 <- grep_cells@get(rg, b, 1290240 + i);
+            cell: int64 <- 1048576 + 3 * pc;
+            case grep_cells@get(rg, b, cell) == 6 of {
+                true -> {
+                    _: int64 <- grep_cells@put(rg, b, 1290240 + kept, pc);
+                    read_byte(i + 1, n, c, kept + 1, rg, b)
+                };
+                false -> case c >= grep_cells@get(rg, b, cell + 1) and c <= grep_cells@get(rg, b, cell + 2) of {
+                    true -> {
+                        _: int64 <- grep_cells@put(rg, b, 1290240 + kept, pc + 1);
+                        read_byte(i + 1, n, c, kept + 1, rg, b)
+                    };
+                    false -> read_byte(i + 1, n, c, kept, rg, b)
+                }
+            }
+        }
+    }
+}
+
+// ---- states ---------------------------------------------------------------------------------
+
+fn hash_list(i: int64, n: int64, h: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    case i >= n of {
+        true -> h;
+        false -> hash_list(i + 1, n, (h * 31 + grep_cells@get(rg, b, 1290240 + i) + 1) % 1000000007, rg, b)
+    }
+}
+
+fn same_list(cell: int64, i: int64, n: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> boolean {
+    case i >= n of {
+        true -> true;
+        false -> grep_cells@get(rg, b, cell + i) == grep_cells@get(rg, b, 1290240 + i) and same_list(cell, i + 1, n, rg, b)
+    }
+}
+
+fn copy_list(cell: int64, i: int64, n: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    case i >= n of {
+        true -> 0;
+        false -> {
+            _: int64 <- grep_cells@put(rg, b, cell + i, grep_cells@get(rg, b, 1290240 + i));
+            copy_list(cell, i + 1, n, rg, b)
+        }
+    }
+}
+
+// The state of the n listed instructions in context, from place k of the hash table on; 0 when
+// there is none yet.
+fn lookup(k: int64, n: int64, context: int64, h: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    id: int64 <- grep_cells@get(rg, b, 1768064 + k);
+    case id of {
+        0 -> 0;
+        _: int64 -> {
+            m: int64 <- 1751680 + 4 * id;
+            case grep_cells@get(rg, b, m + 3) == h and grep_cells@get(rg, b, m + 2) == context and grep_cells@get(rg, b, m + 1) == n and same_list(grep_cells@get(rg, b, m), 0, n, rg, b) of {
+                true -> id;
+                false -> lookup((k + 1) % 16384, n, context, h, rg, b)
+            }
+        }
+    }
+}
+
+// Puts the state id in the hash table, at the first free place from k on.
+fn enter(k: int64, id: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    case grep_cells@get(rg, b, 1768064 + k) of {
+        0 -> grep_cells@put(rg, b, 1768064 + k, id);
+        _: int64 -> enter((k + 1) % 16384, id, rg, b)
+    }
+}
+
+// A new state of the n listed instructions in context.
+fn new_state(n: int64, context: int64, h: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    id: int64 <- grep_cells@get(rg, b, 18) + 1;
+    m: int64 <- 1751680 + 4 * id;
+    cell: int64 <- grep_cells@get(rg, b, 19);
+    _i: int64 <- grep_cells@put(rg, b, 18, id);
+    _c: int64 <- copy_list(cell, 0, n, rg, b);
+    _t: int64 <- grep_cells@put(rg, b, 19, cell + n);
+    _a: int64 <- grep_cells@put(rg, b, m, cell);
+    _n: int64 <- grep_cells@put(rg, b, m + 1, n);
+    _x: int64 <- grep_cells@put(rg, b, m + 2, context);
+    _h: int64 <- grep_cells@put(rg, b, m + 3, h);
+    id
+}
+
+fn clear(cell: int64, stop: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    case cell >= stop of {
+        true -> 0;
+        false -> {
+            _: int64 <- grep_cells@put(rg, b, cell, 0);
+            clear(cell + 1, stop, rg, b)
+        }
+    }
+}
+
+// State 1 searches from the start of a line; 2, 3 and 4 are anchored, at the start of a line,
+// after no word and after a word. They are not in the hash table.
+fn prepare(rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    saved: int64 <- grep_cells@get(rg, b, 1290240);
+    _s: int64 <- grep_cells@put(rg, b, 18, 0);
+    _f: int64 <- grep_cells@put(rg, b, 19, 1351680);
+    _w: int64 <- case grep_cells@get(rg, b, 24) of { 0 -> grep_cells@put(rg, b, 24, 1788800); _: int64 -> 0 };
+    _a: int64 <- new_state(0, 0, 0 - 1, rg, b);
+    _z: int64 <- grep_cells@put(rg, b, 1290240, 0);
+    _b: int64 <- new_state(1, 4, 0 - 1, rg, b);
+    _c: int64 <- new_state(1, 5, 0 - 1, rg, b);
+    _d: int64 <- new_state(1, 6, 0 - 1, rg, b);
+    grep_cells@put(rg, b, 1290240, saved)
+}
+
+// The state of the n listed instructions in context, made when it is not there.
+fn state_of(n: int64, context: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    h: int64 <- hash_list(0, n, 7 + context, rg, b);
+    found: int64 <- lookup(h % 16384, n, context, h, rg, b);
+    case found of {
+        0 -> {
+            _: int64 <- case grep_cells@get(rg, b, 18) >= 4094 or grep_cells@get(rg, b, 19) + n > 1751678 of {
+                false -> 0;
+                true -> {
+                    _c: int64 <- clear(256, 256 * (grep_cells@get(rg, b, 18) + 1), rg, b);
+                    _h: int64 <- clear(1768064, 1784448, rg, b);
+                    _t: int64 <- grep_cells@put(rg, b, 20, grep_cells@get(rg, b, 20) + 1);
+                    prepare(rg, b)
+                }
+            };
+            id: int64 <- new_state(n, context, h, rg, b);
+            _e: int64 <- enter(h % 16384, id, rg, b);
+            id
+        };
+        id: int64 -> id
+    }
+}
+
+// Finds what the pattern's start leads to on byte c in a context, unless that is known. The
+// three cells for it get the place of the instructions after c, their number + 1 (0: not known)
+// and whether the pattern matches before c.
+fn from_start(context: int64, c: int64, next: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    start: int64 <- 1786496 + 3 * (256 * context + c);
+    case grep_cells@get(rg, b, start + 1) of {
+        0 -> {
+            _b: int64 <- grep_cells@put(rg, b, 30, context);
+            _n: int64 <- grep_cells@put(rg, b, 31, next);
+            _g: int64 <- grep_cells@put(rg, b, 15, grep_cells@get(rg, b, 15) + 1);
+            _l: int64 <- grep_cells@put(rg, b, 16, 0);
+            _m: int64 <- grep_cells@put(rg, b, 17, 0);
+            _r: int64 <- reach(0, rg, b);
+            n: int64 <- read_byte(0, grep_cells@get(rg, b, 16), c, 0, rg, b);
+            _o: int64 <- case grep_cells@get(rg, b, 24) + n > 2097152 of {
+                false -> 0;
+                true -> {
+                    _c: int64 <- clear(1786496, 1788800, rg, b);
+                    grep_cells@put(rg, b, 24, 1788800)
+                }
+            };
+            cell: int64 <- grep_cells@get(rg, b, 24);
+            _p: int64 <- copy_list(cell, 0, n, rg, b);
+            _t: int64 <- grep_cells@put(rg, b, 24, cell + n);
+            _x: int64 <- grep_cells@put(rg, b, start, cell);
+            _y: int64 <- grep_cells@put(rg, b, start + 2, grep_cells@get(rg, b, 17));
+            grep_cells@put(rg, b, start + 1, n + 1)
+        };
+        _: int64 -> 0
+    }
+}
+
+fn mark_list(i: int64, n: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    case i >= n of {
+        true -> 0;
+        false -> {
+            _: int64 <- grep_cells@put(rg, b, 1228800 + grep_cells@get(rg, b, 1290240 + i), grep_cells@get(rg, b, 15));
+            mark_list(i + 1, n, rg, b)
+        }
+    }
+}
+
+// Adds the instructions from cell to stop that are not marked to the n listed ones.
+fn add_unmarked(cell: int64, stop: int64, n: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    case cell >= stop of {
+        true -> n;
+        false -> {
+            pc: int64 <- grep_cells@get(rg, b, cell);
+            case grep_cells@get(rg, b, 1228800 + pc) == grep_cells@get(rg, b, 15) of {
+                true -> add_unmarked(cell + 1, stop, n, rg, b);
+                false -> {
+                    _: int64 <- grep_cells@put(rg, b, 1290240 + n, pc);
+                    add_unmarked(cell + 1, stop, n + 1, rg, b)
+                }
+            }
+        }
+    }
+}
+
+// Adds what the pattern's start leads to to the n listed instructions; their number then.
+fn with_start(start: int64, n: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    _g: int64 <- grep_cells@put(rg, b, 15, grep_cells@get(rg, b, 15) + 1);
+    _m: int64 <- mark_list(0, n, rg, b);
+    cell: int64 <- grep_cells@get(rg, b, start);
+    add_unmarked(cell, cell + grep_cells@get(rg, b, start + 1) - 1, n, rg, b)
+}
+
+// Makes the table's entry for byte c in the state whose row is at base.
+fn make_entry(base: int64, c: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    m: int64 <- 1751680 + base / 64;
+    context: int64 <- grep_cells@get(rg, b, m + 2);
+    anchored: boolean <- context >= 4;
+    start: int64 <- 1786496 + 3 * (256 * (context % 4) + c);
+    ended: boolean <- c == grep_cells@get(rg, b, 5);
+    next: int64 <- case ended of {
+        true -> 0;
+        false -> case grep_text@is_word(c) of { true -> 2; false -> 1 }
+    };
+    _f: int64 <- case anchored of { true -> 0; false -> from_start(context, c, next, rg, b) };
+    _b: int64 <- grep_cells@put(rg, b, 30, context % 4);
+    _n: int64 <- grep_cells@put(rg, b, 31, next);
+    _g: int64 <- grep_cells@put(rg, b, 15, grep_cells@get(rg, b, 15) + 1);
+    _l: int64 <- grep_cells@put(rg, b, 16, 0);
+    _m: int64 <- grep_cells@put(rg, b, 17, case anchored of { true -> 0; false -> grep_cells@get(rg, b, start + 2) });
+    _r: int64 <- reach_all(grep_cells@get(rg, b, m), grep_cells@get(rg, b, m) + grep_cells@get(rg, b, m + 1), rg, b);
+    matched: boolean <- grep_cells@get(rg, b, 17) == 1;
+    times: int64 <- grep_cells@get(rg, b, 20);
+    v: int64 <- case anchored of {
+        false -> case matched of {
+            true -> 1;
+            false -> case ended of {
+                true -> 2;
+                false -> 256 * state_of(with_start(start, read_byte(0, grep_cells@get(rg, b, 16), c, 0, rg, b), rg, b), next, rg, b)
+            }
+        };
+        true -> {
+            n: int64 <- case ended of { true -> 0; false -> read_byte(0, grep_cells@get(rg, b, 16), c, 0, rg, b) };
+            accept: int64 <- case matched of { true -> 2; false -> 1 };
+            case n of {
+                0 -> accept;
+                _: int64 -> accept + 256 * state_of(n, 4 + next, rg, b)
+            }
+        }
+    };
+    case grep_cells@get(rg, b, 20) == times of {
+        true -> grep_cells@put(rg, b, base + c, v);
+        false -> v
+    }
+}
+
+// ---- searching ------------------------------------------------------------------------------
+
+// Reads from i, in the state whose row is at base, in the line that starts at start. The result
+// is the start of the first line that matches, or n when none does. s ends with a whole line at n.
+// Register 22 gets a place in that line.
+fn scan(s: string, i: int64, n: int64, base: int64, start: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    case i >= n of {
+        true -> n;
+        false -> {
+            sequence proc[mem(normal), transport]
+                c: int64 <- byte_at(s, i);
+                known: int64 <- read_buf(b, base + c);
+                v: int64 <- case known of { 0 -> make_entry(base, c, rg, b); _: int64 -> known }
+            produces
+                pure case v >= 256 of {
+                    true -> scan(s, i + 1, n, v, start, rg, b);
+                    false -> case v == 2 of {
+                        true -> scan(s, i + 1, n, 256, i + 1, rg, b);
+                        false -> matched_at(i, start, rg, b)
+                    }
+                }
+            end
+        }
+    }
+}
+
+fn matched_at(i: int64, start: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    _: int64 <- grep_cells@put(rg, b, 22, i);
+    start
+}
+
+// The start of the first line from i (a line's start) to n that matches, or n. Registers 21 and
+// 22 get the line's start and end.
+fn next_line(s: string, i: int64, n: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    start: int64 <- scan(s, i, n, 256, i, rg, b);
+    case start >= n of {
+        true -> n;
+        false -> {
+            e: int64 <- grep_text@find(s, grep_cells@get(rg, b, 22), n, grep_cells@get(rg, b, 5));
+            _s: int64 <- grep_cells@put(rg, b, 21, start);
+            _e: int64 <- grep_cells@put(rg, b, 22, e);
+            case grep_cells@get(rg, b, 28) == 0 or tries(s, start, false, rg, b) >= 0 of {
+                true -> start;
+                false -> next_line(s, e + 1, n, rg, b)
+            }
+        }
+    }
+}
+
+// ---- where a match is -----------------------------------------------------------------------
+
+// What is before position i: 0 the start of the line, 1 not a word, 2 a word.
+fn before_at(s: string, i: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    case i <= grep_cells@get(rg, b, 21) of {
+        true -> 0;
+        false -> case grep_text@is_word(grep_text@at(s, i - 1)) of { true -> 2; false -> 1 }
+    }
+}
+
+// How far the anchored match goes on from i: the end of the longest match, or best. The byte at
+// the line's end stops it.
+fn longest(s: string, i: int64, base: int64, best: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    sequence proc[mem(normal), transport]
+        c: int64 <- byte_at(s, i);
+        known: int64 <- read_buf(b, base + c);
+        v: int64 <- case known of { 0 -> make_entry(base, c, rg, b); _: int64 -> known }
+    produces
+        pure case v of {
+            1 -> best;
+            2 -> i;
+            _: int64 -> longest(s, i + 1, v / 256 * 256, case v % 256 of { 2 -> i; _: int64 -> best }, rg, b)
+        }
+    end
+}
+
+// The first place from i on in the line where an anchored match starts, or -1. Register 23 gets
+// its end.
+fn starts(s: string, i: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    case i > grep_cells@get(rg, b, 22) of {
+        true -> 0 - 1;
+        false -> {
+            e: int64 <- longest(s, i, 256 * (2 + before_at(s, i, rg, b)), 0 - 1, rg, b);
+            case e < 0 of {
+                true -> starts(s, i + 1, rg, b);
+                false -> {
+                    _: int64 <- grep_cells@put(rg, b, 23, e);
+                    i
+                }
+            }
+        }
+    }
+}
+
+// The leftmost longest match from i on in the line of start to stop: its start, or -1. Register
+// 23 gets its end.
+fn span(s: string, i: int64, start: int64, stop: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    _s: int64 <- grep_cells@put(rg, b, 21, start);
+    _e: int64 <- grep_cells@put(rg, b, 22, stop);
+    case grep_cells@get(rg, b, 28) of {
+        0 -> starts(s, i, rg, b);
+        _: int64 -> tries(s, i, true, rg, b)
+    }
+}
+
+// ---- back-references ------------------------------------------------------------------------
+
+// Runs the backtracker from each place from i on in the line. The result is the first place a
+// match starts, or -1. With far, register 23 gets the end of the longest match there.
+fn tries(s: string, i: int64, far: boolean, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    case i > grep_cells@get(rg, b, 22) of {
+        true -> 0 - 1;
+        false -> {
+            _b: int64 <- grep_cells@put(rg, b, 23, 0 - 1);
+            found: int64 <- back(s, 0, i, far, rg, b);
+            case found == 1 or grep_cells@get(rg, b, 23) >= 0 of {
+                true -> i;
+                false -> tries(s, i + 1, far, rg, b)
+            }
+        }
+    }
+}
+
+// Sets a capture cell for the rest of the run, and puts it back when that fails.
+fn back_set(s: string, pc: int64, at: int64, far: boolean, cell: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    old: int64 <- grep_cells@get(rg, b, cell);
+    _n: int64 <- grep_cells@put(rg, b, cell, at + 1);
+    r: int64 <- back(s, pc + 1, at, far, rg, b);
+    _o: int64 <- grep_cells@put(rg, b, cell, old);
+    r
+}
+
+fn fold(c: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    case grep_cells@get(rg, b, 3) == 1 and c >= 65 and c <= 90 of { true -> c + 32; false -> c }
+}
+
+fn same_text(s: string, i: int64, j: int64, n: int64, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> boolean {
+    case n <= 0 of {
+        true -> true;
+        false -> fold(grep_text@at(s, i), rg, b) == fold(grep_text@at(s, j), rg, b) and same_text(s, i + 1, j + 1, n - 1, rg, b)
+    }
+}
+
+// The run at instruction pc and position at: 1 when it found a match and looks no further. With
+// far it tries everything and keeps the farthest end in register 23.
+fn back(s: string, pc: int64, at: int64, far: boolean, rg: region(L, normal), b: buf(L, normal, int64, 2097152)) -> int64 {
+    cell: int64 <- 1048576 + 3 * pc;
+    x: int64 <- grep_cells@get(rg, b, cell + 1);
+    stop: int64 <- grep_cells@get(rg, b, 22);
+    case grep_cells@get(rg, b, cell) of {
+        0 -> {
+            _: int64 <- case at > grep_cells@get(rg, b, 23) of { true -> grep_cells@put(rg, b, 23, at); false -> 0 };
+            case not far or at == stop of { true -> 1; false -> 0 }
+        };
+        1 -> {
+            c: int64 <- case at < stop of { true -> grep_text@at(s, at); false -> 0 - 1 };
+            case c >= x and c <= grep_cells@get(rg, b, cell + 2) of {
+                true -> back(s, pc + 1, at + 1, far, rg, b);
+                false -> 0
+            }
+        };
+        2 -> case back(s, pc + x, at, far, rg, b) of {
+            0 -> back(s, pc + grep_cells@get(rg, b, cell + 2), at, far, rg, b);
+            r: int64 -> r
+        };
+        3 -> back(s, pc + x, at, far, rg, b);
+        4 -> {
+            next: int64 <- case at < stop of {
+                false -> 0;
+                true -> case grep_text@is_word(grep_text@at(s, at)) of { true -> 2; false -> 1 }
+            };
+            case holds(x, before_at(s, at, rg, b), next) of {
+                true -> back(s, pc + 1, at, far, rg, b);
+                false -> 0
+            }
+        };
+        6 -> {
+            from: int64 <- grep_cells@get(rg, b, 1784448 + x);
+            n: int64 <- grep_cells@get(rg, b, 1784449 + x) - from;
+            case from > 0 and n >= 0 and at + n <= stop of {
+                false -> 0;
+                true -> case same_text(s, from - 1, at, n, rg, b) of {
+                    true -> back(s, pc + 1, at + n, far, rg, b);
+                    false -> 0
+                }
+            }
+        };
+        8 -> case grep_cells@get(rg, b, 1784448 + x) == at + 1 of {
+            true -> back(s, pc + 2, at, far, rg, b);
+            false -> back(s, pc + 1, at, far, rg, b)
+        };
+        _: int64 -> back_set(s, pc, at, far, 1784448 + x, rg, b)
+    }
+}
