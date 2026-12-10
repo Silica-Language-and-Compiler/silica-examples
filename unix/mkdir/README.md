@@ -19,11 +19,10 @@ could not be or the command line was wrong.
 
 The program makes its system calls through two extensions,
 [`fs`](https://github.com/Silica-Language-and-Compiler/extension-fs) and
-[`process`](https://github.com/Silica-Language-and-Compiler/extension-process), so install them
-into `ext/` first. From the `silica-examples` root:
+[`process`](https://github.com/Silica-Language-and-Compiler/extension-process), which the first
+build installs into `ext/` (see [`silica.bom`](silica.bom)). From the `silica-examples` root:
 
 ```console
-$ bash unix/mkdir/ci-setup.sh       # silica install fs and process, into unix/mkdir/ext
 $ silica run unix/mkdir -- -pv a/b/c
 mkdir: created directory 'a'
 mkdir: created directory 'a/b'
@@ -40,7 +39,8 @@ The program itself is `unix/mkdir/.silica-build/mkdir/mkdir`, which you can run 
 | [`mkdir_options.silica`](mkdir_options.silica) | The command line |
 | [`mkdir_mode.silica`](mkdir_mode.silica) | `-m` modes |
 | [`mkdir_path.silica`](mkdir_path.silica) | The folders to make, in order, with the parents `-p` adds |
-| [`ci-setup.sh`](ci-setup.sh), [`ci.sh`](ci.sh) | Install the extensions; then make folders and check modes, messages and exit statuses |
+| [`silica.bom`](silica.bom) | The extensions, which a build installs |
+| [`ci.sh`](ci.sh) | Makes folders and checks modes, messages and exit statuses |
 
 Silica cannot make a folder by itself, so the extensions' FFI workers do it: `fs` runs `mkdir`
 and `chmod`, and `process` reads the umask. Their C comes with them, and the `silica` CLI builds

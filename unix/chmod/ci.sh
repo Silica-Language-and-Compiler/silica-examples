@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # CI check for unix/chmod. .github/scripts/run-examples.sh runs it from the repository root
-# after ci-setup.sh and `silica build unix/chmod`. It changes modes in a scratch folder and checks them, the
+# after `silica build unix/chmod`. It changes modes in a scratch folder and checks them, the
 # messages and the exit statuses.
 set -uo pipefail
 

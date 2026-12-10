@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # CI check for unix/mkdir. .github/scripts/run-examples.sh runs it from the repository root
-# after ci-setup.sh and `silica build unix/mkdir`. It makes folders in a scratch folder and checks the modes,
+# after `silica build unix/mkdir`. It makes folders in a scratch folder and checks the modes,
 # the messages and the exit statuses.
 set -uo pipefail
 

@@ -27,11 +27,10 @@ given. It is 1 when something could not be removed or the command line was wrong
 
 The program uses two extensions,
 [`fs`](https://github.com/Silica-Language-and-Compiler/extension-fs) and
-[`io`](https://github.com/Silica-Language-and-Compiler/extension-io), so install them into
-`ext/` first. From the `silica-examples` root:
+[`io`](https://github.com/Silica-Language-and-Compiler/extension-io), which the first build
+installs into `ext/` (see [`silica.bom`](silica.bom)). From the `silica-examples` root:
 
 ```console
-$ bash unix/rm/ci-setup.sh          # silica install fs, and io, into unix/rm/ext
 $ mkdir -p a/b && touch a/b/c
 $ silica run unix/rm -- -rv a
 removed 'a/b/c'
@@ -50,7 +49,8 @@ directly.
 | [`rm_options.silica`](rm_options.silica) | The command line |
 | [`rm_rules.silica`](rm_rules.silica) | What `rm` refuses, and when it asks |
 | [`rm_reply.silica`](rm_reply.silica) | The extensions' answers, as `rm` uses them |
-| [`ci-setup.sh`](ci-setup.sh), [`ci.sh`](ci.sh) | Install the extensions; then remove things in a scratch folder and check the messages and what is left |
+| [`silica.bom`](silica.bom) | The extensions, which a build installs |
+| [`ci.sh`](ci.sh) | Removes things in a scratch folder and checks the messages and what is left |
 
 This example has no C of its own. The FFI worker of `fs` walks the folders and removes things,
 and the worker of `io` asks the questions. The main module is named `dangerous_rm` because it

@@ -9,8 +9,8 @@
 # picked up without changing this script or the workflow. For each example:
 #
 #   0. If the folder has a ci-setup.sh, it runs first, with bash from the repository root, and
-#      must exit 0. Add one when the build needs something first, such as an extension
-#      installed with `silica install` into the example's ext/ folder.
+#      must exit 0. Add one when the build needs something first. Extensions need none:
+#      `silica build` installs those that the example's silica.bom lists.
 #   1. `silica build <example>` must succeed.
 #   2. If the folder has a ci.sh, it runs with bash from the repository root and must exit 0.
 #      Add one when the example needs setup first, never exits on its own (a server), or prints

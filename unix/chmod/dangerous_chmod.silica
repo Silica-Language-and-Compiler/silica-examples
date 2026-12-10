@@ -5,7 +5,7 @@
 // It does what GNU chmod does, option for option; see README.md.
 //
 // Silica has no built-in for modes or folders, so the system calls are made by the FFI workers of
-// three extensions (path looks, fs changes, process knows the umask; see ci-setup.sh). The
+// three extensions (path looks, fs changes, process knows the umask; see silica.bom). The
 // changer actor below casts them one request at a time and goes on when the answer comes back as
 // a (:path_reply, raw), (:fs_reply, raw) or (:process_reply, raw) message. Its phase says what
 // it waits for:

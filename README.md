@@ -105,10 +105,9 @@ $ silica sildat read-log-file/app.log read-log-file/__ignore__app.sildat --capac
 $ silica run read-log-file
 ```
 
-The `unix` commands (all but `echo`) reach the operating system through the extensions [`path`](https://github.com/Silica-Language-and-Compiler/extension-path), [`fs`](https://github.com/Silica-Language-and-Compiler/extension-fs), [`io`](https://github.com/Silica-Language-and-Compiler/extension-io) and [`process`](https://github.com/Silica-Language-and-Compiler/extension-process). Each has a `ci-setup.sh` that installs the ones it uses, so run that first. Arguments after `--` go to the program:
+The `unix` commands (all but `echo`) reach the operating system through the extensions [`path`](https://github.com/Silica-Language-and-Compiler/extension-path), [`fs`](https://github.com/Silica-Language-and-Compiler/extension-fs), [`io`](https://github.com/Silica-Language-and-Compiler/extension-io) and [`process`](https://github.com/Silica-Language-and-Compiler/extension-process). Each lists the ones it uses in its `silica.bom`, and the first build installs them. Arguments after `--` go to the program:
 
 ```console
-$ bash unix/ls/ci-setup.sh
 $ silica run unix/ls -- -lah unix
 ```
 
@@ -123,7 +122,9 @@ Each pull request builds, runs and checks every example on macOS (Apple Silicon)
 1. `silica build <folder>` succeeds, and
 2. `silica run <folder>` exits with status 0 or 2 (`:ok`) within 3 minutes.
 
-If the build needs something first, such as an extension installed with `silica install` into the example's `ext/` folder, add a `ci-setup.sh`. It runs before step 1, with `bash` from the repository root, and it must exit 0. `ext/` folders are not committed. See [`unix/ls/ci-setup.sh`](unix/ls/ci-setup.sh).
+If the example uses an extension, run `silica install <name>` in its folder and commit the `silica.bom` that this creates: every build installs what it lists. `ext/` folders are not committed. See [`unix/ls/silica.bom`](unix/ls/silica.bom). To try a local build of an extension, `silica install` its zip in the example's folder, and `git checkout` the `silica.bom` when you are done.
+
+If the build needs anything else first, add a `ci-setup.sh`. It runs before step 1, with `bash` from the repository root, and it must exit 0.
 
 If an example needs setup first, never exits on its own (like a server), or prints output worth checking, add a `ci.sh` to its folder. It then runs in place of step 2, with `bash` from the repository root, and it must exit 0. Anything it leaves running is stopped afterwards. See [`read-log-file/ci.sh`](read-log-file/ci.sh) and [`simple-web-server/ci.sh`](simple-web-server/ci.sh) for examples.
 
