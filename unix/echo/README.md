@@ -36,7 +36,10 @@ The program itself is `unix/echo/.silica-build/echo/echo`, which you can run dir
 
 [`main.silica`](main.silica) is the whole program. Unlike [`unix/ls`](../ls/) and
 [`unix/mkdir`](../mkdir/) it asks nothing of the operating system but its arguments and
-standard output, so it needs no C and no actors, and its name does not start with `dangerous_`.
+standard output, so it needs no C, and its name does not start with `dangerous_`.
+
+An actor does the work, because a long argument list recurses deeply: `main` runs on the
+operating system's stack (8 MB on most Linux systems), while an actor's grows as it needs to.
 
 The output is gathered as a list of byte values, made into one string with `bytes_of`, and
 printed with one `print`. Silica strings hold any byte, so `\0` prints a real NUL.

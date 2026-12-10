@@ -22,7 +22,7 @@ Small, runnable programs written in [Silica](https://github.com/Silica-Language-
 | [`unix/cd`](unix/cd/) | `cd` rewritten from scratch: `-L`, `-P`, `-`, `CDPATH` and logical `..`, with a small bash and zsh function that moves the shell to the folder the Silica program finds |
 | [`unix/chmod`](unix/chmod/) | `chmod` rewritten from scratch with every GNU option: octal and symbolic modes, `-R` with `-H`/`-L`/`-P`, `-v`, `-c` and `--reference` |
 | [`unix/cp`](unix/cp/) | `cp` rewritten from scratch with GNU's options: `-r`, `-a`, `-p`, `-i`, `-u`, backups, hard and symbolic links and `--parents` |
-| [`unix/echo`](unix/echo/) | `echo` rewritten from scratch in pure Silica, no C and no actors: `-n`, `-e`, `-E` and every GNU escape, byte for byte (NUL included) |
+| [`unix/echo`](unix/echo/) | `echo` rewritten from scratch in pure Silica, with no C: `-n`, `-e`, `-E` and every GNU escape, byte for byte (NUL included) |
 | [`unix/grep`](unix/grep/) | `grep` rewritten from scratch with GNU's options and its own UTF-8 regular-expression engine: a lazy DFA in a mutable buffer, and a backtracker for back-references |
 | [`unix/ls`](unix/ls/) | `ls` rewritten from scratch: `-l`, `-a`, `-R`, `-t`, `-S`, `-h`, `-F` and terminal-width columns, reading the file system through the `path` extension's FFI worker, with an actor that runs one request at a time |
 | [`unix/mkdir`](unix/mkdir/) | `mkdir` rewritten from scratch with every GNU option: `-p`, `-v` and `-m` with octal and symbolic modes |
