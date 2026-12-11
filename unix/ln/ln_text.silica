@@ -1,0 +1,208 @@
+// ln_text: strings, paths and numbers. Pure.
+module ln_text;
+
+export at/2;
+export slice/3;
+export no_strings/0;
+export push/2;
+export reverse/1;
+export has/2;
+export split/2;
+export field/2;
+export count/1;
+export first/1;
+export rest/1;
+export number/1;
+export decimal/1;
+export quoted/1;
+export stripped/1;
+export base/1;
+export parent/1;
+export join/2;
+
+fn at(s: string, i: int64) -> int64 {
+    sequence proc[transport]
+        b: int64 <- byte_at(s, i)
+    produces
+        pure b
+    end
+}
+
+fn slice(s: string, start: int64, stop: int64) -> string {
+    sequence proc[mem(normal), transport]
+        out: string <- byte_slice(s, start, stop)
+    produces
+        pure out
+    end
+}
+
+// ---- lists ----------------------------------------------------------------------------------
+
+fn no_strings() -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        xs: List[string, mem(normal)] <- empty[string, mem(normal)]()
+    produces
+        pure xs
+    end
+}
+
+fn push(s: string, xs: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        more: List[string, mem(normal)] <- prepend[string, mem(normal)](s, xs)
+    produces
+        pure more
+    end
+}
+
+fn reverse_onto(xs: List[string, mem(normal)], acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case xs of {
+        []: List[string, mem(normal)] -> acc;
+        [h: string, t: List[string, mem(normal)]] -> reverse_onto(t, push(h, acc))
+    }
+}
+
+fn reverse(xs: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    reverse_onto(xs, no_strings())
+}
+
+fn has(xs: List[string, mem(normal)], s: string) -> boolean {
+    case xs of {
+        []: List[string, mem(normal)] -> false;
+        [h: string, t: List[string, mem(normal)]] -> case h == s of {
+            true -> true;
+            false -> has(t, s)
+        }
+    }
+}
+
+fn count(xs: List[string, mem(normal)]) -> int64 {
+    count_on(xs, 0)
+}
+
+fn count_on(xs: List[string, mem(normal)], n: int64) -> int64 {
+    case xs of {
+        []: List[string, mem(normal)] -> n;
+        [_h: string, t: List[string, mem(normal)]] -> count_on(t, n + 1)
+    }
+}
+
+fn first(xs: List[string, mem(normal)]) -> string {
+    case xs of {
+        []: List[string, mem(normal)] -> "";
+        [h: string, _t: List[string, mem(normal)]] -> h
+    }
+}
+
+fn rest(xs: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case xs of {
+        []: List[string, mem(normal)] -> xs;
+        [_h: string, t: List[string, mem(normal)]] -> t
+    }
+}
+
+// The index of byte b in s from i on, or s's length.
+fn find(s: string, b: int64, i: int64) -> int64 {
+    case i >= length_bytes(s) of {
+        true -> i;
+        false -> case at(s, i) == b of { true -> i; false -> find(s, b, i + 1) }
+    }
+}
+
+fn split_from(s: string, b: int64, i: int64, acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case i >= length_bytes(s) of {
+        true -> reverse(acc);
+        false -> {
+            j: int64 <- find(s, b, i);
+            split_from(s, b, j + 1, push(slice(s, i, j), acc))
+        }
+    }
+}
+
+// The pieces of s between the bytes b; a b at the end starts no piece.
+fn split(s: string, b: int64) -> List[string, mem(normal)] {
+    split_from(s, b, 0, no_strings())
+}
+
+// The piece of xs at index i, "" when there is none.
+fn field(xs: List[string, mem(normal)], i: int64) -> string {
+    case xs of {
+        []: List[string, mem(normal)] -> "";
+        [h: string, t: List[string, mem(normal)]] -> case i == 0 of { true -> h; false -> field(t, i - 1) }
+    }
+}
+
+// ---- numbers --------------------------------------------------------------------------------
+
+fn number_from(s: string, i: int64, acc: int64) -> int64 {
+    case i >= length_bytes(s) of {
+        true -> acc;
+        false -> number_from(s, i + 1, acc * 10 + (at(s, i) - 48))
+    }
+}
+
+// A decimal number, perhaps with a '-'.
+fn number(s: string) -> int64 {
+    case starts_with(s, "-") of {
+        true -> 0 - number_from(s, 1, 0);
+        false -> number_from(s, 0, 0)
+    }
+}
+
+fn digit(d: int64) -> string {
+    slice("01234567890", d, d + 1)
+}
+
+// n, which is not negative, in decimal.
+fn decimal(n: int64) -> string {
+    case n < 10 of {
+        true -> digit(n);
+        false -> concat(decimal(n / 10), digit(n % 10))
+    }
+}
+
+// ---- paths ----------------------------------------------------------------------------------
+
+fn quoted(s: string) -> string {
+    concat(concat("'", s), "'")
+}
+
+// p without the slashes at its end ("/" stays).
+fn stripped(p: string) -> string {
+    n: int64 <- length_bytes(p);
+    case n > 1 and ends_with(p, "/") of {
+        true -> stripped(slice(p, 0, n - 1));
+        false -> p
+    }
+}
+
+// Where the last name of p (which has no slash at its end) starts.
+fn base_start(p: string, i: int64) -> int64 {
+    case i < 1 of {
+        true -> 0;
+        false -> case at(p, i - 1) == 47 of { true -> i; false -> base_start(p, i - 1) }
+    }
+}
+
+// The last name of p, "" for "/".
+fn base(p: string) -> string {
+    s: string <- stripped(p);
+    n: int64 <- length_bytes(s);
+    slice(s, base_start(s, n), n)
+}
+
+// The folder that holds p's last name.
+fn parent(p: string) -> string {
+    s: string <- stripped(p);
+    i: int64 <- base_start(s, length_bytes(s));
+    case i == 0 of {
+        true -> ".";
+        false -> stripped(slice(s, 0, i))
+    }
+}
+
+fn join(dir: string, name: string) -> string {
+    case ends_with(dir, "/") of {
+        true -> concat(dir, name);
+        false -> concat(concat(dir, "/"), name)
+    }
+}

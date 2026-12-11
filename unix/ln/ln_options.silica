@@ -1,0 +1,251 @@
+// ln_options: the command line of ln. Pure.
+//
+// Options and files may be mixed. Short options may be grouped; -t and -S take the rest of
+// their group or the next argument. A long option may be shortened to any prefix that fits
+// only one. "--" ends the options; "-" alone is a file.
+//
+// The options are one record (Silica has no type aliases, so its type is written out):
+//   symbolic -s         ask     :no, :force (-f) or :ask (-i); the last one given wins
+//   verbose  -v         exact   -T         nofollow  -n       relative  -r
+//   logical  -L, undone by -P              dirs      -d, -F
+//   targeted, target    whether -t was given, and its folder
+//   backup   :none, or :wanted with -b, --backup or -S; main turns :wanted into :simple,
+//            :numbered or :existing by control (--backup's argument) and the environment
+//   suffix   -S's argument, "" when there is none
+//
+// The result's act is :run, :help, :version, or :bad with the message (after "ln: ") in bad;
+// :fatal is :bad without the pointer to --help.
+module ln_options;
+
+use ln_text;
+
+export parse/1;
+export set/3;
+export one_of/2;
+
+fn join3(a: string, b: string, c: string) -> string {
+    concat(concat(a, b), c)
+}
+
+// ---- the options ----------------------------------------------------------------------------
+
+// o with one option changed: key names the change, and v is its argument.
+fn set(o: { symbolic: boolean, ask: atom, verbose: boolean, exact: boolean, nofollow: boolean, relative: boolean, logical: boolean, dirs: boolean, targeted: boolean, target: string, backup: atom, control: string, suffix: string }, key: atom, v: string) -> { symbolic: boolean, ask: atom, verbose: boolean, exact: boolean, nofollow: boolean, relative: boolean, logical: boolean, dirs: boolean, targeted: boolean, target: string, backup: atom, control: string, suffix: string } {
+    {
+        symbolic: o.symbolic or key == :symbolic,
+        ask: case key of { :force -> :force; :ask -> :ask; _: atom -> o.ask },
+        verbose: o.verbose or key == :verbose,
+        exact: o.exact or key == :exact,
+        nofollow: o.nofollow or key == :nofollow,
+        relative: o.relative or key == :relative,
+        logical: case key of { :logical -> true; :physical -> false; _: atom -> o.logical },
+        dirs: o.dirs or key == :dirs,
+        targeted: o.targeted or key == :target,
+        target: case key of { :target -> v; _: atom -> o.target },
+        backup: case key of { :backup -> :wanted; :control -> :wanted; :suffix -> :wanted; :simple -> :simple; :numbered -> :numbered; :existing -> :existing; :no_backup -> :none; _: atom -> o.backup },
+        control: case key of { :control -> v; _: atom -> o.control },
+        suffix: case key of { :suffix -> v; :default_suffix -> v; _: atom -> o.suffix }
+    }
+}
+
+fn defaults() -> { symbolic: boolean, ask: atom, verbose: boolean, exact: boolean, nofollow: boolean, relative: boolean, logical: boolean, dirs: boolean, targeted: boolean, target: string, backup: atom, control: string, suffix: string } {
+    { symbolic: false, ask: :no, verbose: false, exact: false, nofollow: false, relative: false, logical: false, dirs: false, targeted: false, target: "", backup: :none, control: "", suffix: "" }
+}
+
+fn result(o: { symbolic: boolean, ask: atom, verbose: boolean, exact: boolean, nofollow: boolean, relative: boolean, logical: boolean, dirs: boolean, targeted: boolean, target: string, backup: atom, control: string, suffix: string }, files: List[string, mem(normal)], act: atom, bad: string) -> { opts: { symbolic: boolean, ask: atom, verbose: boolean, exact: boolean, nofollow: boolean, relative: boolean, logical: boolean, dirs: boolean, targeted: boolean, target: string, backup: atom, control: string, suffix: string }, files: List[string, mem(normal)], act: atom, bad: string } {
+    { opts: o, files: ln_text@reverse(files), act: act, bad: bad }
+}
+
+// ---- words ----------------------------------------------------------------------------------
+
+fn matching(word: string, words: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case words of {
+        []: List[string, mem(normal)] -> words;
+        [h: string, t: List[string, mem(normal)]] -> case starts_with(h, word) of {
+            true -> ln_text@push(h, matching(word, t));
+            false -> matching(word, t)
+        }
+    }
+}
+
+// The word of words (separated by spaces) that w is, or is the start of; "" when none is or
+// it could be more than one.
+fn one_of(w: string, words: string) -> string {
+    all: List[string, mem(normal)] <- ln_text@split(words, 32);
+    found: List[string, mem(normal)] <- matching(w, all);
+    case ln_text@has(all, w) of {
+        true -> w;
+        false -> case ln_text@count(found) == 1 of { true -> ln_text@first(found); false -> "" }
+    }
+}
+
+fn listed(names: List[string, mem(normal)]) -> string {
+    case names of {
+        []: List[string, mem(normal)] -> "";
+        [h: string, t: List[string, mem(normal)]] -> concat(join3(" '--", h, "'"), listed(t))
+    }
+}
+
+// ---- the options by name --------------------------------------------------------------------
+
+// The long option that a letter stands for, "" for an unknown letter.
+fn letter_name(c: int64) -> string {
+    case c of {
+        98 -> "backup";
+        100 -> "directory";
+        70 -> "directory";
+        102 -> "force";
+        105 -> "interactive";
+        76 -> "logical";
+        110 -> "no-dereference";
+        80 -> "physical";
+        114 -> "relative";
+        115 -> "symbolic";
+        118 -> "verbose";
+        84 -> "no-target-directory";
+        116 -> "target-directory";
+        83 -> "suffix";
+        _: int64 -> ""
+    }
+}
+
+// What an option without an argument does.
+fn flag_key(name: string) -> atom {
+    case name of {
+        "backup" -> :backup;
+        "directory" -> :dirs;
+        "force" -> :force;
+        "interactive" -> :ask;
+        "logical" -> :logical;
+        "no-dereference" -> :nofollow;
+        "physical" -> :physical;
+        "relative" -> :relative;
+        "symbolic" -> :symbolic;
+        "verbose" -> :verbose;
+        "no-target-directory" -> :exact;
+        _: string -> :nothing
+    }
+}
+
+// Whether an option takes an argument.
+fn takes(name: string) -> atom {
+    case name of {
+        "target-directory" -> :always;
+        "suffix" -> :always;
+        "backup" -> :maybe;
+        _: string -> :never
+    }
+}
+
+// The option name with its argument v, and then the arguments after it.
+fn valued(name: string, v: string, after: List[string, mem(normal)], o: { symbolic: boolean, ask: atom, verbose: boolean, exact: boolean, nofollow: boolean, relative: boolean, logical: boolean, dirs: boolean, targeted: boolean, target: string, backup: atom, control: string, suffix: string }, files: List[string, mem(normal)]) -> { opts: { symbolic: boolean, ask: atom, verbose: boolean, exact: boolean, nofollow: boolean, relative: boolean, logical: boolean, dirs: boolean, targeted: boolean, target: string, backup: atom, control: string, suffix: string }, files: List[string, mem(normal)], act: atom, bad: string } {
+    case name of {
+        "target-directory" -> case o.targeted of {
+            true -> result(o, files, :fatal, "multiple target directories specified");
+            false -> walk(after, set(o, :target, v), files)
+        };
+        "suffix" -> walk(after, set(o, :suffix, v), files);
+        _: string -> walk(after, set(o, :control, v), files)
+    }
+}
+
+// An option whose argument is the next of args.
+fn valued_next(name: string, args: List[string, mem(normal)], o: { symbolic: boolean, ask: atom, verbose: boolean, exact: boolean, nofollow: boolean, relative: boolean, logical: boolean, dirs: boolean, targeted: boolean, target: string, backup: atom, control: string, suffix: string }, files: List[string, mem(normal)], missing: string) -> { opts: { symbolic: boolean, ask: atom, verbose: boolean, exact: boolean, nofollow: boolean, relative: boolean, logical: boolean, dirs: boolean, targeted: boolean, target: string, backup: atom, control: string, suffix: string }, files: List[string, mem(normal)], act: atom, bad: string } {
+    case args of {
+        []: List[string, mem(normal)] -> result(o, files, :bad, missing);
+        [h: string, t: List[string, mem(normal)]] -> valued(name, h, t, o, files)
+    }
+}
+
+// The letters of a group from index i; after is the arguments after it.
+fn letters(arg: string, i: int64, after: List[string, mem(normal)], o: { symbolic: boolean, ask: atom, verbose: boolean, exact: boolean, nofollow: boolean, relative: boolean, logical: boolean, dirs: boolean, targeted: boolean, target: string, backup: atom, control: string, suffix: string }, files: List[string, mem(normal)]) -> { opts: { symbolic: boolean, ask: atom, verbose: boolean, exact: boolean, nofollow: boolean, relative: boolean, logical: boolean, dirs: boolean, targeted: boolean, target: string, backup: atom, control: string, suffix: string }, files: List[string, mem(normal)], act: atom, bad: string } {
+    n: int64 <- length_bytes(arg);
+    case i >= n of {
+        true -> walk(after, o, files);
+        false -> {
+            name: string <- letter_name(ln_text@at(arg, i));
+            letter: string <- ln_text@slice(arg, i, i + 1);
+            case name == "" of {
+                true -> result(o, files, :bad, join3("invalid option -- '", letter, "'"));
+                false -> case takes(name) == :always of {
+                    false -> letters(arg, i + 1, after, set(o, flag_key(name), ""), files);
+                    true -> case i + 1 < n of {
+                        true -> valued(name, ln_text@slice(arg, i + 1, n), after, o, files);
+                        false -> valued_next(name, after, o, files, join3("option requires an argument -- '", letter, "'"))
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The long option name. has_value says whether "=value" came with it.
+fn long_option(name: string, has_value: boolean, value: string, after: List[string, mem(normal)], o: { symbolic: boolean, ask: atom, verbose: boolean, exact: boolean, nofollow: boolean, relative: boolean, logical: boolean, dirs: boolean, targeted: boolean, target: string, backup: atom, control: string, suffix: string }, files: List[string, mem(normal)]) -> { opts: { symbolic: boolean, ask: atom, verbose: boolean, exact: boolean, nofollow: boolean, relative: boolean, logical: boolean, dirs: boolean, targeted: boolean, target: string, backup: atom, control: string, suffix: string }, files: List[string, mem(normal)], act: atom, bad: string } {
+    case has_value of {
+        true -> case takes(name) == :never of {
+            true -> result(o, files, :bad, join3("option '--", name, "' doesn't allow an argument"));
+            false -> valued(name, value, after, o, files)
+        };
+        false -> case takes(name) == :always of {
+            true -> valued_next(name, after, o, files, join3("option '--", name, "' requires an argument"));
+            false -> case name of {
+                "help" -> result(o, files, :help, "");
+                "version" -> result(o, files, :version, "");
+                _: string -> walk(after, set(o, flag_key(name), ""), files)
+            }
+        }
+    }
+}
+
+fn long_names() -> List[string, mem(normal)] {
+    ln_text@split("backup directory force interactive logical no-dereference no-target-directory physical relative suffix symbolic target-directory verbose help version", 32)
+}
+
+// The argument arg, which starts with "--" and is longer.
+fn long(arg: string, after: List[string, mem(normal)], o: { symbolic: boolean, ask: atom, verbose: boolean, exact: boolean, nofollow: boolean, relative: boolean, logical: boolean, dirs: boolean, targeted: boolean, target: string, backup: atom, control: string, suffix: string }, files: List[string, mem(normal)]) -> { opts: { symbolic: boolean, ask: atom, verbose: boolean, exact: boolean, nofollow: boolean, relative: boolean, logical: boolean, dirs: boolean, targeted: boolean, target: string, backup: atom, control: string, suffix: string }, files: List[string, mem(normal)], act: atom, bad: string } {
+    n: int64 <- length_bytes(arg);
+    given: string <- ln_text@first(ln_text@split(ln_text@slice(arg, 2, n), 61));
+    eq: int64 <- length_bytes(given) + 2;
+    value: string <- case eq < n of { true -> ln_text@slice(arg, eq + 1, n); false -> "" };
+    // An option's full name is that option, whatever longer ones it is the start of.
+    found: List[string, mem(normal)] <- case ln_text@has(long_names(), given) of {
+        true -> ln_text@push(given, ln_text@no_strings());
+        false -> matching(given, long_names())
+    };
+    case ln_text@count(found) of {
+        0 -> result(o, files, :bad, join3("unrecognized option '", arg, "'"));
+        1 -> long_option(ln_text@first(found), eq < n, value, after, o, files);
+        _: int64 -> result(o, files, :bad, concat(join3("option '", arg, "' is ambiguous; possibilities:"), listed(found)))
+    }
+}
+
+// ---- the command line -----------------------------------------------------------------------
+
+fn all_files(args: List[string, mem(normal)], o: { symbolic: boolean, ask: atom, verbose: boolean, exact: boolean, nofollow: boolean, relative: boolean, logical: boolean, dirs: boolean, targeted: boolean, target: string, backup: atom, control: string, suffix: string }, files: List[string, mem(normal)]) -> { opts: { symbolic: boolean, ask: atom, verbose: boolean, exact: boolean, nofollow: boolean, relative: boolean, logical: boolean, dirs: boolean, targeted: boolean, target: string, backup: atom, control: string, suffix: string }, files: List[string, mem(normal)], act: atom, bad: string } {
+    case args of {
+        []: List[string, mem(normal)] -> result(o, files, :run, "");
+        [h: string, t: List[string, mem(normal)]] -> all_files(t, o, ln_text@push(h, files))
+    }
+}
+
+// files holds the files so far, the last first.
+fn walk(args: List[string, mem(normal)], o: { symbolic: boolean, ask: atom, verbose: boolean, exact: boolean, nofollow: boolean, relative: boolean, logical: boolean, dirs: boolean, targeted: boolean, target: string, backup: atom, control: string, suffix: string }, files: List[string, mem(normal)]) -> { opts: { symbolic: boolean, ask: atom, verbose: boolean, exact: boolean, nofollow: boolean, relative: boolean, logical: boolean, dirs: boolean, targeted: boolean, target: string, backup: atom, control: string, suffix: string }, files: List[string, mem(normal)], act: atom, bad: string } {
+    case args of {
+        []: List[string, mem(normal)] -> result(o, files, :run, "");
+        [h: string, t: List[string, mem(normal)]] -> case starts_with(h, "-") and length_bytes(h) > 1 of {
+            false -> walk(t, o, ln_text@push(h, files));
+            true -> case h == "--" of {
+                true -> all_files(t, o, files);
+                false -> case starts_with(h, "--") of {
+                    true -> long(h, t, o, files);
+                    false -> letters(h, 1, t, o, files)
+                }
+            }
+        }
+    }
+}
+
+// The options and files of a command line (program_args()).
+fn parse(args: List[string, mem(normal)]) -> { opts: { symbolic: boolean, ask: atom, verbose: boolean, exact: boolean, nofollow: boolean, relative: boolean, logical: boolean, dirs: boolean, targeted: boolean, target: string, backup: atom, control: string, suffix: string }, files: List[string, mem(normal)], act: atom, bad: string } {
+    walk(args, defaults(), ln_text@no_strings())
+}

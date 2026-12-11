@@ -1,0 +1,305 @@
+// tail_options: the command line of tail. Pure.
+//
+//   tail [-c [+]NUM] [-n [+]NUM] [-qvz] [--] [file ...]
+//   tail -NUM[bcl] [file]          the old form; also +NUM[bcl]
+//
+// Options and files may be mixed. Short options may be grouped, and a long option may be
+// shortened to any prefix that fits only one. "--" ends the options; "-" alone is a file name
+// (standard input).
+//
+// The options are one record (Silica has no type aliases, so its type is written out):
+//   count    how many lines or bytes
+//   over     they are what to pass over at the start (+NUM), not what to print at the end
+//   by_byte  bytes, not lines
+//   ends     the byte that ends a line: 10, or 0 with -z
+//   headers  print names above files: 0 when there are several, 1 never, 2 always
+//
+// The result's act is :run, :help, :version, :bad with the message (after "tail: ") in bad, or
+// :wrong, which is the same without pointing at --help.
+module tail_options;
+
+export parse/1;
+
+use tail_text;
+use tail_number;
+
+fn result(o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)], act: atom, bad: string) -> { opts: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)], act: atom, bad: string } {
+    // "+3" starts at the third line: two are passed over.
+    count: int64 <- case o.count > 0 and o.over of { true -> o.count - 1; false -> o.count };
+    final: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 } <- counted(o, count, o.over, o.by_byte);
+    { opts: final, files: tail_text@reversed(files, tail_text@none()), act: act, bad: bad }
+}
+
+// ---- single options -------------------------------------------------------------------------
+
+// o with -q, -v or -z.
+fn with(o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, c: int64) -> { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 } {
+    {
+        count: o.count,
+        over: o.over,
+        by_byte: o.by_byte,
+        ends: case c of { 122 -> 0; _: int64 -> o.ends },
+        headers: case c of { 113 -> 1; 118 -> 2; _: int64 -> o.headers }
+    }
+}
+
+fn counted(o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, n: int64, over: boolean, by_byte: boolean) -> { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 } {
+    { count: n, over: over, by_byte: by_byte, ends: o.ends, headers: o.headers }
+}
+
+// -c (bytes) or -n with the argument text. As in GNU tail, once there was a "+" it stays.
+fn amount(by_byte: boolean, text: string, rest: List[string, mem(normal)], o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)]) -> { opts: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)], act: atom, bad: string } {
+    signed: boolean <- starts_with(text, "+") or starts_with(text, "-");
+    bare: string <- case signed of { true -> tail_text@slice(text, 1, length_bytes(text)); false -> text };
+    n: int64 <- tail_number@parse(bare);
+    case n < 0 of {
+        false -> walk(rest, counted(o, n, o.over or starts_with(text, "+"), by_byte), files);
+        true -> {
+            what: string <- case by_byte of { true -> "invalid number of bytes: '"; false -> "invalid number of lines: '" };
+            shown: string <- case starts_with(text, "-") of { true -> bare; false -> text };
+            result(o, files, :wrong, tail_text@join3(what, shown, "'"))
+        }
+    }
+}
+
+fn no_following(option: string, o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)]) -> { opts: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)], act: atom, bad: string } {
+    result(o, files, :bad, tail_text@join3("option '", option, "' is not supported: this tail does not follow files"))
+}
+
+// ---- short options --------------------------------------------------------------------------
+
+// The letter c, at index i of a group, takes an argument: the rest of the group, or the next one.
+fn letter_amount(arg: string, i: int64, c: int64, rest: List[string, mem(normal)], o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)]) -> { opts: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)], act: atom, bad: string } {
+    case i + 1 < length_bytes(arg) of {
+        true -> amount(c == 99, tail_text@slice(arg, i + 1, length_bytes(arg)), rest, o, files);
+        false -> case rest of {
+            []: List[string, mem(normal)] -> result(o, files, :bad, tail_text@join3("option requires an argument -- '", tail_text@slice(arg, i, i + 1), "'"));
+            [h: string, t: List[string, mem(normal)]] -> amount(c == 99, h, t, o, files)
+        }
+    }
+}
+
+// The letters of a group from index i; rest is the arguments after it.
+fn letters(arg: string, i: int64, rest: List[string, mem(normal)], o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)]) -> { opts: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)], act: atom, bad: string } {
+    case i >= length_bytes(arg) of {
+        true -> walk(rest, o, files);
+        false -> {
+            c: int64 <- tail_text@at(arg, i);
+            letter: string <- tail_text@slice(arg, i, i + 1);
+            case c == 99 or c == 110 of {
+                true -> letter_amount(arg, i, c, rest, o, files);
+                false -> case c == 113 or c == 118 or c == 122 of {
+                    true -> letters(arg, i + 1, rest, with(o, c), files);
+                    false -> case c == 102 or c == 70 or c == 115 of {
+                        true -> no_following(concat("-", letter), o, files);
+                        false -> case tail_number@is_digit(c) of {
+                            true -> result(o, files, :wrong, concat("option used in invalid context -- ", letter));
+                            false -> result(o, files, :bad, tail_text@join3("invalid option -- '", letter, "'"))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- long options ---------------------------------------------------------------------------
+
+fn add2(a: string, b: string, xs: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    tail_text@push(a, tail_text@push(b, xs))
+}
+
+fn long_names() -> List[string, mem(normal)] {
+    add2("bytes", "follow", add2("lines", "max-unchanged-stats", add2("pid", "quiet", add2("retry", "silent", add2("sleep-interval", "verbose", add2("zero-terminated", "help", tail_text@push("version", tail_text@none())))))))
+}
+
+// The names that start with name, or name alone when it is one of them.
+fn matching(name: string, names: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case names of {
+        []: List[string, mem(normal)] -> names;
+        [h: string, t: List[string, mem(normal)]] -> case h == name of {
+            true -> tail_text@push(h, tail_text@none());
+            false -> {
+                more: List[string, mem(normal)] <- matching(name, t);
+                case starts_with(h, name) and (name == "" or not (first(more) == name)) of {
+                    true -> tail_text@push(h, more);
+                    false -> more
+                }
+            }
+        }
+    }
+}
+
+fn size(xs: List[string, mem(normal)]) -> int64 {
+    case xs of {
+        []: List[string, mem(normal)] -> 0;
+        [_h: string, t: List[string, mem(normal)]] -> 1 + size(t)
+    }
+}
+
+fn first(xs: List[string, mem(normal)]) -> string {
+    case xs of {
+        []: List[string, mem(normal)] -> "";
+        [h: string, _t: List[string, mem(normal)]] -> h
+    }
+}
+
+fn listed(names: List[string, mem(normal)]) -> string {
+    case names of {
+        []: List[string, mem(normal)] -> "";
+        [h: string, t: List[string, mem(normal)]] -> concat(tail_text@join3(" '--", h, "'"), listed(t))
+    }
+}
+
+// The index of the first '=' in s, or its length.
+fn equals_at(s: string, i: int64) -> int64 {
+    case i >= length_bytes(s) of {
+        true -> i;
+        false -> case tail_text@at(s, i) == 61 of { true -> i; false -> equals_at(s, i + 1) }
+    }
+}
+
+// --bytes or --lines: the argument is after the '=' at eq, or the next one.
+fn long_amount(name: string, arg: string, eq: int64, rest: List[string, mem(normal)], o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)]) -> { opts: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)], act: atom, bad: string } {
+    case eq < length_bytes(arg) of {
+        true -> amount(name == "bytes", tail_text@slice(arg, eq + 1, length_bytes(arg)), rest, o, files);
+        false -> case rest of {
+            []: List[string, mem(normal)] -> result(o, files, :bad, tail_text@join3("option '--", name, "' requires an argument"));
+            [h: string, t: List[string, mem(normal)]] -> amount(name == "bytes", h, t, o, files)
+        }
+    }
+}
+
+// The long option name, spelled out.
+fn long_option(name: string, arg: string, eq: int64, rest: List[string, mem(normal)], o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)]) -> { opts: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)], act: atom, bad: string } {
+    plain: boolean <- name == "quiet" or name == "silent" or name == "verbose" or name == "zero-terminated" or name == "help" or name == "version";
+    case name == "bytes" or name == "lines" of {
+        true -> long_amount(name, arg, eq, rest, o, files);
+        false -> case plain of {
+            false -> no_following(concat("--", name), o, files);
+            true -> case eq < length_bytes(arg) of {
+                true -> result(o, files, :bad, tail_text@join3("option '--", name, "' doesn't allow an argument"));
+                false -> case name of {
+                    "help" -> result(o, files, :help, "");
+                    "version" -> result(o, files, :version, "");
+                    "verbose" -> walk(rest, with(o, 118), files);
+                    "zero-terminated" -> walk(rest, with(o, 122), files);
+                    _: string -> walk(rest, with(o, 113), files)
+                }
+            }
+        }
+    }
+}
+
+// The argument arg, which starts with "--" and is longer.
+fn long(arg: string, rest: List[string, mem(normal)], o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)]) -> { opts: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)], act: atom, bad: string } {
+    eq: int64 <- equals_at(arg, 2);
+    found: List[string, mem(normal)] <- matching(tail_text@slice(arg, 2, eq), long_names());
+    case size(found) of {
+        0 -> result(o, files, :bad, tail_text@join3("unrecognized option '", arg, "'"));
+        1 -> long_option(first(found), arg, eq, rest, o, files);
+        _: int64 -> result(o, files, :bad, concat(tail_text@join3("option '", arg, "' is ambiguous; possibilities:"), listed(found)))
+    }
+}
+
+// ---- the command line -----------------------------------------------------------------------
+
+fn all_files(args: List[string, mem(normal)], o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)]) -> { opts: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)], act: atom, bad: string } {
+    case args of {
+        []: List[string, mem(normal)] -> result(o, files, :run, "");
+        [h: string, t: List[string, mem(normal)]] -> all_files(t, o, tail_text@push(h, files))
+    }
+}
+
+// files holds the files so far, the last first.
+fn walk(args: List[string, mem(normal)], o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)]) -> { opts: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)], act: atom, bad: string } {
+    case args of {
+        []: List[string, mem(normal)] -> result(o, files, :run, "");
+        [h: string, t: List[string, mem(normal)]] -> case starts_with(h, "-") and length_bytes(h) > 1 of {
+            false -> walk(t, o, tail_text@push(h, files));
+            true -> case h == "--" of {
+                true -> all_files(t, o, files);
+                false -> case starts_with(h, "--") of {
+                    true -> long(h, t, o, files);
+                    false -> letters(h, 1, t, o, files)
+                }
+            }
+        }
+    }
+}
+
+// ---- the old form ---------------------------------------------------------------------------
+
+// Whether what follows the first argument lets that be in the old form: at most one file, and
+// before it maybe "--".
+fn lone(rest: List[string, mem(normal)]) -> boolean {
+    case rest of {
+        []: List[string, mem(normal)] -> true;
+        [h: string, t: List[string, mem(normal)]] -> case h == "--" of {
+            true -> size(t) <= 1;
+            false -> size(t) == 0 and (h == "-" or not starts_with(h, "-"))
+        }
+    }
+}
+
+fn digits_end(s: string, i: int64) -> int64 {
+    case i >= length_bytes(s) of {
+        true -> i;
+        false -> case tail_number@is_digit(tail_text@at(s, i)) of { true -> digits_end(s, i + 1); false -> i }
+    }
+}
+
+// What follows the number of an old-form argument: one of these, or it is not one.
+fn old_ending(s: string) -> boolean {
+    case s of {
+        "" -> true;
+        "b" -> true;
+        "c" -> true;
+        "l" -> true;
+        "f" -> true;
+        "bf" -> true;
+        "cf" -> true;
+        "lf" -> true;
+        _: string -> false
+    }
+}
+
+// The number of an old-form argument: 10 when it has none, and in blocks of 512 with "b".
+fn old_count(digits: string, blocks: boolean) -> int64 {
+    tail_number@parse(concat(case digits of { "" -> "10"; _: string -> digits }, case blocks of { true -> "b"; false -> "" }))
+}
+
+// arg is in the old form: a sign, its number up to stop, and ending.
+fn old(arg: string, stop: int64, ending: string, rest: List[string, mem(normal)], o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }) -> { opts: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)], act: atom, bad: string } {
+    case starts_with(ending, "f") or length_bytes(ending) == 2 of {
+        true -> no_following(arg, o, tail_text@none());
+        false -> {
+            n: int64 <- old_count(tail_text@slice(arg, 1, stop), ending == "b");
+            walk(rest, counted(o, n, starts_with(arg, "+"), ending == "b" or ending == "c"), tail_text@none())
+        }
+    }
+}
+
+fn first_argument(arg: string, rest: List[string, mem(normal)], o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, args: List[string, mem(normal)]) -> { opts: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)], act: atom, bad: string } {
+    signed: boolean <- starts_with(arg, "+") or starts_with(arg, "-");
+    case signed and not (arg == "-") and not (arg == "-c") and lone(rest) of {
+        false -> walk(args, o, tail_text@none());
+        true -> {
+            stop: int64 <- digits_end(arg, 1);
+            ending: string <- tail_text@slice(arg, stop, length_bytes(arg));
+            case old_ending(ending) of {
+                true -> old(arg, stop, ending, rest, o);
+                false -> walk(args, o, tail_text@none())
+            }
+        }
+    }
+}
+
+// The options and files of a command line (program_args()).
+fn parse(args: List[string, mem(normal)]) -> { opts: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)], act: atom, bad: string } {
+    o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 } <- { count: 10, over: false, by_byte: false, ends: 10, headers: 0 };
+    case args of {
+        []: List[string, mem(normal)] -> walk(args, o, tail_text@none());
+        [h: string, t: List[string, mem(normal)]] -> first_argument(h, t, o, args)
+    }
+}

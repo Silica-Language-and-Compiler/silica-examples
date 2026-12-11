@@ -1,0 +1,417 @@
+// find_options: the command line of find, up to a list of tokens. Pure.
+//
+//   find [-H] [-L] [-P] [path ...] [expression]
+//
+// A token is one test, action, option, operator or parenthesis of the expression:
+//   op    what it is        cmp   1 for "+n", -1 for "-n", else 0
+//   n     its number        per   what the number counts (see find_tests)
+//   s     its argument, or how an operator was spelled
+//
+// The result's act is :run, :help, :version, or :bad with a message in bad. find_parse turns
+// the tokens into a program.
+module find_options;
+
+use find_text;
+use find_mode;
+
+export parse/1;
+export number_of/3;
+export has/2;
+
+fn push(s: string, xs: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        more: List[string, mem(normal)] <- prepend[string, mem(normal)](s, xs)
+    produces
+        pure more
+    end
+}
+
+fn no_strings() -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        xs: List[string, mem(normal)] <- empty[string, mem(normal)]()
+    produces
+        pure xs
+    end
+}
+
+fn reversed(xs: List[string, mem(normal)], acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case xs of {
+        []: List[string, mem(normal)] -> acc;
+        [h: string, t: List[string, mem(normal)]] -> reversed(t, push(h, acc))
+    }
+}
+
+fn no_tokens() -> List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)] {
+    sequence proc[mem(normal)]
+        xs: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)] <- empty[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)]()
+    produces
+        pure xs
+    end
+}
+
+fn push_token(k: { op: atom, cmp: int64, n: int64, per: int64, s: string }, xs: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)]) -> List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)] {
+    sequence proc[mem(normal)]
+        more: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)] <- prepend[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)](k, xs)
+    produces
+        pure more
+    end
+}
+
+fn reversed_tokens(xs: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)], acc: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)]) -> List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)] {
+    case xs of {
+        []: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)] -> acc;
+        [h: { op: atom, cmp: int64, n: int64, per: int64, s: string }, t: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)]] -> reversed_tokens(t, push_token(h, acc))
+    }
+}
+
+fn token(op: atom, cmp: int64, n: int64, per: int64, s: string) -> { op: atom, cmp: int64, n: int64, per: int64, s: string } {
+    { op: op, cmp: cmp, n: n, per: per, s: s }
+}
+
+fn join3(a: string, b: string, c: string) -> string {
+    concat(concat(a, b), c)
+}
+
+// "find: invalid argument `x' to `-links'"
+fn invalid(name: string, s: string) -> string {
+    concat(join3("invalid argument `", s, "' to `"), concat(name, "'"))
+}
+
+// ---- arguments ------------------------------------------------------------------------------
+
+// The digits from i to n - 1 as a number (a very long one counts as 10^15 or so), or -1.
+fn digits(s: string, i: int64, n: int64, acc: int64) -> int64 {
+    case i >= n of {
+        true -> acc;
+        false -> {
+            c: int64 <- find_text@at(s, i);
+            case c >= 48 and c <= 57 of {
+                true -> digits(s, i + 1, n, case acc > 100000000000000 of { true -> acc; false -> acc * 10 + c - 48 });
+                false -> 0 - 1
+            }
+        }
+    }
+}
+
+fn number(s: string, i: int64, n: int64) -> int64 {
+    case i < n of { true -> digits(s, i, n, 0); false -> 0 - 1 }
+}
+
+fn sign(s: string) -> int64 {
+    case starts_with(s, "+") of {
+        true -> 1;
+        false -> case starts_with(s, "-") of { true -> 0 - 1; false -> 0 }
+    }
+}
+
+// What an argument came to: a token, or why it is wrong.
+fn good(k: { op: atom, cmp: int64, n: int64, per: int64, s: string }) -> { bad: string, k: { op: atom, cmp: int64, n: int64, per: int64, s: string } } {
+    { bad: "", k: k }
+}
+
+fn wrong(why: string) -> { bad: string, k: { op: atom, cmp: int64, n: int64, per: int64, s: string } } {
+    { bad: why, k: token(:true, 0, 0, 0, "") }
+}
+
+// A number n, +n or -n.
+fn counted(op: atom, name: string, s: string, per: int64) -> { bad: string, k: { op: atom, cmp: int64, n: int64, per: int64, s: string } } {
+    c: int64 <- sign(s);
+    n: int64 <- number(s, c * c, length_bytes(s));
+    case n < 0 of {
+        true -> wrong(invalid(name, s));
+        false -> good(token(op, c, n, per, ""))
+    }
+}
+
+fn depth_of(op: atom, name: string, s: string) -> { bad: string, k: { op: atom, cmp: int64, n: int64, per: int64, s: string } } {
+    n: int64 <- number(s, 0, length_bytes(s));
+    case n < 0 of {
+        true -> wrong(concat(join3("Expected a positive decimal integer argument to ", name, ", but got '"), concat(s, "'")));
+        false -> good(token(op, 0, n, 0, ""))
+    }
+}
+
+fn unit_size(c: int64) -> int64 {
+    case c of {
+        98 -> 512;
+        99 -> 1;
+        119 -> 2;
+        107 -> 1024;
+        77 -> 1048576;
+        71 -> 1073741824;
+        _: int64 -> 0
+    }
+}
+
+fn size_of(s: string) -> { bad: string, k: { op: atom, cmp: int64, n: int64, per: int64, s: string } } {
+    n: int64 <- length_bytes(s);
+    case n of {
+        0 -> wrong("invalid null argument to -size");
+        _: int64 -> {
+            last: int64 <- find_text@at(s, n - 1);
+            plain: boolean <- last >= 48 and last <= 57;
+            per: int64 <- case plain of { true -> 512; false -> unit_size(last) };
+            stop: int64 <- case plain of { true -> n; false -> n - 1 };
+            c: int64 <- sign(s);
+            value: int64 <- number(s, c * c, stop);
+            case per of {
+                0 -> wrong(join3("invalid -size type `", find_text@slice(s, n - 1, n), "'"));
+                _: int64 -> case value < 0 of {
+                    true -> wrong(join3("invalid argument `", s, "' to -size"));
+                    false -> good(token(:size, c, value, per, ""))
+                }
+            }
+        }
+    }
+}
+
+// The letters of -type: "f" or "f,d,l". i is at a letter.
+fn type_error(s: string, i: int64, seen: string) -> string {
+    n: int64 <- length_bytes(s);
+    one: string <- find_text@slice(s, i, i + 1);
+    case contains("bcdpfls", one) of {
+        false -> join3("Unknown argument to -type: ", one, "");
+        true -> case contains(seen, one) of {
+            true -> join3("Duplicate file type '", one, "' in the argument list to -type.");
+            false -> case i + 1 < n of {
+                false -> "";
+                true -> case find_text@at(s, i + 1) == 44 of {
+                    false -> "Must separate multiple arguments to -type using: ','";
+                    true -> case i + 2 < n of {
+                        false -> "Last file type in list argument to -type is missing, i.e., list is ending on: ','";
+                        true -> type_error(s, i + 2, concat(seen, one))
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn type_of(s: string) -> { bad: string, k: { op: atom, cmp: int64, n: int64, per: int64, s: string } } {
+    why: string <- case s of { "" -> "Arguments to -type should contain at least one letter"; _: string -> type_error(s, 0, "") };
+    case why of { "" -> good(token(:type, 0, 0, 0, s)); _: string -> wrong(why) }
+}
+
+fn perm_of(s: string) -> { bad: string, k: { op: atom, cmp: int64, n: int64, per: int64, s: string } } {
+    c: int64 <- case starts_with(s, "/") of { true -> 1; false -> case starts_with(s, "-") of { true -> 0 - 1; false -> 0 } };
+    n: int64 <- find_mode@parse(find_text@slice(s, c * c, length_bytes(s)));
+    case n < 0 of {
+        true -> wrong(join3("invalid mode '", s, "'"));
+        false -> good(token(:perm, c, n, 0, ""))
+    }
+}
+
+fn owner_of(op: atom, by_id: atom, name: string, s: string) -> { bad: string, k: { op: atom, cmp: int64, n: int64, per: int64, s: string } } {
+    n: int64 <- number(s, 0, length_bytes(s));
+    case s == "" of {
+        true -> wrong(join3("The argument to ", name, " should not be empty"));
+        false -> case n < 0 of {
+            true -> good(token(op, 0, 0, 0, s));
+            false -> good(token(by_id, 0, n, 0, ""))
+        }
+    }
+}
+
+// The token of a test or option that takes an argument.
+fn with_argument(name: string, s: string) -> { bad: string, k: { op: atom, cmp: int64, n: int64, per: int64, s: string } } {
+    case name of {
+        "-name" -> good(token(:name, 0, 0, 0, s));
+        "-iname" -> good(token(:name, 0, 1, 0, s));
+        "-path" -> good(token(:path, 0, 0, 0, s));
+        "-wholename" -> good(token(:path, 0, 0, 0, s));
+        "-ipath" -> good(token(:path, 0, 1, 0, s));
+        "-iwholename" -> good(token(:path, 0, 1, 0, s));
+        "-newer" -> good(token(:newer, 0, 0, 0, s));
+        "-samefile" -> good(token(:samefile, 0, 0, 0, s));
+        "-type" -> type_of(s);
+        "-size" -> size_of(s);
+        "-perm" -> perm_of(s);
+        "-user" -> owner_of(:user, :uid, name, s);
+        "-group" -> owner_of(:group, :gid, name, s);
+        "-uid" -> counted(:uid, name, s, 0);
+        "-gid" -> counted(:gid, name, s, 0);
+        "-links" -> counted(:links, name, s, 0);
+        "-inum" -> counted(:inum, name, s, 0);
+        "-mtime" -> counted(:days, name, s, 1);
+        "-atime" -> counted(:days, name, s, 2);
+        "-ctime" -> counted(:days, name, s, 3);
+        "-mmin" -> counted(:mins, name, s, 1);
+        "-amin" -> counted(:mins, name, s, 2);
+        "-cmin" -> counted(:mins, name, s, 3);
+        "-maxdepth" -> depth_of(:maxdepth, name, s);
+        _: string -> depth_of(:mindepth, name, s)
+    }
+}
+
+fn takes_argument(name: string) -> boolean {
+    case name of {
+        "-name" -> true;
+        "-iname" -> true;
+        "-path" -> true;
+        "-wholename" -> true;
+        "-ipath" -> true;
+        "-iwholename" -> true;
+        "-newer" -> true;
+        "-samefile" -> true;
+        "-type" -> true;
+        "-size" -> true;
+        "-perm" -> true;
+        "-user" -> true;
+        "-group" -> true;
+        "-uid" -> true;
+        "-gid" -> true;
+        "-links" -> true;
+        "-inum" -> true;
+        "-mtime" -> true;
+        "-atime" -> true;
+        "-ctime" -> true;
+        "-mmin" -> true;
+        "-amin" -> true;
+        "-cmin" -> true;
+        "-maxdepth" -> true;
+        "-mindepth" -> true;
+        _: string -> false
+    }
+}
+
+// What stands alone: its op, :help and :version, :none for a name find does not know, and
+// :refused for a part of GNU find that is left out.
+fn alone(name: string) -> atom {
+    case name of {
+        "(" -> :open;
+        ")" -> :close;
+        "!" -> :not;
+        "-not" -> :not;
+        "-a" -> :and;
+        "-and" -> :and;
+        "-o" -> :or;
+        "-or" -> :or;
+        "," -> :comma;
+        "-print" -> :print;
+        "-print0" -> :print0;
+        "-prune" -> :prune;
+        "-quit" -> :quit;
+        "-true" -> :true;
+        "-false" -> :false;
+        "-empty" -> :empty;
+        "-depth" -> :depth;
+        "-d" -> :depth;
+        "-xdev" -> :xdev;
+        "-mount" -> :xdev;
+        "-help" -> :help;
+        "--help" -> :help;
+        "-version" -> :version;
+        "--version" -> :version;
+        _: string -> case contains(left_out(), join3(" ", name, " ")) or starts_with(name, "-newer") of {
+            true -> :refused;
+            false -> :none
+        }
+    }
+}
+
+fn left_out() -> string {
+    " -exec -execdir -ok -okdir -delete -regex -iregex -regextype -printf -fprintf -ls -fls -fprint -fprint0 -lname -ilname -xtype -anewer -cnewer -used -daystart -follow -fstype -nouser -nogroup -readable -writable -executable -context -files0-from -ignore_readdir_race -noignore_readdir_race -noleaf -nowarn -warn "
+}
+
+// ---- the command line -----------------------------------------------------------------------
+
+fn result(act: atom, bad: string, follow: int64, paths: List[string, mem(normal)], toks: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)]) -> { act: atom, bad: string, follow: int64, paths: List[string, mem(normal)], toks: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)] } {
+    { act: act, bad: bad, follow: follow, paths: reversed(paths, no_strings()), toks: reversed_tokens(toks, no_tokens()) }
+}
+
+fn bad(why: string) -> { act: atom, bad: string, follow: int64, paths: List[string, mem(normal)], toks: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)] } {
+    result(:bad, why, 0, no_strings(), no_tokens())
+}
+
+// Where the expression starts: at "-x...", "(" or "!".
+fn starts_expression(s: string) -> boolean {
+    (starts_with(s, "-") and length_bytes(s) > 1) or s == "(" or s == "!"
+}
+
+fn tokens(args: List[string, mem(normal)], follow: int64, paths: List[string, mem(normal)], acc: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)]) -> { act: atom, bad: string, follow: int64, paths: List[string, mem(normal)], toks: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)] } {
+    case args of {
+        []: List[string, mem(normal)] -> result(:run, "", follow, paths, acc);
+        [h: string, t: List[string, mem(normal)]] -> case takes_argument(h) of {
+            true -> argument(h, t, follow, paths, acc);
+            false -> {
+                op: atom <- alone(h);
+                case op of {
+                    :help -> result(:help, "", 0, no_strings(), no_tokens());
+                    :version -> result(:version, "", 0, no_strings(), no_tokens());
+                    :refused -> bad(concat(h, " is not supported by this find"));
+                    :none -> case starts_expression(h) of {
+                        true -> bad(join3("unknown predicate `", h, "'"));
+                        false -> bad(join3("paths must precede expression: `", h, "'"))
+                    };
+                    _: atom -> tokens(t, follow, paths, push_token(token(op, 0, 0, 0, h), acc))
+                }
+            }
+        }
+    }
+}
+
+fn argument(name: string, rest: List[string, mem(normal)], follow: int64, paths: List[string, mem(normal)], acc: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)]) -> { act: atom, bad: string, follow: int64, paths: List[string, mem(normal)], toks: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)] } {
+    case rest of {
+        []: List[string, mem(normal)] -> bad(join3("missing argument to `", name, "'"));
+        [h: string, t: List[string, mem(normal)]] -> {
+            a: { bad: string, k: { op: atom, cmp: int64, n: int64, per: int64, s: string } } <- with_argument(name, h);
+            case a.bad == "" of {
+                true -> tokens(t, follow, paths, push_token(a.k, acc));
+                false -> bad(a.bad)
+            }
+        }
+    }
+}
+
+fn starting_points(args: List[string, mem(normal)], follow: int64, acc: List[string, mem(normal)]) -> { act: atom, bad: string, follow: int64, paths: List[string, mem(normal)], toks: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)] } {
+    case args of {
+        []: List[string, mem(normal)] -> tokens(args, follow, or_dot(acc), no_tokens());
+        [h: string, t: List[string, mem(normal)]] -> case starts_expression(h) of {
+            true -> tokens(args, follow, or_dot(acc), no_tokens());
+            false -> starting_points(t, follow, push(h, acc))
+        }
+    }
+}
+
+// Without a starting point it is the current folder.
+fn or_dot(paths: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case paths of {
+        []: List[string, mem(normal)] -> push(".", paths);
+        [_h: string, _t: List[string, mem(normal)]] -> paths
+    }
+}
+
+fn leading(args: List[string, mem(normal)], follow: int64) -> { act: atom, bad: string, follow: int64, paths: List[string, mem(normal)], toks: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)] } {
+    case args of {
+        []: List[string, mem(normal)] -> starting_points(args, follow, no_strings());
+        [h: string, t: List[string, mem(normal)]] -> case h of {
+            "-P" -> leading(t, 0);
+            "-H" -> leading(t, 1);
+            "-L" -> leading(t, 2);
+            "--" -> starting_points(t, follow, no_strings());
+            _: string -> starting_points(args, follow, no_strings())
+        }
+    }
+}
+
+fn parse(args: List[string, mem(normal)]) -> { act: atom, bad: string, follow: int64, paths: List[string, mem(normal)], toks: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)] } {
+    leading(args, 0)
+}
+
+// ---- what the tokens say --------------------------------------------------------------------
+
+// Whether one of the tokens is this option or action.
+fn has(toks: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)], op: atom) -> boolean {
+    case toks of {
+        []: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)] -> false;
+        [h: { op: atom, cmp: int64, n: int64, per: int64, s: string }, t: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)]] -> h.op == op or has(t, op)
+    }
+}
+
+// The number of the last of the tokens that is this option, or else none.
+fn number_of(toks: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)], op: atom, none: int64) -> int64 {
+    case toks of {
+        []: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)] -> none;
+        [h: { op: atom, cmp: int64, n: int64, per: int64, s: string }, t: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)]] -> number_of(t, op, case h.op == op of { true -> h.n; false -> none })
+    }
+}

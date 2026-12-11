@@ -1,0 +1,203 @@
+// find_parse: the grammar of find's expressions. It turns find_options's tokens into a program
+// that find_tests runs for each file. Pure.
+//
+//   list  = or  { "," or }              or    = and { -o and }
+//   and   = unary { [-a] unary }        unary = ! unary | ( list ) | test
+//
+// The expression tree is written out in the order it is evaluated, with the tests and actions as
+// they are and three instructions more. v is the value so far:
+//
+//   :else_skip   skip the next n instructions when v is false    x -a y  is  x :else_skip y
+//   :then_skip   skip the next n instructions when v is true     x -o y  is  x :then_skip y
+//   :negate      v becomes not v                                 ! x     is  x :negate
+//
+// "x , y" is x, then y. So a program only ever goes forward, and is a plain list.
+module find_parse;
+
+use find_options;
+
+export program/1;
+
+fn none() -> List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)] {
+    sequence proc[mem(normal)]
+        xs: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)] <- empty[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)]()
+    produces
+        pure xs
+    end
+}
+
+fn push(k: { op: atom, cmp: int64, n: int64, per: int64, s: string }, xs: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)]) -> List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)] {
+    sequence proc[mem(normal)]
+        more: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)] <- prepend[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)](k, xs)
+    produces
+        pure more
+    end
+}
+
+fn append(a: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)], b: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)]) -> List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)] {
+    case a of {
+        []: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)] -> b;
+        [h: { op: atom, cmp: int64, n: int64, per: int64, s: string }, t: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)]] -> push(h, append(t, b))
+    }
+}
+
+fn size(xs: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)]) -> int64 {
+    case xs of {
+        []: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)] -> 0;
+        [_h: { op: atom, cmp: int64, n: int64, per: int64, s: string }, t: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)]] -> 1 + size(t)
+    }
+}
+
+fn instruction(op: atom, n: int64) -> { op: atom, cmp: int64, n: int64, per: int64, s: string } {
+    { op: op, cmp: 0, n: n, per: 0, s: "" }
+}
+
+fn failed(why: string) -> { code: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)], rest: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)], bad: string } {
+    { code: none(), rest: none(), bad: why }
+}
+
+fn quoted(a: string, name: string, b: string) -> string {
+    concat(concat(a, name), b)
+}
+
+// Joins two programs with a skip of the second. A failure of either is the result.
+fn joined(l: { code: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)], rest: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)], bad: string }, skip: atom, r: { code: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)], rest: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)], bad: string }) -> { code: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)], rest: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)], bad: string } {
+    case r.bad == "" of {
+        false -> r;
+        true -> { code: append(l.code, push(instruction(skip, size(r.code)), r.code)), rest: r.rest, bad: "" }
+    }
+}
+
+// The kind of the next token: :end when there is none.
+fn next_op(toks: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)]) -> atom {
+    case toks of {
+        []: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)] -> :end;
+        [h: { op: atom, cmp: int64, n: int64, per: int64, s: string }, _t: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)]] -> h.op
+    }
+}
+
+// prev is the operator before, "" when it is none.
+fn unary(toks: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)], prev: string) -> { code: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)], rest: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)], bad: string } {
+    case toks of {
+        []: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)] -> case prev of {
+            "" -> failed("invalid expression");
+            _: string -> failed(quoted("expected an expression after '", prev, "'"))
+        };
+        [h: { op: atom, cmp: int64, n: int64, per: int64, s: string }, t: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)]] -> case h.op of {
+            :and -> nothing_before(h.s);
+            :or -> nothing_before(h.s);
+            :comma -> nothing_before(h.s);
+            :close -> case prev of {
+                "" -> failed("invalid expression; you have too many ')'");
+                _: string -> failed(quoted("expected an expression between '", prev, "' and ')'"))
+            };
+            :not -> {
+                x: { code: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)], rest: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)], bad: string } <- unary(t, h.s);
+                case x.bad == "" of {
+                    true -> { code: append(x.code, push(instruction(:negate, 0), none())), rest: x.rest, bad: "" };
+                    false -> x
+                }
+            };
+            :open -> case next_op(t) of {
+                :end -> failed("invalid expression; expected to find a ')' but didn't see one. Perhaps you need an extra predicate after '('");
+                :close -> failed("invalid expression; empty parentheses are not allowed.");
+                _: atom -> closed(list(t))
+            };
+            _: atom -> { code: push(h, none()), rest: t, bad: "" }
+        }
+    }
+}
+
+fn nothing_before(name: string) -> { code: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)], rest: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)], bad: string } {
+    failed(quoted("invalid expression; you have used a binary operator '", name, "' with nothing before it."))
+}
+
+// The ")" after a list.
+fn closed(x: { code: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)], rest: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)], bad: string }) -> { code: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)], rest: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)], bad: string } {
+    case x.bad == "" of {
+        false -> x;
+        true -> case x.rest of {
+            []: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)] -> failed("invalid expression; I was expecting to find a ')' somewhere but did not see one.");
+            [_h: { op: atom, cmp: int64, n: int64, per: int64, s: string }, t: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)]] -> { code: x.code, rest: t, bad: "" }
+        }
+    }
+}
+
+// l, and what is joined to it by -a, spelled out or not.
+fn more_and(l: { code: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)], rest: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)], bad: string }) -> { code: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)], rest: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)], bad: string } {
+    case l.bad == "" of {
+        false -> l;
+        true -> case l.rest of {
+            []: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)] -> l;
+            [h: { op: atom, cmp: int64, n: int64, per: int64, s: string }, t: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)]] -> case h.op of {
+                :close -> l;
+                :or -> l;
+                :comma -> l;
+                :and -> more_and(joined(l, :else_skip, unary(t, h.s)));
+                _: atom -> more_and(joined(l, :else_skip, unary(l.rest, "")))
+            }
+        }
+    }
+}
+
+fn more_or(l: { code: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)], rest: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)], bad: string }) -> { code: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)], rest: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)], bad: string } {
+    case l.bad == "" of {
+        false -> l;
+        true -> case l.rest of {
+            []: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)] -> l;
+            [h: { op: atom, cmp: int64, n: int64, per: int64, s: string }, t: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)]] -> case h.op of {
+                :or -> more_or(joined(l, :then_skip, more_and(unary(t, h.s))));
+                _: atom -> l
+            }
+        }
+    }
+}
+
+fn more_list(l: { code: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)], rest: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)], bad: string }) -> { code: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)], rest: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)], bad: string } {
+    case l.bad == "" of {
+        false -> l;
+        true -> case l.rest of {
+            []: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)] -> l;
+            [h: { op: atom, cmp: int64, n: int64, per: int64, s: string }, t: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)]] -> case h.op of {
+                :comma -> {
+                    r: { code: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)], rest: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)], bad: string } <- more_or(more_and(unary(t, h.s)));
+                    case r.bad == "" of {
+                        true -> more_list({ code: append(l.code, r.code), rest: r.rest, bad: "" });
+                        false -> r
+                    }
+                };
+                _: atom -> l
+            }
+        }
+    }
+}
+
+fn list(toks: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)]) -> { code: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)], rest: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)], bad: string } {
+    more_list(more_or(more_and(unary(toks, ""))))
+}
+
+// Without an action of its own an expression prints the files it is true for.
+fn with_print(x: { code: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)], rest: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)], bad: string }, toks: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)]) -> { code: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)], rest: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)], bad: string } {
+    acts: boolean <- find_options@has(toks, :print) or find_options@has(toks, :print0);
+    case acts of {
+        true -> x;
+        false -> joined(x, :else_skip, { code: push(instruction(:print, 0), none()), rest: none(), bad: "" })
+    }
+}
+
+// The whole expression's program, or in bad what is wrong with it.
+fn program(toks: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)]) -> { code: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)], rest: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)], bad: string } {
+    case toks of {
+        []: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)] -> { code: push(instruction(:print, 0), none()), rest: none(), bad: "" };
+        [_h: { op: atom, cmp: int64, n: int64, per: int64, s: string }, _t: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)]] -> {
+            x: { code: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)], rest: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)], bad: string } <- list(toks);
+            case x.bad == "" of {
+                false -> x;
+                true -> case x.rest of {
+                    []: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)] -> with_print(x, toks);
+                    [_c: { op: atom, cmp: int64, n: int64, per: int64, s: string }, _r: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)]] -> failed("invalid expression; you have too many ')'")
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,303 @@
+// cut_lines: which parts of the text are printed. Pure.
+//
+// The text comes in chunks that may end anywhere, so what one chunk leaves for the next is
+// kept in a place:
+//   k        the number of the field it ended in, or with -b of the byte that comes next
+//   held     pieces, the last first, of a first field that is printed or not depending on
+//            whether a delimiter follows
+//   mid      whether the file so far does not end with a newline
+//   newline  with a newline as the delimiter, whether the last one is still to be looked at
+//
+// The options (made by cut_options):
+//   octets    -b or -c             delim     the delimiter's byte      out   what is printed for it
+//   eol       the byte that ends a line (-1 none)  term  the same as text   whole  eol is delim
+//   suppress  -s                   same      out is the delimiter      first field 1 is kept
+//   held      see place.held       lo        the first field or byte kept
+//   ranges    the fields or bytes kept (cut_list)
+module cut_lines;
+
+export start/0;
+export chunk/3;
+export finish/2;
+export read_size/1;
+
+fn at(s: string, i: int64) -> int64 {
+    sequence proc[transport]
+        b: int64 <- byte_at(s, i)
+    produces
+        pure b
+    end
+}
+
+fn slice(s: string, start: int64, stop: int64) -> string {
+    sequence proc[mem(normal), transport]
+        out: string <- byte_slice(s, start, stop)
+    produces
+        pure out
+    end
+}
+
+fn no_strings() -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        xs: List[string, mem(normal)] <- empty[string, mem(normal)]()
+    produces
+        pure xs
+    end
+}
+
+fn push(s: string, xs: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        more: List[string, mem(normal)] <- prepend[string, mem(normal)](s, xs)
+    produces
+        pure more
+    end
+}
+
+fn reversed(xs: List[string, mem(normal)], acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case xs of {
+        []: List[string, mem(normal)] -> acc;
+        [h: string, t: List[string, mem(normal)]] -> reversed(t, push(h, acc))
+    }
+}
+
+// ---- output ---------------------------------------------------------------------------------
+//
+// What is to be printed is { out, a, b }: out holds pieces, the last first, and the bytes of
+// the chunk from a up to b come after them. Bytes that follow on only move b, so parts of a
+// line that are kept together, and whole lines, are copied at once.
+
+fn settled(s: string, c: { out: List[string, mem(normal)], a: int64, b: int64 }) -> List[string, mem(normal)] {
+    case c.b > c.a of {
+        true -> push(slice(s, c.a, c.b), c.out);
+        false -> c.out
+    }
+}
+
+// c and the bytes of s from a up to b.
+fn emit(s: string, a: int64, b: int64, c: { out: List[string, mem(normal)], a: int64, b: int64 }) -> { out: List[string, mem(normal)], a: int64, b: int64 } {
+    case b > a of {
+        false -> c;
+        true -> case a == c.b and c.b > c.a of {
+            true -> { out: c.out, a: c.a, b: b };
+            false -> { out: settled(s, c), a: a, b: b }
+        }
+    }
+}
+
+// c and the text t.
+fn emit_text(s: string, t: string, c: { out: List[string, mem(normal)], a: int64, b: int64 }) -> { out: List[string, mem(normal)], a: int64, b: int64 } {
+    case t == "" of {
+        true -> c;
+        false -> { out: push(t, settled(s, c)), a: 0, b: 0 }
+    }
+}
+
+// c and the pieces of held, the last first.
+fn emit_held(s: string, held: List[string, mem(normal)], c: { out: List[string, mem(normal)], a: int64, b: int64 }) -> { out: List[string, mem(normal)], a: int64, b: int64 } {
+    case held of {
+        []: List[string, mem(normal)] -> c;
+        [_h: string, _t: List[string, mem(normal)]] -> { out: prepended(held, settled(s, c)), a: 0, b: 0 }
+    }
+}
+
+// The pieces of xs before those of ys.
+fn prepended(xs: List[string, mem(normal)], ys: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    reversed(reversed(xs, no_strings()), ys)
+}
+
+fn joined(pieces: List[string, mem(normal)]) -> string {
+    sequence proc[mem(normal), transport]
+        out: string <- join_bytes(reversed(pieces, no_strings()))
+    produces
+        pure out
+    end
+}
+
+// ---- ranges ---------------------------------------------------------------------------------
+
+// The ranges of xs that do not end before k.
+fn from(xs: List[{ lo: int64, hi: int64 }, mem(normal)], k: int64) -> List[{ lo: int64, hi: int64 }, mem(normal)] {
+    case xs of {
+        []: List[{ lo: int64, hi: int64 }, mem(normal)] -> xs;
+        [h: { lo: int64, hi: int64 }, t: List[{ lo: int64, hi: int64 }, mem(normal)]] -> case h.hi < k of { true -> from(t, k); false -> xs }
+    }
+}
+
+// What becomes of k, given the ranges from it on: 0 left out, 1 left out like all after it,
+// 2 kept, 3 kept like all after it.
+fn fate(xs: List[{ lo: int64, hi: int64 }, mem(normal)], k: int64) -> int64 {
+    case xs of {
+        []: List[{ lo: int64, hi: int64 }, mem(normal)] -> 1;
+        [h: { lo: int64, hi: int64 }, _t: List[{ lo: int64, hi: int64 }, mem(normal)]] -> case h.lo <= k of {
+            false -> 0;
+            true -> case h.hi == 9223372036854775807 of { true -> 3; false -> 2 }
+        }
+    }
+}
+
+// The index of the first byte from i that is d or e, or n.
+fn until(s: string, i: int64, n: int64, d: int64, e: int64) -> int64 {
+    case i >= n of {
+        true -> i;
+        false -> {
+            b: int64 <- at(s, i);
+            case b == d or b == e of {
+                true -> i;
+                false -> until(s, i + 1, n, d, e)
+            }
+        }
+    }
+}
+
+// ---- -b and -c ------------------------------------------------------------------------------
+
+// The bytes of a line from i up to e, the one at i being number k.
+fn kept(s: string, i: int64, e: int64, k: int64, o: { octets: boolean, delim: int64, eol: int64, whole: boolean, suppress: boolean, first: boolean, held: boolean, lo: int64, same: boolean, out: string, term: string, ranges: List[{ lo: int64, hi: int64 }, mem(normal)] }, xs: List[{ lo: int64, hi: int64 }, mem(normal)], c: { out: List[string, mem(normal)], a: int64, b: int64 }) -> { out: List[string, mem(normal)], a: int64, b: int64 } {
+    case xs of {
+        []: List[{ lo: int64, hi: int64 }, mem(normal)] -> c;
+        [h: { lo: int64, hi: int64 }, t: List[{ lo: int64, hi: int64 }, mem(normal)]] -> case h.lo - k >= e - i of {
+            true -> c;
+            false -> {
+                a: int64 <- case h.lo > k of { true -> i + (h.lo - k); false -> i };
+                b: int64 <- case h.hi - k >= e - i of { true -> e; false -> i + (h.hi - k) + 1 };
+                // Between ranges goes --output-delimiter.
+                before: { out: List[string, mem(normal)], a: int64, b: int64 } <- case h.lo >= k and h.lo > o.lo of { true -> emit_text(s, o.out, c); false -> c };
+                kept(s, i, e, k, o, t, emit(s, a, b, before))
+            }
+        }
+    }
+}
+
+fn byte_lines(s: string, i: int64, k: int64, o: { octets: boolean, delim: int64, eol: int64, whole: boolean, suppress: boolean, first: boolean, held: boolean, lo: int64, same: boolean, out: string, term: string, ranges: List[{ lo: int64, hi: int64 }, mem(normal)] }, c: { out: List[string, mem(normal)], a: int64, b: int64 }) -> { k: int64, held: List[string, mem(normal)], c: { out: List[string, mem(normal)], a: int64, b: int64 } } {
+    n: int64 <- length_bytes(s);
+    case i >= n of {
+        true -> { k: k, held: no_strings(), c: c };
+        false -> {
+            e: int64 <- until(s, i, n, o.eol, o.eol);
+            more: { out: List[string, mem(normal)], a: int64, b: int64 } <- kept(s, i, e, k, o, from(o.ranges, k), c);
+            case e >= n of {
+                true -> { k: k + (n - i), held: no_strings(), c: more };
+                false -> byte_lines(s, e + 1, 1, o, emit(s, e, e + 1, more))
+            }
+        }
+    }
+}
+
+// ---- -f -------------------------------------------------------------------------------------
+
+// The end of a line at e, in field k. With -s a line without delimiters is not printed.
+fn line_end(s: string, e: int64, k: int64, o: { octets: boolean, delim: int64, eol: int64, whole: boolean, suppress: boolean, first: boolean, held: boolean, lo: int64, same: boolean, out: string, term: string, ranges: List[{ lo: int64, hi: int64 }, mem(normal)] }, c: { out: List[string, mem(normal)], a: int64, b: int64 }) -> { k: int64, held: List[string, mem(normal)], c: { out: List[string, mem(normal)], a: int64, b: int64 } } {
+    field(s, e + 1, 1, o, o.ranges, no_strings(), case k == 1 and o.suppress of {
+        true -> c;
+        false -> emit(s, e, e + 1, c)
+    })
+}
+
+// The delimiter at e, after which field k starts.
+fn delimiter(s: string, e: int64, k: int64, o: { octets: boolean, delim: int64, eol: int64, whole: boolean, suppress: boolean, first: boolean, held: boolean, lo: int64, same: boolean, out: string, term: string, ranges: List[{ lo: int64, hi: int64 }, mem(normal)] }, xs: List[{ lo: int64, hi: int64 }, mem(normal)], c: { out: List[string, mem(normal)], a: int64, b: int64 }) -> { k: int64, held: List[string, mem(normal)], c: { out: List[string, mem(normal)], a: int64, b: int64 } } {
+    rest: List[{ lo: int64, hi: int64 }, mem(normal)] <- from(xs, k);
+    case fate(rest, k) >= 2 and k > o.lo of {
+        false -> field(s, e + 1, k, o, rest, no_strings(), c);
+        true -> field(s, e + 1, k, o, rest, no_strings(), case o.same of {
+            true -> emit(s, e, e + 1, c);
+            false -> emit_text(s, o.out, c)
+        })
+    }
+}
+
+// The first field, when whether to print it depends on what ends it.
+fn first_field(s: string, i: int64, e: int64, o: { octets: boolean, delim: int64, eol: int64, whole: boolean, suppress: boolean, first: boolean, held: boolean, lo: int64, same: boolean, out: string, term: string, ranges: List[{ lo: int64, hi: int64 }, mem(normal)] }, held: List[string, mem(normal)], c: { out: List[string, mem(normal)], a: int64, b: int64 }) -> { k: int64, held: List[string, mem(normal)], c: { out: List[string, mem(normal)], a: int64, b: int64 } } {
+    case e >= length_bytes(s) of {
+        true -> { k: 1, held: case e > i of { true -> push(slice(s, i, e), held); false -> held }, c: c };
+        false -> case at(s, e) == o.eol of {
+            true -> line_end(s, e, 1, o, case o.suppress of {
+                true -> c;
+                false -> emit(s, i, e, emit_held(s, held, c))
+            });
+            false -> delimiter(s, e, 2, o, o.ranges, case o.first of {
+                true -> emit(s, i, e, emit_held(s, held, c));
+                false -> c
+            })
+        }
+    }
+}
+
+// The rest of s, from i in field k. xs is the ranges that do not end before k.
+fn field(s: string, i: int64, k: int64, o: { octets: boolean, delim: int64, eol: int64, whole: boolean, suppress: boolean, first: boolean, held: boolean, lo: int64, same: boolean, out: string, term: string, ranges: List[{ lo: int64, hi: int64 }, mem(normal)] }, xs: List[{ lo: int64, hi: int64 }, mem(normal)], held: List[string, mem(normal)], c: { out: List[string, mem(normal)], a: int64, b: int64 }) -> { k: int64, held: List[string, mem(normal)], c: { out: List[string, mem(normal)], a: int64, b: int64 } } {
+    n: int64 <- length_bytes(s);
+    f: int64 <- fate(xs, k);
+    case k == 1 and o.held of {
+        true -> first_field(s, i, until(s, i, n, o.delim, o.eol), o, held, c);
+        false -> {
+            // When all fields from here on go the same way, only the end of the line matters.
+            all: boolean <- k > 1 and (f == 1 or (f == 3 and o.same));
+            e: int64 <- until(s, i, n, case all of { true -> o.eol; false -> o.delim }, o.eol);
+            more: { out: List[string, mem(normal)], a: int64, b: int64 } <- case f >= 2 of { true -> emit(s, i, e, c); false -> c };
+            case e >= n of {
+                true -> { k: k, held: no_strings(), c: more };
+                false -> case at(s, e) == o.eol of {
+                    true -> line_end(s, e, k, o, more);
+                    false -> delimiter(s, e, k + 1, o, xs, more)
+                }
+            }
+        }
+    }
+}
+
+// ---- a file ---------------------------------------------------------------------------------
+
+// What to print of the text s, which follows on from the place p.
+fn cut(s: string, o: { octets: boolean, delim: int64, eol: int64, whole: boolean, suppress: boolean, first: boolean, held: boolean, lo: int64, same: boolean, out: string, term: string, ranges: List[{ lo: int64, hi: int64 }, mem(normal)] }, p: { k: int64, held: List[string, mem(normal)], mid: boolean, newline: boolean }, newline: boolean) -> { text: string, place: { k: int64, held: List[string, mem(normal)], mid: boolean, newline: boolean } } {
+    none: { out: List[string, mem(normal)], a: int64, b: int64 } <- { out: no_strings(), a: 0, b: 0 };
+    r: { k: int64, held: List[string, mem(normal)], c: { out: List[string, mem(normal)], a: int64, b: int64 } } <- case o.octets of {
+        true -> byte_lines(s, 0, p.k, o, none);
+        false -> field(s, 0, p.k, o, from(o.ranges, p.k), p.held, none)
+    };
+    n: int64 <- length_bytes(s);
+    mid: boolean <- case o.whole of { true -> true; false -> at(s, n - 1) != o.eol };
+    { text: joined(settled(s, r.c)), place: { k: r.k, held: r.held, mid: mid, newline: newline } }
+}
+
+// What to print of a chunk (not empty), and the place after it. When the delimiter is also what
+// ends a line, the file is one line, and a newline at its very end is no delimiter: so one at
+// the end of a chunk waits for the next.
+fn chunk(s: string, o: { octets: boolean, delim: int64, eol: int64, whole: boolean, suppress: boolean, first: boolean, held: boolean, lo: int64, same: boolean, out: string, term: string, ranges: List[{ lo: int64, hi: int64 }, mem(normal)] }, p: { k: int64, held: List[string, mem(normal)], mid: boolean, newline: boolean }) -> { text: string, place: { k: int64, held: List[string, mem(normal)], mid: boolean, newline: boolean } } {
+    case o.whole of {
+        false -> cut(s, o, p, false);
+        true -> {
+            all: string <- case p.newline of { true -> joined(push(s, push(o.term, no_strings()))); false -> s };
+            n: int64 <- length_bytes(all);
+            ends: boolean <- at(all, n - 1) == o.delim;
+            cut(case ends of { true -> slice(all, 0, n - 1); false -> all }, o, p, ends)
+        }
+    }
+}
+
+// The place at the start of a file.
+fn start() -> { k: int64, held: List[string, mem(normal)], mid: boolean, newline: boolean } {
+    { k: 1, held: no_strings(), mid: false, newline: false }
+}
+
+// What to print at the end of a file: the rest of a line that had no newline, and one.
+fn finish(o: { octets: boolean, delim: int64, eol: int64, whole: boolean, suppress: boolean, first: boolean, held: boolean, lo: int64, same: boolean, out: string, term: string, ranges: List[{ lo: int64, hi: int64 }, mem(normal)] }, p: { k: int64, held: List[string, mem(normal)], mid: boolean, newline: boolean }) -> string {
+    whole_line: string <- joined(push(o.term, p.held));
+    case p.mid of {
+        false -> "";
+        true -> case o.octets or p.k > 1 of {
+            true -> o.term;
+            false -> case p.newline and o.held of {
+                true -> case o.first of { true -> whole_line; false -> o.term };
+                false -> case o.suppress of { true -> ""; false -> whole_line }
+            }
+        }
+    }
+}
+
+// How much to read next. What is held is copied with the actor's state for each chunk, so while
+// a long first field is held, the chunks are larger.
+fn read_size(p: { k: int64, held: List[string, mem(normal)], mid: boolean, newline: boolean }) -> int64 {
+    case p.held of {
+        []: List[string, mem(normal)] -> 65536;
+        [_h: string, _t: List[string, mem(normal)]] -> 1048576
+    }
+}

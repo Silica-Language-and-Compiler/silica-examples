@@ -1,0 +1,345 @@
+// tr_table: from the sets to three tables of 256 bytes, which is all that reading needs. Pure.
+//
+//   map      what each byte becomes
+//   drop     1 for each byte to delete
+//   squeeze  1 for each byte whose runs become one (after map and drop)
+//
+// A table is a string, so looking a byte up is one byte_at.
+module tr_table;
+
+use tr_bytes;
+
+export make/3;
+
+// ---- sets -----------------------------------------------------------------------------------
+
+fn total(xs: List[{ kind: atom, set: string, n: int64 }, mem(normal)], acc: int64) -> int64 {
+    case xs of {
+        []: List[{ kind: atom, set: string, n: int64 }, mem(normal)] -> acc;
+        [h: { kind: atom, set: string, n: int64 }, t: List[{ kind: atom, set: string, n: int64 }, mem(normal)]] -> case acc > 4000000000000000000 of { true -> acc; false -> total(t, acc + h.n) }
+    }
+}
+
+fn kinds(xs: List[{ kind: atom, set: string, n: int64 }, mem(normal)], kind: atom) -> int64 {
+    case xs of {
+        []: List[{ kind: atom, set: string, n: int64 }, mem(normal)] -> 0;
+        [h: { kind: atom, set: string, n: int64 }, t: List[{ kind: atom, set: string, n: int64 }, mem(normal)]] -> kinds(t, kind) + (case h.kind == kind of { true -> 1; false -> 0 })
+    }
+}
+
+fn has(xs: List[{ kind: atom, set: string, n: int64 }, mem(normal)], kind: atom) -> boolean {
+    kinds(xs, kind) > 0
+}
+
+fn no_elems() -> List[{ kind: atom, set: string, n: int64 }, mem(normal)] {
+    sequence proc[mem(normal)]
+        xs: List[{ kind: atom, set: string, n: int64 }, mem(normal)] <- empty[{ kind: atom, set: string, n: int64 }, mem(normal)]()
+    produces
+        pure xs
+    end
+}
+
+fn add(e: { kind: atom, set: string, n: int64 }, xs: List[{ kind: atom, set: string, n: int64 }, mem(normal)]) -> List[{ kind: atom, set: string, n: int64 }, mem(normal)] {
+    sequence proc[mem(normal)]
+        more: List[{ kind: atom, set: string, n: int64 }, mem(normal)] <- prepend[{ kind: atom, set: string, n: int64 }, mem(normal)](e, xs)
+    produces
+        pure more
+    end
+}
+
+fn reverse_onto(xs: List[{ kind: atom, set: string, n: int64 }, mem(normal)], acc: List[{ kind: atom, set: string, n: int64 }, mem(normal)]) -> List[{ kind: atom, set: string, n: int64 }, mem(normal)] {
+    case xs of {
+        []: List[{ kind: atom, set: string, n: int64 }, mem(normal)] -> acc;
+        [h: { kind: atom, set: string, n: int64 }, t: List[{ kind: atom, set: string, n: int64 }, mem(normal)]] -> reverse_onto(t, add(h, acc))
+    }
+}
+
+// xs with the "[c*]" in it made n bytes long.
+fn filled(xs: List[{ kind: atom, set: string, n: int64 }, mem(normal)], n: int64, acc: List[{ kind: atom, set: string, n: int64 }, mem(normal)]) -> List[{ kind: atom, set: string, n: int64 }, mem(normal)] {
+    case xs of {
+        []: List[{ kind: atom, set: string, n: int64 }, mem(normal)] -> reverse_onto(acc, no_elems());
+        [h: { kind: atom, set: string, n: int64 }, t: List[{ kind: atom, set: string, n: int64 }, mem(normal)]] -> case h.kind == :fill of {
+            true -> filled(t, n, add({ kind: :repeat, set: h.set, n: n }, acc));
+            false -> filled(t, n, add(h, acc))
+        }
+    }
+}
+
+// xs with n more of the byte c.
+fn extended(xs: List[{ kind: atom, set: string, n: int64 }, mem(normal)], c: string, n: int64) -> List[{ kind: atom, set: string, n: int64 }, mem(normal)] {
+    reverse_onto(add({ kind: :repeat, set: c, n: n }, reverse_onto(xs, no_elems())), no_elems())
+}
+
+fn last_of(xs: List[{ kind: atom, set: string, n: int64 }, mem(normal)], last: { kind: atom, set: string, n: int64 }) -> { kind: atom, set: string, n: int64 } {
+    case xs of {
+        []: List[{ kind: atom, set: string, n: int64 }, mem(normal)] -> last;
+        [h: { kind: atom, set: string, n: int64 }, t: List[{ kind: atom, set: string, n: int64 }, mem(normal)]] -> last_of(t, h)
+    }
+}
+
+// Whether every byte of set is c.
+fn all_are(set: string, i: int64, c: string) -> boolean {
+    case i >= length_bytes(set) of {
+        true -> true;
+        false -> case tr_bytes@slice(set, i, i + 1) == c of { true -> all_are(set, i + 1, c); false -> false }
+    }
+}
+
+// Whether xs is one byte over and over: c, or any when c is "".
+fn uniform(xs: List[{ kind: atom, set: string, n: int64 }, mem(normal)], c: string) -> boolean {
+    case xs of {
+        []: List[{ kind: atom, set: string, n: int64 }, mem(normal)] -> not (c == "");
+        [h: { kind: atom, set: string, n: int64 }, t: List[{ kind: atom, set: string, n: int64 }, mem(normal)]] -> case h.n == 0 of {
+            true -> uniform(t, c);
+            false -> {
+                d: string <- case c == "" of { true -> tr_bytes@slice(h.set, 0, 1); false -> c };
+                case all_are(h.set, 0, d) of { true -> uniform(t, d); false -> false }
+            }
+        }
+    }
+}
+
+// The set's byte k.
+fn byte_of(e: { kind: atom, set: string, n: int64 }, k: int64) -> int64 {
+    case length_bytes(e.set) == 1 of {
+        true -> tr_bytes@at(e.set, 0);
+        false -> tr_bytes@at(e.set, k)
+    }
+}
+
+// ---- tables ---------------------------------------------------------------------------------
+
+fn within(set: string, i: int64, b: int64) -> boolean {
+    case i >= length_bytes(set) of {
+        true -> false;
+        false -> case tr_bytes@at(set, i) == b of { true -> true; false -> within(set, i + 1, b) }
+    }
+}
+
+fn holds(xs: List[{ kind: atom, set: string, n: int64 }, mem(normal)], b: int64) -> boolean {
+    case xs of {
+        []: List[{ kind: atom, set: string, n: int64 }, mem(normal)] -> false;
+        [h: { kind: atom, set: string, n: int64 }, t: List[{ kind: atom, set: string, n: int64 }, mem(normal)]] -> case h.n > 0 and within(h.set, 0, b) of { true -> true; false -> holds(t, b) }
+    }
+}
+
+// The table of xs: 1 for each byte in it, or each byte not in it.
+fn flags(xs: List[{ kind: atom, set: string, n: int64 }, mem(normal)], complement: boolean, b: int64, acc: List[int64, mem(normal)]) -> string {
+    case b < 0 of {
+        true -> tr_bytes@text_of(acc);
+        false -> {
+            found: boolean <- holds(xs, b);
+            one: boolean <- (found and not complement) or (complement and not found);
+            flags(xs, complement, b - 1, tr_bytes@push(case one of { true -> 1; false -> 0 }, acc))
+        }
+    }
+}
+
+fn ones(table: string, i: int64, acc: int64) -> int64 {
+    case i >= 256 of {
+        true -> acc;
+        false -> ones(table, i + 1, acc + tr_bytes@at(table, i))
+    }
+}
+
+fn zeros() -> string {
+    flags(no_elems(), false, 255, tr_bytes@none())
+}
+
+fn identity(b: int64, acc: List[int64, mem(normal)]) -> string {
+    case b < 0 of {
+        true -> tr_bytes@text_of(acc);
+        false -> identity(b - 1, tr_bytes@push(b, acc))
+    }
+}
+
+// map with c becoming v.
+fn with(map: string, c: int64, v: int64) -> string {
+    case tr_bytes@at(map, c) == v of {
+        true -> map;
+        false -> tr_bytes@join3(tr_bytes@slice(map, 0, c), tr_bytes@one(v), tr_bytes@slice(map, c + 1, 256))
+    }
+}
+
+fn is_case(kind: atom) -> boolean {
+    kind == :upper or kind == :lower
+}
+
+// map with the 26 letters from a becoming those from b.
+fn letters(map: string, a: int64, b: int64, i: int64) -> string {
+    case i >= 26 of {
+        true -> map;
+        false -> letters(with(map, a + i, b + i), a, b, i + 1)
+    }
+}
+
+// map with the bytes of xs, from the i-th of the first element, becoming those of ys, from j.
+fn translate(xs: List[{ kind: atom, set: string, n: int64 }, mem(normal)], i: int64, ys: List[{ kind: atom, set: string, n: int64 }, mem(normal)], j: int64, map: string) -> string {
+    case xs of {
+        []: List[{ kind: atom, set: string, n: int64 }, mem(normal)] -> map;
+        [x: { kind: atom, set: string, n: int64 }, xt: List[{ kind: atom, set: string, n: int64 }, mem(normal)]] -> case i >= x.n of {
+            true -> translate(xt, 0, ys, j, map);
+            false -> case ys of {
+                []: List[{ kind: atom, set: string, n: int64 }, mem(normal)] -> map;
+                [y: { kind: atom, set: string, n: int64 }, yt: List[{ kind: atom, set: string, n: int64 }, mem(normal)]] -> case j >= y.n of {
+                    true -> translate(xs, i, yt, 0, map);
+                    false -> case is_case(y.kind) of {
+                        false -> translate(xs, i + 1, ys, j + 1, with(map, byte_of(x, i), byte_of(y, j)));
+                        true -> case is_case(x.kind) and not (x.kind == y.kind) of {
+                            true -> translate(xt, 0, yt, 0, letters(map, byte_of(x, 0), byte_of(y, 0), 0));
+                            false -> translate(xt, 0, yt, 0, with(map, byte_of(x, i), byte_of(y, j)))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// map with each byte from b that is not in the table becoming the next of ys.
+fn translate_others(table: string, b: int64, ys: List[{ kind: atom, set: string, n: int64 }, mem(normal)], j: int64, map: string) -> string {
+    case b >= 256 of {
+        true -> map;
+        false -> case tr_bytes@at(table, b) == 1 of {
+            true -> translate_others(table, b + 1, ys, j, map);
+            false -> case ys of {
+                []: List[{ kind: atom, set: string, n: int64 }, mem(normal)] -> map;
+                [y: { kind: atom, set: string, n: int64 }, yt: List[{ kind: atom, set: string, n: int64 }, mem(normal)]] -> case j >= y.n of {
+                    true -> translate_others(table, b, yt, 0, map);
+                    false -> translate_others(table, b + 1, ys, j + 1, with(map, b, byte_of(y, j)))
+                }
+            }
+        }
+    }
+}
+
+// ---- the rules ------------------------------------------------------------------------------
+
+fn failed(bad: string) -> { map: string, drop: string, squeeze: string, bad: string } {
+    { map: "", drop: "", squeeze: "", bad: bad }
+}
+
+// Each [:upper:] and [:lower:] of ys must meet one in xs. The lengths m and n of xs and ys then
+// count such a pair as one byte, as the rest of them is settled.
+fn aligned(xs: List[{ kind: atom, set: string, n: int64 }, mem(normal)], i: int64, ys: List[{ kind: atom, set: string, n: int64 }, mem(normal)], j: int64, m: int64, n: int64) -> { ok: boolean, m: int64, n: int64 } {
+    case ys of {
+        []: List[{ kind: atom, set: string, n: int64 }, mem(normal)] -> { ok: true, m: m, n: n };
+        [y: { kind: atom, set: string, n: int64 }, yt: List[{ kind: atom, set: string, n: int64 }, mem(normal)]] -> case j >= y.n of {
+            true -> aligned(xs, i, yt, 0, m, n);
+            false -> case xs of {
+                []: List[{ kind: atom, set: string, n: int64 }, mem(normal)] -> { ok: not (is_case(y.kind) and j == 0), m: m, n: n };
+                [x: { kind: atom, set: string, n: int64 }, xt: List[{ kind: atom, set: string, n: int64 }, mem(normal)]] -> case i >= x.n of {
+                    true -> aligned(xt, 0, ys, j, m, n);
+                    false -> case is_case(y.kind) of {
+                        false -> aligned(xs, i + 1, ys, j + 1, m, n);
+                        true -> case is_case(x.kind) and i == 0 of {
+                            true -> aligned(xt, 0, yt, 0, m - 25, n - 25);
+                            false -> { ok: false, m: m, n: n }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The tables for translating xs, as long as m, to ys, as long as n, which is long enough.
+fn translation(o: { complement: boolean, delete: boolean, squeeze: boolean, truncate: boolean, both: boolean }, xs: List[{ kind: atom, set: string, n: int64 }, mem(normal)], ys: List[{ kind: atom, set: string, n: int64 }, mem(normal)], m: int64, n: int64) -> { map: string, drop: string, squeeze: string, bad: string } {
+    class: boolean <- has(xs, :upper) or has(xs, :lower) or has(xs, :class);
+    case o.complement and class and not (m == n and uniform(ys, "")) of {
+        true -> failed("when translating with complemented character classes,\nstring2 must map all characters in the domain to one");
+        false -> {
+            same: string <- identity(255, tr_bytes@none());
+            {
+                map: case o.complement of {
+                    true -> translate_others(flags(xs, false, 255, tr_bytes@none()), 0, ys, 0, same);
+                    false -> translate(xs, 0, ys, 0, same)
+                },
+                drop: zeros(),
+                squeeze: case o.squeeze of { true -> flags(ys, false, 255, tr_bytes@none()); false -> zeros() },
+                bad: ""
+            }
+        }
+    }
+}
+
+// The same, when ys may have to be made longer.
+fn lengthened(o: { complement: boolean, delete: boolean, squeeze: boolean, truncate: boolean, both: boolean }, xs: List[{ kind: atom, set: string, n: int64 }, mem(normal)], ys: List[{ kind: atom, set: string, n: int64 }, mem(normal)], m: int64, n: int64) -> { map: string, drop: string, squeeze: string, bad: string } {
+    case m <= n or o.truncate of {
+        true -> translation(o, xs, ys, m, n);
+        false -> case n == 0 of {
+            true -> failed("when not truncating set1, string2 must be non-empty");
+            false -> {
+                last: { kind: atom, set: string, n: int64 } <- last_of(ys, { kind: :plain, set: "", n: 0 });
+                case is_case(last.kind) of {
+                    true -> failed("when translating with string1 longer than string2,\nthe latter string must not end with a character class");
+                    false -> translation(o, xs, extended(ys, tr_bytes@slice(last.set, length_bytes(last.set) - 1, length_bytes(last.set)), m - n), m, m)
+                }
+            }
+        }
+    }
+}
+
+fn translating(o: { complement: boolean, delete: boolean, squeeze: boolean, truncate: boolean, both: boolean }, xs: List[{ kind: atom, set: string, n: int64 }, mem(normal)], ys: List[{ kind: atom, set: string, n: int64 }, mem(normal)], m: int64, n: int64) -> { map: string, drop: string, squeeze: string, bad: string } {
+    case has(ys, :equiv) of {
+        true -> failed("[=c=] expressions may not appear in string2 when translating");
+        false -> case has(ys, :class) of {
+            true -> failed("when translating, the only character classes that may appear in\nstring2 are 'upper' and 'lower'");
+            false -> case not o.complement and (has(ys, :upper) or has(ys, :lower)) of {
+                false -> lengthened(o, xs, ys, m, n);
+                true -> {
+                    a: { ok: boolean, m: int64, n: int64 } <- aligned(xs, 0, ys, 0, m, n);
+                    case a.ok of {
+                        true -> lengthened(o, xs, ys, a.m, a.n);
+                        false -> failed("misaligned [:upper:] and/or [:lower:] construct")
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Two sets; m is how many bytes xs stands for.
+fn two(o: { complement: boolean, delete: boolean, squeeze: boolean, truncate: boolean, both: boolean }, xs: List[{ kind: atom, set: string, n: int64 }, mem(normal)], ys: List[{ kind: atom, set: string, n: int64 }, mem(normal)], m: int64) -> { map: string, drop: string, squeeze: string, bad: string } {
+    fills: int64 <- kinds(ys, :fill);
+    n: int64 <- total(ys, 0);
+    case fills > 1 of {
+        true -> failed("only one [c*] repeat construct may appear in string2");
+        false -> case n > 4000000000000000000 of {
+            true -> failed("too many characters in set");
+            false -> case o.delete of {
+                false -> case fills == 1 and m >= n of {
+                    true -> translating(o, xs, filled(ys, m - n, no_elems()), m, m);
+                    false -> translating(o, xs, ys, m, n)
+                };
+                true -> case fills == 1 of {
+                    true -> failed("the [c*] construct may appear in string2 only when translating");
+                    false -> { map: identity(255, tr_bytes@none()), drop: flags(xs, o.complement, 255, tr_bytes@none()), squeeze: flags(ys, false, 255, tr_bytes@none()), bad: "" }
+                }
+            }
+        }
+    }
+}
+
+// The tables for the options o (with both: whether there are two sets), and the sets. Or bad
+// is the message that they cannot be.
+fn make(o: { complement: boolean, delete: boolean, squeeze: boolean, truncate: boolean, both: boolean }, xs: List[{ kind: atom, set: string, n: int64 }, mem(normal)], ys: List[{ kind: atom, set: string, n: int64 }, mem(normal)]) -> { map: string, drop: string, squeeze: string, bad: string } {
+    case has(xs, :fill) of {
+        true -> failed("the [c*] repeat construct may not appear in string1");
+        false -> case total(xs, 0) > 4000000000000000000 of {
+            true -> failed("too many characters in set");
+            false -> case o.both of {
+                true -> two(o, xs, ys, case o.complement of { true -> ones(flags(xs, true, 255, tr_bytes@none()), 0, 0); false -> total(xs, 0) });
+                false -> {
+                    set: string <- flags(xs, o.complement, 255, tr_bytes@none());
+                    {
+                        map: identity(255, tr_bytes@none()),
+                        drop: case o.delete of { true -> set; false -> zeros() },
+                        squeeze: case o.delete of { true -> zeros(); false -> set },
+                        bad: ""
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,308 @@
+// head_options: the command line of head. Pure.
+//
+//   head [-c [-]N] [-n [-]N] [-qvz] [--bytes=[-]N] [--lines=[-]N] [--quiet] [--silent]
+//        [--verbose] [--zero-terminated] [--] [file ...]
+//   head -N[bkm][clqvz] [...]      the old form, as the first argument only
+//
+// Options and files may be mixed. Short options may be grouped, and a long option may be
+// shortened to any prefix that fits only one. "--" ends the options; "-" alone is a file name
+// (standard input).
+//
+// The options are one record (Silica has no type aliases, so its type is written out):
+//   units    :lines or :bytes       elide   print all but the last count, not the first
+//   headers  :auto, :always (-v) or :never (-q)      delim   what ends a line: 10, or 0 (-z)
+//
+// The result's act is :run, :help, :version, :usage with a message (after "head: ") in bad, or
+// :bad, the same without a hint at --help.
+module head_options;
+
+use head_number;
+
+export parse/1;
+
+fn at(s: string, i: int64) -> int64 {
+    sequence proc[transport]
+        b: int64 <- byte_at(s, i)
+    produces
+        pure b
+    end
+}
+
+fn slice(s: string, start: int64, stop: int64) -> string {
+    sequence proc[mem(normal), transport]
+        out: string <- byte_slice(s, start, stop)
+    produces
+        pure out
+    end
+}
+
+fn join3(a: string, b: string, c: string) -> string {
+    concat(concat(a, b), c)
+}
+
+fn no_strings() -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        xs: List[string, mem(normal)] <- empty[string, mem(normal)]()
+    produces
+        pure xs
+    end
+}
+
+fn push(s: string, xs: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        more: List[string, mem(normal)] <- prepend[string, mem(normal)](s, xs)
+    produces
+        pure more
+    end
+}
+
+fn reverse_strings(xs: List[string, mem(normal)], acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case xs of {
+        []: List[string, mem(normal)] -> acc;
+        [h: string, t: List[string, mem(normal)]] -> reverse_strings(t, push(h, acc))
+    }
+}
+
+fn result(o: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }, files: List[string, mem(normal)], act: atom, bad: string) -> { opts: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }, files: List[string, mem(normal)], act: atom, bad: string } {
+    { opts: o, files: reverse_strings(files, no_strings()), act: act, bad: bad }
+}
+
+// ---- the options ----------------------------------------------------------------------------
+
+fn counting(o: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }, units: atom, elide: boolean, count: int64) -> { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 } {
+    { units: units, elide: elide, count: count, headers: o.headers, delim: o.delim }
+}
+
+// o with the option letter c, one of q, v and z.
+fn with(o: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }, c: int64) -> { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 } {
+    {
+        units: o.units,
+        elide: o.elide,
+        count: o.count,
+        headers: case c of { 113 -> :never; 118 -> :always; _: int64 -> o.headers },
+        delim: case c == 122 of { true -> 0; false -> o.delim }
+    }
+}
+
+fn units_of(c: int64) -> atom {
+    case c == 99 of { true -> :bytes; false -> :lines }
+}
+
+fn bad_number(units: atom, text: string) -> string {
+    join3(case units == :bytes of { true -> "invalid number of bytes: '"; false -> "invalid number of lines: '" }, text, "'")
+}
+
+// The option -c or -n (the letter c) with the argument text.
+fn number(text: string, c: int64, rest: List[string, mem(normal)], o: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }, files: List[string, mem(normal)]) -> { opts: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }, files: List[string, mem(normal)], act: atom, bad: string } {
+    elide: boolean <- starts_with(text, "-");
+    plain: string <- case elide of { true -> slice(text, 1, length_bytes(text)); false -> text };
+    n: int64 <- head_number@parse(plain);
+    case n < 0 of {
+        true -> result(o, files, :bad, bad_number(units_of(c), plain));
+        false -> walk(rest, counting(o, units_of(c), elide, n), files)
+    }
+}
+
+// The letters of a group from index i; rest is the arguments after it.
+fn letters(arg: string, i: int64, rest: List[string, mem(normal)], o: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }, files: List[string, mem(normal)]) -> { opts: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }, files: List[string, mem(normal)], act: atom, bad: string } {
+    case i >= length_bytes(arg) of {
+        true -> walk(rest, o, files);
+        false -> {
+            c: int64 <- at(arg, i);
+            case c of {
+                113 -> letters(arg, i + 1, rest, with(o, c), files);
+                118 -> letters(arg, i + 1, rest, with(o, c), files);
+                122 -> letters(arg, i + 1, rest, with(o, c), files);
+                99 -> lettered(arg, i, rest, o, files);
+                110 -> lettered(arg, i, rest, o, files);
+                _: int64 -> case c >= 48 and c <= 57 of {
+                    true -> result(o, files, :usage, concat("invalid trailing option -- ", slice(arg, i, i + 1)));
+                    false -> result(o, files, :usage, join3("invalid option -- '", slice(arg, i, i + 1), "'"))
+                }
+            }
+        }
+    }
+}
+
+// -c or -n at i: its argument is what is left of arg, or else the next one.
+fn lettered(arg: string, i: int64, rest: List[string, mem(normal)], o: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }, files: List[string, mem(normal)]) -> { opts: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }, files: List[string, mem(normal)], act: atom, bad: string } {
+    case i + 1 < length_bytes(arg) of {
+        true -> number(slice(arg, i + 1, length_bytes(arg)), at(arg, i), rest, o, files);
+        false -> case rest of {
+            []: List[string, mem(normal)] -> result(o, files, :usage, join3("option requires an argument -- '", slice(arg, i, i + 1), "'"));
+            [h: string, t: List[string, mem(normal)]] -> number(h, at(arg, i), t, o, files)
+        }
+    }
+}
+
+// ---- long options ---------------------------------------------------------------------------
+
+fn long_names() -> List[string, mem(normal)] {
+    push("bytes", push("lines", push("quiet", push("silent", push("verbose", push("zero-terminated", push("help", push("version", no_strings()))))))))
+}
+
+// The names that start with name, or name alone when it is one of them.
+fn matching(name: string, names: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case names of {
+        []: List[string, mem(normal)] -> names;
+        [h: string, t: List[string, mem(normal)]] -> case h == name of {
+            true -> push(h, no_strings());
+            false -> {
+                more: List[string, mem(normal)] <- matching(name, t);
+                case starts_with(h, name) and (name == "" or not (first(more) == name)) of {
+                    true -> push(h, more);
+                    false -> more
+                }
+            }
+        }
+    }
+}
+
+fn count(xs: List[string, mem(normal)]) -> int64 {
+    case xs of {
+        []: List[string, mem(normal)] -> 0;
+        [_h: string, t: List[string, mem(normal)]] -> 1 + count(t)
+    }
+}
+
+fn first(xs: List[string, mem(normal)]) -> string {
+    case xs of {
+        []: List[string, mem(normal)] -> "";
+        [h: string, _t: List[string, mem(normal)]] -> h
+    }
+}
+
+fn listed(names: List[string, mem(normal)]) -> string {
+    case names of {
+        []: List[string, mem(normal)] -> "";
+        [h: string, t: List[string, mem(normal)]] -> concat(join3(" '--", h, "'"), listed(t))
+    }
+}
+
+// The index of the first '=' in s, or its length.
+fn equals_at(s: string, i: int64) -> int64 {
+    case i >= length_bytes(s) of {
+        true -> i;
+        false -> case at(s, i) == 61 of { true -> i; false -> equals_at(s, i + 1) }
+    }
+}
+
+// The letter of --bytes or --lines.
+fn number_letter(name: string) -> int64 {
+    case name == "bytes" of { true -> 99; false -> 110 }
+}
+
+// The long option name, spelled out, with no '='.
+fn long_option(name: string, rest: List[string, mem(normal)], o: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }, files: List[string, mem(normal)]) -> { opts: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }, files: List[string, mem(normal)], act: atom, bad: string } {
+    case name of {
+        "help" -> result(o, files, :help, "");
+        "version" -> result(o, files, :version, "");
+        "verbose" -> walk(rest, with(o, 118), files);
+        "quiet" -> walk(rest, with(o, 113), files);
+        "silent" -> walk(rest, with(o, 113), files);
+        "zero-terminated" -> walk(rest, with(o, 122), files);
+        _: string -> case rest of {
+            []: List[string, mem(normal)] -> result(o, files, :usage, join3("option '--", name, "' requires an argument"));
+            [h: string, t: List[string, mem(normal)]] -> number(h, number_letter(name), t, o, files)
+        }
+    }
+}
+
+// The argument arg, which starts with "--" and is longer.
+fn long(arg: string, rest: List[string, mem(normal)], o: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }, files: List[string, mem(normal)]) -> { opts: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }, files: List[string, mem(normal)], act: atom, bad: string } {
+    eq: int64 <- equals_at(arg, 2);
+    found: List[string, mem(normal)] <- matching(slice(arg, 2, eq), long_names());
+    name: string <- first(found);
+    case count(found) of {
+        0 -> result(o, files, :usage, join3("unrecognized option '", arg, "'"));
+        1 -> case eq < length_bytes(arg) of {
+            false -> long_option(name, rest, o, files);
+            true -> case name == "bytes" or name == "lines" of {
+                true -> number(slice(arg, eq + 1, length_bytes(arg)), number_letter(name), rest, o, files);
+                false -> result(o, files, :usage, join3("option '--", name, "' doesn't allow an argument"))
+            }
+        };
+        _: int64 -> result(o, files, :usage, concat(join3("option '", arg, "' is ambiguous; possibilities:"), listed(found)))
+    }
+}
+
+// ---- the old form ---------------------------------------------------------------------------
+
+fn digits_end(s: string, i: int64) -> int64 {
+    case i >= length_bytes(s) of {
+        true -> i;
+        false -> {
+            c: int64 <- at(s, i);
+            case c >= 48 and c <= 57 of { true -> digits_end(s, i + 1); false -> i }
+        }
+    }
+}
+
+// The letters after the number of -N, from i. suffix is the b, k or m among them.
+fn old_letters(arg: string, i: int64, text: string, units: atom, suffix: string, rest: List[string, mem(normal)], o: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }) -> { opts: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }, files: List[string, mem(normal)], act: atom, bad: string } {
+    case i >= length_bytes(arg) of {
+        true -> {
+            whole: string <- concat(text, suffix);
+            n: int64 <- head_number@parse(whole);
+            case n < 0 of {
+                true -> result(o, no_strings(), :bad, bad_number(units, whole));
+                false -> walk(rest, counting(o, units, false, n), no_strings())
+            }
+        };
+        false -> {
+            c: int64 <- at(arg, i);
+            case c of {
+                99 -> old_letters(arg, i + 1, text, :bytes, "", rest, o);
+                98 -> old_letters(arg, i + 1, text, :bytes, "b", rest, o);
+                107 -> old_letters(arg, i + 1, text, :bytes, "k", rest, o);
+                109 -> old_letters(arg, i + 1, text, :bytes, "m", rest, o);
+                108 -> old_letters(arg, i + 1, text, :lines, suffix, rest, o);
+                113 -> old_letters(arg, i + 1, text, units, suffix, rest, with(o, c));
+                118 -> old_letters(arg, i + 1, text, units, suffix, rest, with(o, c));
+                122 -> old_letters(arg, i + 1, text, units, suffix, rest, with(o, c));
+                _: int64 -> result(o, no_strings(), :usage, concat("invalid trailing option -- ", slice(arg, i, i + 1)))
+            }
+        }
+    }
+}
+
+// ---- the command line -----------------------------------------------------------------------
+
+fn all_files(args: List[string, mem(normal)], o: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }, files: List[string, mem(normal)]) -> { opts: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }, files: List[string, mem(normal)], act: atom, bad: string } {
+    case args of {
+        []: List[string, mem(normal)] -> result(o, files, :run, "");
+        [h: string, t: List[string, mem(normal)]] -> all_files(t, o, push(h, files))
+    }
+}
+
+// files holds the files so far, the last first.
+fn walk(args: List[string, mem(normal)], o: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }, files: List[string, mem(normal)]) -> { opts: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }, files: List[string, mem(normal)], act: atom, bad: string } {
+    case args of {
+        []: List[string, mem(normal)] -> result(o, files, :run, "");
+        [h: string, t: List[string, mem(normal)]] -> case starts_with(h, "-") and length_bytes(h) > 1 of {
+            false -> walk(t, o, push(h, files));
+            true -> case h == "--" of {
+                true -> all_files(t, o, files);
+                false -> case starts_with(h, "--") of {
+                    true -> long(h, t, o, files);
+                    false -> letters(h, 1, t, o, files)
+                }
+            }
+        }
+    }
+}
+
+// The options and files of a command line (program_args()).
+fn parse(args: List[string, mem(normal)]) -> { opts: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }, files: List[string, mem(normal)], act: atom, bad: string } {
+    o: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 } <- { units: :lines, elide: false, count: 10, headers: :auto, delim: 10 };
+    case args of {
+        []: List[string, mem(normal)] -> walk(args, o, no_strings());
+        [h: string, t: List[string, mem(normal)]] -> {
+            e: int64 <- digits_end(h, 1);
+            case starts_with(h, "-") and e > 1 of {
+                true -> old_letters(h, e, slice(h, 1, e), :lines, "", t, o);
+                false -> walk(args, o, no_strings())
+            }
+        }
+    }
+}

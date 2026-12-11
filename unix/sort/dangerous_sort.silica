@@ -1,0 +1,308 @@
+// sort: sort lines of text, in Silica.
+//
+//   silica run unix/sort -- [-bCcdfghiMmnrsuVz] [-k key]... [-t byte] [file ...]
+//
+// It does what GNU sort does in the C locale; see README.md.
+//
+// Silica has no built-in for reading a file, so the FFI worker of extension-io (ext/io,
+// installed with `silica install io`) does it. The sorter actor below casts it one request at
+// a time and goes on when the answer comes back as an (:io_reply, raw) message:
+//
+//   :open    open the next file
+//   :read    read it, up to 1 MiB at a time
+//   :write   when all files are read and sort_lines@sort has sorted them, it asks for all the
+//            writes at once; the program ends with the last answer
+//
+// Exit status: 0 when all is well, 1 when -c finds lines out of order, else 2.
+module dangerous_sort;
+
+use io;
+use dangerous_io;
+use sort_text;
+use sort_options;
+use sort_lines;
+
+// ---- output ---------------------------------------------------------------------------------
+
+fn say(s: string) -> atom {
+    sequence proc[device_io]
+        o: atom <- println(s)
+    produces
+        pure o
+    end
+}
+
+fn warn(s: string) -> atom {
+    sequence proc[device_io]
+        o: atom <- println_stderr(concat("sort: ", s))
+    produces
+        pure o
+    end
+}
+
+fn usage_error(message: string) -> int64 {
+    sequence proc[device_io]
+        _m: atom <- warn(message);
+        _t: atom <- println_stderr("Try 'sort --help' for more information.")
+    produces
+        pure 2
+    end
+}
+
+fn help() -> int64 {
+    _0: atom <- say("Usage: sort [OPTION]... [FILE]...");
+    _1: atom <- say("Write sorted concatenation of all FILE(s) to standard output.");
+    _2: atom <- say("");
+    _3: atom <- say("With no FILE, or when FILE is -, read standard input.");
+    _4: atom <- say("");
+    _5: atom <- say("Ordering options:");
+    _6: atom <- say("");
+    _7: atom <- say("  -b, --ignore-leading-blanks  ignore leading blanks");
+    _8: atom <- say("  -d, --dictionary-order      consider only blanks and alphanumeric characters");
+    _9: atom <- say("  -f, --ignore-case           fold lower case to upper case characters");
+    _10: atom <- say("  -g, --general-numeric-sort  compare according to general numerical value");
+    _11: atom <- say("  -i, --ignore-nonprinting    consider only printable characters");
+    _12: atom <- say("  -M, --month-sort            compare (unknown) < 'JAN' < ... < 'DEC'");
+    _13: atom <- say("  -h, --human-numeric-sort    compare human readable numbers (e.g., 2K 1G)");
+    _14: atom <- say("  -n, --numeric-sort          compare according to string numerical value");
+    _15: atom <- say("  -r, --reverse               reverse the result of comparisons");
+    _16: atom <- say("      --sort=WORD             sort according to WORD: general-numeric -g,");
+    _17: atom <- say("                                human-numeric -h, month -M, numeric -n, version -V");
+    _18: atom <- say("  -V, --version-sort          natural sort of (version) numbers within text");
+    _19: atom <- say("");
+    _20: atom <- say("Other options:");
+    _21: atom <- say("");
+    _22: atom <- say("  -c, --check, --check=diagnose-first  check for sorted input; do not sort");
+    _23: atom <- say("  -C, --check=quiet, --check=silent  like -c, but do not report first bad line");
+    _24: atom <- say("  -k, --key=KEYDEF          sort via a key; KEYDEF gives location and type");
+    _25: atom <- say("  -m, --merge               merge already sorted files; do not sort");
+    _26: atom <- say("  -s, --stable              stabilize sort by disabling last-resort comparison");
+    _27: atom <- say("  -t, --field-separator=SEP  use SEP instead of non-blank to blank transition");
+    _28: atom <- say("  -u, --unique              output only the first of lines with equal keys;");
+    _29: atom <- say("                              with -c, check for strict ordering");
+    _30: atom <- say("  -z, --zero-terminated     line delimiter is NUL, not newline");
+    _31: atom <- say("  -S, -T, --batch-size, --compress-program, --parallel  (ignored)");
+    _32: atom <- say("      --help        display this help and exit");
+    _33: atom <- say("      --version     output version information and exit");
+    _34: atom <- say("");
+    _35: atom <- say("KEYDEF is F[.C][OPTS][,F[.C][OPTS]] for start and stop position, where F is a");
+    _36: atom <- say("field number and C a character position in the field; both are origin 1, and");
+    _37: atom <- say("the stop position defaults to the line's end. If neither -t nor -b is in");
+    _38: atom <- say("effect, characters in a field are counted from the beginning of the preceding");
+    _39: atom <- say("whitespace. OPTS is one or more single-letter ordering options [bdfgiMhnrV],");
+    _40: atom <- say("which override global ordering options for that key. If no key is given, use");
+    _41: atom <- say("the entire line as the key.");
+    0
+}
+
+// ---- the sorter -----------------------------------------------------------------------------
+//
+// Its state:
+//   o       the options               files   the files left
+//   name    the file being read       fd      its descriptor
+//   chunks  the text so far, the last chunk first
+//   total   how many bytes that is    last    the last of them, or the byte that ends a line
+//   starts  with -m, where in the text each file ends, the last first
+//   phase   the request it waits for  writes  the writes not answered yet
+
+fn read_more(st: { o: { keys: List[int64, mem(normal)], tab: int64, unique: boolean, stable: boolean, reverse: boolean, eol: int64, check: int64, merge: boolean }, files: List[string, mem(normal)], name: string, fd: int64, chunks: List[string, mem(normal)], total: int64, last: int64, starts: List[int64, mem(normal)], phase: atom, writes: int64 }, me: actor_ref, fd: int64) -> boolean {
+    io@request(:read, me, 0, fd, 1048576, "")
+}
+
+fn in_phase(st: { o: { keys: List[int64, mem(normal)], tab: int64, unique: boolean, stable: boolean, reverse: boolean, eol: int64, check: int64, merge: boolean }, files: List[string, mem(normal)], name: string, fd: int64, chunks: List[string, mem(normal)], total: int64, last: int64, starts: List[int64, mem(normal)], phase: atom, writes: int64 }, phase: atom, fd: int64) -> { o: { keys: List[int64, mem(normal)], tab: int64, unique: boolean, stable: boolean, reverse: boolean, eol: int64, check: int64, merge: boolean }, files: List[string, mem(normal)], name: string, fd: int64, chunks: List[string, mem(normal)], total: int64, last: int64, starts: List[int64, mem(normal)], phase: atom, writes: int64 } {
+    { o: st.o, files: st.files, name: st.name, fd: fd, chunks: st.chunks, total: st.total, last: st.last, starts: st.starts, phase: phase, writes: st.writes }
+}
+
+fn done(st: { o: { keys: List[int64, mem(normal)], tab: int64, unique: boolean, stable: boolean, reverse: boolean, eol: int64, check: int64, merge: boolean }, files: List[string, mem(normal)], name: string, fd: int64, chunks: List[string, mem(normal)], total: int64, last: int64, starts: List[int64, mem(normal)], phase: atom, writes: int64 }, writes: int64) -> { o: { keys: List[int64, mem(normal)], tab: int64, unique: boolean, stable: boolean, reverse: boolean, eol: int64, check: int64, merge: boolean }, files: List[string, mem(normal)], name: string, fd: int64, chunks: List[string, mem(normal)], total: int64, last: int64, starts: List[int64, mem(normal)], phase: atom, writes: int64 } {
+    { o: st.o, files: st.files, name: st.name, fd: st.fd, chunks: sort_text@no_strings(), total: 0, last: 0, starts: st.starts, phase: :write, writes: writes }
+}
+
+fn finish(st: { o: { keys: List[int64, mem(normal)], tab: int64, unique: boolean, stable: boolean, reverse: boolean, eol: int64, check: int64, merge: boolean }, files: List[string, mem(normal)], name: string, fd: int64, chunks: List[string, mem(normal)], total: int64, last: int64, starts: List[int64, mem(normal)], phase: atom, writes: int64 }, status: int64) -> { o: { keys: List[int64, mem(normal)], tab: int64, unique: boolean, stable: boolean, reverse: boolean, eol: int64, check: int64, merge: boolean }, files: List[string, mem(normal)], name: string, fd: int64, chunks: List[string, mem(normal)], total: int64, last: int64, starts: List[int64, mem(normal)], phase: atom, writes: int64 } {
+    sequence proc[concurrency]
+        _: boolean <- cast_exit(status)
+    produces
+        pure done(st, 0)
+    end
+}
+
+fn fail(st: { o: { keys: List[int64, mem(normal)], tab: int64, unique: boolean, stable: boolean, reverse: boolean, eol: int64, check: int64, merge: boolean }, files: List[string, mem(normal)], name: string, fd: int64, chunks: List[string, mem(normal)], total: int64, last: int64, starts: List[int64, mem(normal)], phase: atom, writes: int64 }, why: string) -> { o: { keys: List[int64, mem(normal)], tab: int64, unique: boolean, stable: boolean, reverse: boolean, eol: int64, check: int64, merge: boolean }, files: List[string, mem(normal)], name: string, fd: int64, chunks: List[string, mem(normal)], total: int64, last: int64, starts: List[int64, mem(normal)], phase: atom, writes: int64 } {
+    _: atom <- warn(why);
+    finish(st, 2)
+}
+
+fn open(st: { o: { keys: List[int64, mem(normal)], tab: int64, unique: boolean, stable: boolean, reverse: boolean, eol: int64, check: int64, merge: boolean }, files: List[string, mem(normal)], name: string, fd: int64, chunks: List[string, mem(normal)], total: int64, last: int64, starts: List[int64, mem(normal)], phase: atom, writes: int64 }, me: actor_ref) -> { o: { keys: List[int64, mem(normal)], tab: int64, unique: boolean, stable: boolean, reverse: boolean, eol: int64, check: int64, merge: boolean }, files: List[string, mem(normal)], name: string, fd: int64, chunks: List[string, mem(normal)], total: int64, last: int64, starts: List[int64, mem(normal)], phase: atom, writes: int64 } {
+    case st.files of {
+        []: List[string, mem(normal)] -> sorted(st, me);
+        [h: string, t: List[string, mem(normal)]] -> {
+            _: boolean <- case h == "-" of {
+                true -> io@request(:stdin, me, 0, 0, 0, "");
+                false -> io@request(:open, me, 0, 0, 0, h)
+            };
+            { o: st.o, files: t, name: h, fd: 0, chunks: st.chunks, total: st.total, last: st.last, starts: st.starts, phase: :open, writes: 0 }
+        }
+    }
+}
+
+// All files are read: sorts them, or with -c checks the one.
+fn sorted(st: { o: { keys: List[int64, mem(normal)], tab: int64, unique: boolean, stable: boolean, reverse: boolean, eol: int64, check: int64, merge: boolean }, files: List[string, mem(normal)], name: string, fd: int64, chunks: List[string, mem(normal)], total: int64, last: int64, starts: List[int64, mem(normal)], phase: atom, writes: int64 }, me: actor_ref) -> { o: { keys: List[int64, mem(normal)], tab: int64, unique: boolean, stable: boolean, reverse: boolean, eol: int64, check: int64, merge: boolean }, files: List[string, mem(normal)], name: string, fd: int64, chunks: List[string, mem(normal)], total: int64, last: int64, starts: List[int64, mem(normal)], phase: atom, writes: int64 } {
+    text: string <- sort_text@joined(sort_text@reversed(st.chunks, sort_text@no_strings()));
+    case st.o.check of {
+        0 -> {
+            writes: int64 <- sort_lines@sort(text, st.o, reversed_ints(st.starts, sort_text@no_ints()), me);
+            case writes of { 0 -> finish(st, 0); _: int64 -> done(st, writes) }
+        };
+        _: int64 -> finish(st, sort_lines@check(text, st.o, st.name))
+    }
+}
+
+fn reversed_ints(xs: List[int64, mem(normal)], acc: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
+    case xs of {
+        []: List[int64, mem(normal)] -> acc;
+        [h: int64, t: List[int64, mem(normal)]] -> reversed_ints(t, sort_text@push_int(h, acc))
+    }
+}
+
+// The end of a file. Its last line gets a newline when it has none.
+fn ended(st: { o: { keys: List[int64, mem(normal)], tab: int64, unique: boolean, stable: boolean, reverse: boolean, eol: int64, check: int64, merge: boolean }, files: List[string, mem(normal)], name: string, fd: int64, chunks: List[string, mem(normal)], total: int64, last: int64, starts: List[int64, mem(normal)], phase: atom, writes: int64 }, me: actor_ref) -> { o: { keys: List[int64, mem(normal)], tab: int64, unique: boolean, stable: boolean, reverse: boolean, eol: int64, check: int64, merge: boolean }, files: List[string, mem(normal)], name: string, fd: int64, chunks: List[string, mem(normal)], total: int64, last: int64, starts: List[int64, mem(normal)], phase: atom, writes: int64 } {
+    _: boolean <- case st.name == "-" of { true -> true; false -> io@request(:close, me, 0, st.fd, 0, "") };
+    whole: boolean <- st.last == st.o.eol;
+    chunks: List[string, mem(normal)] <- case whole of { true -> st.chunks; false -> sort_text@push(sort_text@one_byte(st.o.eol), st.chunks) };
+    total: int64 <- case whole of { true -> st.total; false -> st.total + 1 };
+    starts: List[int64, mem(normal)] <- case st.o.merge of { true -> sort_text@push_int(total, st.starts); false -> st.starts };
+    open({ o: st.o, files: st.files, name: st.name, fd: 0, chunks: chunks, total: total, last: st.o.eol, starts: starts, phase: :open, writes: 0 }, me)
+}
+
+fn on_open(r: { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string }, st: { o: { keys: List[int64, mem(normal)], tab: int64, unique: boolean, stable: boolean, reverse: boolean, eol: int64, check: int64, merge: boolean }, files: List[string, mem(normal)], name: string, fd: int64, chunks: List[string, mem(normal)], total: int64, last: int64, starts: List[int64, mem(normal)], phase: atom, writes: int64 }, me: actor_ref) -> { o: { keys: List[int64, mem(normal)], tab: int64, unique: boolean, stable: boolean, reverse: boolean, eol: int64, check: int64, merge: boolean }, files: List[string, mem(normal)], name: string, fd: int64, chunks: List[string, mem(normal)], total: int64, last: int64, starts: List[int64, mem(normal)], phase: atom, writes: int64 } {
+    case r.ok of {
+        false -> fail(st, concat(concat(concat("cannot read: ", st.name), ": "), r.error_text));
+        true -> {
+            _: boolean <- read_more(st, me, r.value);
+            in_phase(st, :read, r.value)
+        }
+    }
+}
+
+fn on_read(r: { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string }, st: { o: { keys: List[int64, mem(normal)], tab: int64, unique: boolean, stable: boolean, reverse: boolean, eol: int64, check: int64, merge: boolean }, files: List[string, mem(normal)], name: string, fd: int64, chunks: List[string, mem(normal)], total: int64, last: int64, starts: List[int64, mem(normal)], phase: atom, writes: int64 }, me: actor_ref) -> { o: { keys: List[int64, mem(normal)], tab: int64, unique: boolean, stable: boolean, reverse: boolean, eol: int64, check: int64, merge: boolean }, files: List[string, mem(normal)], name: string, fd: int64, chunks: List[string, mem(normal)], total: int64, last: int64, starts: List[int64, mem(normal)], phase: atom, writes: int64 } {
+    case r.ok of {
+        false -> fail(st, concat(concat(concat("read failed: ", st.name), ": "), r.error_text));
+        true -> case r.value of {
+            0 -> ended(st, me);
+            n: int64 -> {
+                text: string <- io@text(r.body);
+                _: boolean <- read_more(st, me, st.fd);
+                { o: st.o, files: st.files, name: st.name, fd: st.fd, chunks: sort_text@push(text, st.chunks), total: st.total + n, last: sort_text@at(text, n - 1), starts: st.starts, phase: :read, writes: 0 }
+            }
+        }
+    }
+}
+
+fn on_write(r: { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string }, st: { o: { keys: List[int64, mem(normal)], tab: int64, unique: boolean, stable: boolean, reverse: boolean, eol: int64, check: int64, merge: boolean }, files: List[string, mem(normal)], name: string, fd: int64, chunks: List[string, mem(normal)], total: int64, last: int64, starts: List[int64, mem(normal)], phase: atom, writes: int64 }) -> { o: { keys: List[int64, mem(normal)], tab: int64, unique: boolean, stable: boolean, reverse: boolean, eol: int64, check: int64, merge: boolean }, files: List[string, mem(normal)], name: string, fd: int64, chunks: List[string, mem(normal)], total: int64, last: int64, starts: List[int64, mem(normal)], phase: atom, writes: int64 } {
+    case r.ok of {
+        false -> fail(st, concat("write failed: 'standard output': ", r.error_text));
+        true -> case st.writes of { 1 -> finish(st, 0); _: int64 -> done(st, st.writes - 1) }
+    }
+}
+
+// One answer from the worker. Those to :close are passed over.
+fn step(r: { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string }, st: { o: { keys: List[int64, mem(normal)], tab: int64, unique: boolean, stable: boolean, reverse: boolean, eol: int64, check: int64, merge: boolean }, files: List[string, mem(normal)], name: string, fd: int64, chunks: List[string, mem(normal)], total: int64, last: int64, starts: List[int64, mem(normal)], phase: atom, writes: int64 }, me: actor_ref) -> { o: { keys: List[int64, mem(normal)], tab: int64, unique: boolean, stable: boolean, reverse: boolean, eol: int64, check: int64, merge: boolean }, files: List[string, mem(normal)], name: string, fd: int64, chunks: List[string, mem(normal)], total: int64, last: int64, starts: List[int64, mem(normal)], phase: atom, writes: int64 } {
+    case r.op == :close of {
+        true -> st;
+        false -> case st.phase of {
+            :open -> on_open(r, st, me);
+            :read -> on_read(r, st, me);
+            :write -> on_write(r, st);
+            _: atom -> st
+        }
+    }
+}
+
+// The answer's bytes come from C, so they are external-danger-touched: they are re-created
+// here, in the handler that receives them, before anything reads them.
+fn sorter(msg: (:io_reply, string) | (:start, int64), st: { o: { keys: List[int64, mem(normal)], tab: int64, unique: boolean, stable: boolean, reverse: boolean, eol: int64, check: int64, merge: boolean }, files: List[string, mem(normal)], name: string, fd: int64, chunks: List[string, mem(normal)], total: int64, last: int64, starts: List[int64, mem(normal)], phase: atom, writes: int64 }) -> (:no_reply, { o: { keys: List[int64, mem(normal)], tab: int64, unique: boolean, stable: boolean, reverse: boolean, eol: int64, check: int64, merge: boolean }, files: List[string, mem(normal)], name: string, fd: int64, chunks: List[string, mem(normal)], total: int64, last: int64, starts: List[int64, mem(normal)], phase: atom, writes: int64 }) {
+    case msg of {
+        (:start, _n: int64) -> {
+            sequence proc[concurrency]
+                me: actor_ref <- self();
+                after: { o: { keys: List[int64, mem(normal)], tab: int64, unique: boolean, stable: boolean, reverse: boolean, eol: int64, check: int64, merge: boolean }, files: List[string, mem(normal)], name: string, fd: int64, chunks: List[string, mem(normal)], total: int64, last: int64, starts: List[int64, mem(normal)], phase: atom, writes: int64 } <- open(st, me)
+            produces
+                pure (:no_reply, after)
+            end
+        };
+        (:io_reply, raw: string) -> {
+            sequence proc[transport, concurrency]
+                me: actor_ref <- self();
+                rc: (:ok, string) | (:rejected, atom) <- recreate(raw, { max_bytes: 1049600 });
+                after: { o: { keys: List[int64, mem(normal)], tab: int64, unique: boolean, stable: boolean, reverse: boolean, eol: int64, check: int64, merge: boolean }, files: List[string, mem(normal)], name: string, fd: int64, chunks: List[string, mem(normal)], total: int64, last: int64, starts: List[int64, mem(normal)], phase: atom, writes: int64 } <- case rc of {
+                    (:ok, text: string) -> step(io@decode(text), st, me);
+                    (:rejected, _why: atom) -> step(io@decode(""), st, me)
+                }
+            produces
+                pure (:no_reply, after)
+            end
+        }
+    }
+}
+
+// ---- main -----------------------------------------------------------------------------------
+
+// If an actor fails, its report goes to standard error and the program ends with status 2.
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[device_io, concurrency]
+        _w: atom <- println_stderr(report);
+        _e: boolean <- cast_exit(2)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+fn files_or_stdin(files: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case files of {
+        []: List[string, mem(normal)] -> sort_text@push("-", files);
+        [_h: string, _t: List[string, mem(normal)]] -> files
+    }
+}
+
+// Starts the worker and the sorter; the sorter ends the program.
+fn start(o: { keys: List[int64, mem(normal)], tab: int64, unique: boolean, stable: boolean, reverse: boolean, eol: int64, check: int64, merge: boolean }, files: List[string, mem(normal)]) -> boolean {
+    first: { o: { keys: List[int64, mem(normal)], tab: int64, unique: boolean, stable: boolean, reverse: boolean, eol: int64, check: int64, merge: boolean }, files: List[string, mem(normal)], name: string, fd: int64, chunks: List[string, mem(normal)], total: int64, last: int64, starts: List[int64, mem(normal)], phase: atom, writes: int64 } <- { o: o, files: files, name: "", fd: 0, chunks: sort_text@no_strings(), total: 0, last: o.eol, starts: sort_text@no_ints(), phase: :open, writes: 0 };
+    sequence proc[concurrency]
+        rep: actor_ref <- spawn(0, reporter, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _r: atom <- register_failure_reporter(rep);
+        _w: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_io@worker, :dangerous_io_worker, stack_policy(0, :keep_high_water), state_policy(:keep_state_area));
+        me: actor_ref <- spawn(first, sorter, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _s: boolean <- cast(me, (:start, 0) impl ActorMessage {})
+    produces
+        pure true
+    end
+}
+
+// Waiting in wait_for_exit is safe here though it reads standard input, which is sort's data:
+// using dangerous_io has moved that to another descriptor (its SPEC.md, 1.5).
+fn main() -> int64 {
+    sequence proc[device_io, concurrency]
+        args: List[string, mem(normal)] <- program_args();
+        p: { o: { keys: List[int64, mem(normal)], tab: int64, unique: boolean, stable: boolean, reverse: boolean, eol: int64, check: int64, merge: boolean }, files: List[string, mem(normal)], act: atom, bad: string } <- sort_options@parse(args);
+        started: boolean <- case p.act == :run of { true -> start(p.o, files_or_stdin(p.files)); false -> false };
+        code: int64 <- case started of {
+            true -> wait_for_exit();
+            false -> case p.act of {
+                :help -> help();
+                :version -> {
+                    _: atom <- say("sort (silica-examples) 1.0");
+                    0
+                };
+                :usage -> usage_error(p.bad);
+                _: atom -> {
+                    _: atom <- warn(p.bad);
+                    2
+                }
+            }
+        }
+    produces
+        pure code
+    end
+}

@@ -1,0 +1,273 @@
+// touch_options: the command line of touch. Pure.
+//
+//   touch [-acfhm] [-r file] [-t stamp] [-d date] [--long-option ...] [--] file ...
+//
+// Options and files may be mixed. Short options may be grouped, and -d, -r and -t take the rest
+// of their group or the next argument. A long option may be shortened to any prefix that fits
+// only one. "--" ends the options; "-" alone is a file (standard output).
+//
+// The options are one record (Silica has no type aliases, so its type is written out):
+//   access  -a, --time=access     modify  -m, --time=modify: both false means both times
+//   create  not -c                follow  not -h
+//   from, ref     whether -r was given, and its file
+//   dated, date   whether -d was given, and its argument
+//   stamped, stamp   the same for -t
+//
+// The result's act is :run, :help, :version, or :bad with the message (after "touch: ") in bad.
+module touch_options;
+
+export parse/1;
+
+fn at(s: string, i: int64) -> int64 {
+    sequence proc[transport]
+        b: int64 <- byte_at(s, i)
+    produces
+        pure b
+    end
+}
+
+fn slice(s: string, start: int64, stop: int64) -> string {
+    sequence proc[mem(normal), transport]
+        out: string <- byte_slice(s, start, stop)
+    produces
+        pure out
+    end
+}
+
+fn join3(a: string, b: string, c: string) -> string {
+    concat(concat(a, b), c)
+}
+
+fn no_strings() -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        xs: List[string, mem(normal)] <- empty[string, mem(normal)]()
+    produces
+        pure xs
+    end
+}
+
+fn push(s: string, xs: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        more: List[string, mem(normal)] <- prepend[string, mem(normal)](s, xs)
+    produces
+        pure more
+    end
+}
+
+fn reverse_strings(xs: List[string, mem(normal)], acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case xs of {
+        []: List[string, mem(normal)] -> acc;
+        [h: string, t: List[string, mem(normal)]] -> reverse_strings(t, push(h, acc))
+    }
+}
+
+// ---- the options ----------------------------------------------------------------------------
+
+// o with a flag that has no argument, by its letter; any other (f) changes nothing.
+fn with_flag(o: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, c: int64) -> { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string } {
+    { access: o.access or c == 97, modify: o.modify or c == 109, create: o.create and c != 99, follow: o.follow and c != 104, from: o.from, ref: o.ref, dated: o.dated, date: o.date, stamped: o.stamped, stamp: o.stamp }
+}
+
+// o with a flag that has an argument: 100 is d, 114 is r, 116 is t.
+fn with_value(o: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, c: int64, v: string) -> { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string } {
+    case c of {
+        100 -> { access: o.access, modify: o.modify, create: o.create, follow: o.follow, from: o.from, ref: o.ref, dated: true, date: v, stamped: o.stamped, stamp: o.stamp };
+        114 -> { access: o.access, modify: o.modify, create: o.create, follow: o.follow, from: true, ref: v, dated: o.dated, date: o.date, stamped: o.stamped, stamp: o.stamp };
+        _: int64 -> { access: o.access, modify: o.modify, create: o.create, follow: o.follow, from: o.from, ref: o.ref, dated: o.dated, date: o.date, stamped: true, stamp: v }
+    }
+}
+
+fn result(o: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, files: List[string, mem(normal)], act: atom, bad: string) -> { opts: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, files: List[string, mem(normal)], act: atom, bad: string } {
+    { opts: o, files: reverse_strings(files, no_strings()), act: act, bad: bad }
+}
+
+// ---- short options --------------------------------------------------------------------------
+
+fn takes_value(c: int64) -> boolean {
+    c == 100 or c == 114 or c == 116
+}
+
+// The argument of option c is the next of args.
+fn value_next(args: List[string, mem(normal)], o: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, files: List[string, mem(normal)], c: int64, missing: string) -> { opts: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, files: List[string, mem(normal)], act: atom, bad: string } {
+    case args of {
+        []: List[string, mem(normal)] -> result(o, files, :bad, missing);
+        [h: string, t: List[string, mem(normal)]] -> walk(t, with_value(o, c, h), files)
+    }
+}
+
+// The letters of a group from index i; rest is the arguments after it.
+fn letters(arg: string, i: int64, rest: List[string, mem(normal)], o: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, files: List[string, mem(normal)]) -> { opts: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, files: List[string, mem(normal)], act: atom, bad: string } {
+    n: int64 <- length_bytes(arg);
+    case i >= n of {
+        true -> walk(rest, o, files);
+        false -> {
+            c: int64 <- at(arg, i);
+            case takes_value(c) of {
+                true -> case i + 1 < n of {
+                    true -> walk(rest, with_value(o, c, slice(arg, i + 1, n)), files);
+                    false -> value_next(rest, o, files, c, join3("option requires an argument -- '", slice(arg, i, i + 1), "'"))
+                };
+                false -> case c == 97 or c == 99 or c == 102 or c == 104 or c == 109 of {
+                    true -> letters(arg, i + 1, rest, with_flag(o, c), files);
+                    false -> result(o, files, :bad, join3("invalid option -- '", slice(arg, i, i + 1), "'"))
+                }
+            }
+        }
+    }
+}
+
+// ---- long options ---------------------------------------------------------------------------
+
+fn long_names() -> List[string, mem(normal)] {
+    push("time", push("no-create", push("date", push("reference", push("no-dereference", push("help", push("version", no_strings())))))))
+}
+
+fn time_words() -> List[string, mem(normal)] {
+    push("atime", push("access", push("use", push("mtime", push("modify", no_strings())))))
+}
+
+fn matching(name: string, names: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case names of {
+        []: List[string, mem(normal)] -> names;
+        [h: string, t: List[string, mem(normal)]] -> case h == name of {
+            true -> push(h, no_strings());
+            false -> case starts_with(h, name) of {
+                true -> push(h, matching(name, t));
+                false -> matching(name, t)
+            }
+        }
+    }
+}
+
+fn count(xs: List[string, mem(normal)]) -> int64 {
+    case xs of {
+        []: List[string, mem(normal)] -> 0;
+        [_h: string, t: List[string, mem(normal)]] -> 1 + count(t)
+    }
+}
+
+fn first(xs: List[string, mem(normal)]) -> string {
+    case xs of {
+        []: List[string, mem(normal)] -> "";
+        [h: string, _t: List[string, mem(normal)]] -> h
+    }
+}
+
+fn listed(names: List[string, mem(normal)]) -> string {
+    case names of {
+        []: List[string, mem(normal)] -> "";
+        [h: string, t: List[string, mem(normal)]] -> concat(join3(" '--", h, "'"), listed(t))
+    }
+}
+
+// The index of the first '=' in s, or its length.
+fn equals_at(s: string, i: int64) -> int64 {
+    case i >= length_bytes(s) of {
+        true -> i;
+        false -> case at(s, i) == 61 of { true -> i; false -> equals_at(s, i + 1) }
+    }
+}
+
+// The letter of the option that --time=word stands for, or 0. "a" fits two words for the same.
+fn time_letter(word: string) -> int64 {
+    found: List[string, mem(normal)] <- matching(word, time_words());
+    w: string <- first(found);
+    case length_bytes(word) == 0 of {
+        true -> 0;
+        false -> case w of {
+            "" -> 0;
+            "mtime" -> 109;
+            "modify" -> 109;
+            _: string -> 97
+        }
+    }
+}
+
+fn with_time(word: string, rest: List[string, mem(normal)], o: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, files: List[string, mem(normal)]) -> { opts: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, files: List[string, mem(normal)], act: atom, bad: string } {
+    c: int64 <- time_letter(word);
+    case c == 0 of {
+        true -> result(o, files, :bad, concat(join3(case word == "" of { true -> "ambiguous argument '"; false -> "invalid argument '" }, word, "' for '--time'\nValid arguments are:\n"), "  - 'atime', 'access', 'use'\n  - 'mtime', 'modify'"));
+        false -> walk(rest, with_flag(o, c), files)
+    }
+}
+
+// The long option name, spelled out, that takes a value.
+fn long_valued(name: string, value: string, rest: List[string, mem(normal)], o: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, files: List[string, mem(normal)]) -> { opts: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, files: List[string, mem(normal)], act: atom, bad: string } {
+    case name of {
+        "time" -> with_time(value, rest, o, files);
+        "date" -> walk(rest, with_value(o, 100, value), files);
+        _: string -> walk(rest, with_value(o, 114, value), files)
+    }
+}
+
+fn long_value_next(name: string, rest: List[string, mem(normal)], o: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, files: List[string, mem(normal)]) -> { opts: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, files: List[string, mem(normal)], act: atom, bad: string } {
+    case rest of {
+        []: List[string, mem(normal)] -> result(o, files, :bad, join3("option '--", name, "' requires an argument"));
+        [h: string, t: List[string, mem(normal)]] -> long_valued(name, h, t, o, files)
+    }
+}
+
+// The long option name, spelled out. valued says whether "=value" came with it.
+fn long_option(name: string, valued: boolean, value: string, rest: List[string, mem(normal)], o: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, files: List[string, mem(normal)]) -> { opts: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, files: List[string, mem(normal)], act: atom, bad: string } {
+    case name == "time" or name == "date" or name == "reference" of {
+        true -> case valued of {
+            true -> long_valued(name, value, rest, o, files);
+            false -> long_value_next(name, rest, o, files)
+        };
+        false -> case valued of {
+            true -> result(o, files, :bad, join3("option '--", name, "' doesn't allow an argument"));
+            false -> case name of {
+                "no-create" -> walk(rest, with_flag(o, 99), files);
+                "no-dereference" -> walk(rest, with_flag(o, 104), files);
+                "help" -> result(o, files, :help, "");
+                _: string -> result(o, files, :version, "")
+            }
+        }
+    }
+}
+
+// The argument arg, which starts with "--" and is longer.
+fn long(arg: string, rest: List[string, mem(normal)], o: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, files: List[string, mem(normal)]) -> { opts: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, files: List[string, mem(normal)], act: atom, bad: string } {
+    n: int64 <- length_bytes(arg);
+    eq: int64 <- equals_at(arg, 2);
+    given: string <- slice(arg, 2, eq);
+    valued: boolean <- eq < n;
+    value: string <- case valued of { true -> slice(arg, eq + 1, n); false -> "" };
+    found: List[string, mem(normal)] <- matching(given, long_names());
+    case count(found) of {
+        0 -> result(o, files, :bad, join3("unrecognized option '", arg, "'"));
+        1 -> long_option(first(found), valued, value, rest, o, files);
+        _: int64 -> result(o, files, :bad, concat(join3("option '", arg, "' is ambiguous; possibilities:"), listed(found)))
+    }
+}
+
+// ---- the command line -----------------------------------------------------------------------
+
+fn all_files(args: List[string, mem(normal)], o: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, files: List[string, mem(normal)]) -> { opts: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, files: List[string, mem(normal)], act: atom, bad: string } {
+    case args of {
+        []: List[string, mem(normal)] -> result(o, files, :run, "");
+        [h: string, t: List[string, mem(normal)]] -> all_files(t, o, push(h, files))
+    }
+}
+
+// files holds the files so far, the last first.
+fn walk(args: List[string, mem(normal)], o: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, files: List[string, mem(normal)]) -> { opts: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, files: List[string, mem(normal)], act: atom, bad: string } {
+    case args of {
+        []: List[string, mem(normal)] -> result(o, files, :run, "");
+        [h: string, t: List[string, mem(normal)]] -> case starts_with(h, "-") and length_bytes(h) > 1 of {
+            false -> walk(t, o, push(h, files));
+            true -> case h == "--" of {
+                true -> all_files(t, o, files);
+                false -> case starts_with(h, "--") of {
+                    true -> long(h, t, o, files);
+                    false -> letters(h, 1, t, o, files)
+                }
+            }
+        }
+    }
+}
+
+// The options and files of a command line (program_args()).
+fn parse(args: List[string, mem(normal)]) -> { opts: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, files: List[string, mem(normal)], act: atom, bad: string } {
+    walk(args, { access: false, modify: false, create: true, follow: true, from: false, ref: "", dated: false, date: "", stamped: false, stamp: "" }, no_strings())
+}

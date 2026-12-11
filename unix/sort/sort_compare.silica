@@ -1,0 +1,259 @@
+// sort_compare: where a line's keys are, and which of two lines comes first. The keys and the
+// lines are in the working memory (sort_cells).
+module sort_compare;
+
+use sort_text;
+use sort_cells;
+use sort_number;
+use sort_version;
+
+export prepare/6;
+export lines/6;
+
+// ---- fields ---------------------------------------------------------------------------------
+
+fn find(s: string, i: int64, e: int64, c: int64) -> int64 {
+    case i >= e of {
+        true -> i;
+        false -> case sort_text@at(s, i) == c of { true -> i; false -> find(s, i + 1, e, c) }
+    }
+}
+
+fn skip_word(s: string, i: int64, e: int64) -> int64 {
+    case i >= e of {
+        true -> i;
+        false -> case sort_text@is_blank(sort_text@at(s, i)) of { true -> i; false -> skip_word(s, i + 1, e) }
+    }
+}
+
+fn min(a: int64, b: int64) -> int64 {
+    case a < b of { true -> a; false -> b }
+}
+
+fn max(a: int64, b: int64) -> int64 {
+    case a > b of { true -> a; false -> b }
+}
+
+// Past n fields from i. With tab, the byte between fields, past that too, but for the last when
+// last is true. Without (-1), a field is blanks and what follows them.
+fn skip_fields(s: string, i: int64, e: int64, tab: int64, n: int64, last: boolean) -> int64 {
+    case n <= 0 or i >= e of {
+        true -> i;
+        false -> case tab < 0 of {
+            true -> skip_fields(s, skip_word(s, sort_text@skip_blanks(s, i, e), e), e, tab, n - 1, last);
+            false -> {
+                t: int64 <- find(s, i, e, tab);
+                case n == 1 and last of {
+                    true -> t;
+                    false -> skip_fields(s, min(t + 1, e), e, tab, n - 1, last)
+                }
+            }
+        }
+    }
+}
+
+fn cell(rg: region(L, normal), m: int64, b: buf(L, normal, int64, m), k: int64, field: int64) -> int64 {
+    sort_cells@get(rg, m, b, 16 + 10 * k + field)
+}
+
+// The start of line x, and the end (where its newline is).
+fn start(rg: region(L, normal), m: int64, b: buf(L, normal, int64, m), x: int64) -> int64 {
+    sort_cells@get(rg, m, b, sort_cells@get(rg, m, b, 7) + x)
+}
+
+fn stop(rg: region(L, normal), m: int64, b: buf(L, normal, int64, m), x: int64) -> int64 {
+    start(rg, m, b, x + 1) - 1
+}
+
+// p moved on by n bytes, not past e.
+fn ahead(p: int64, n: int64, e: int64) -> int64 {
+    case n > e - p of { true -> e; false -> p + n }
+}
+
+// Where key k of line x starts.
+fn key_start(s: string, rg: region(L, normal), m: int64, b: buf(L, normal, int64, m), k: int64, x: int64) -> int64 {
+    e: int64 <- stop(rg, m, b, x);
+    f: int64 <- skip_fields(s, start(rg, m, b, x), e, sort_cells@get(rg, m, b, 5), cell(rg, m, b, k, 0), false);
+    p: int64 <- case cell(rg, m, b, k, 4) of { 0 -> f; _: int64 -> sort_text@skip_blanks(s, f, e) };
+    ahead(p, cell(rg, m, b, k, 1), e)
+}
+
+// Where it ends. Cell 2 is how many fields to skip, the last up to its end when cell 3 is 0.
+fn key_stop(s: string, rg: region(L, normal), m: int64, b: buf(L, normal, int64, m), k: int64, x: int64) -> int64 {
+    e: int64 <- stop(rg, m, b, x);
+    chars: int64 <- cell(rg, m, b, k, 3);
+    f: int64 <- skip_fields(s, start(rg, m, b, x), e, sort_cells@get(rg, m, b, 5), cell(rg, m, b, k, 2), chars == 0);
+    case chars of {
+        0 -> f;
+        _: int64 -> ahead(case cell(rg, m, b, k, 5) of { 0 -> f; _: int64 -> sort_text@skip_blanks(s, f, e) }, chars, e)
+    }
+}
+
+// ---- one key --------------------------------------------------------------------------------
+
+fn compare_bytes(s: string, i: int64, ie: int64, j: int64, je: int64) -> int64 {
+    case i >= ie or j >= je of {
+        true -> (ie - i) - (je - j);
+        false -> {
+            d: int64 <- sort_text@at(s, i) - sort_text@at(s, j);
+            case d of { 0 -> compare_bytes(s, i + 1, ie, j + 1, je); _: int64 -> d }
+        }
+    }
+}
+
+fn skip_ignored(s: string, i: int64, e: int64, ignore: int64) -> int64 {
+    case i >= e of {
+        true -> i;
+        false -> case sort_text@kept(sort_text@at(s, i), ignore) of { true -> i; false -> skip_ignored(s, i + 1, e, ignore) }
+    }
+}
+
+fn folded(c: int64, fold: int64) -> int64 {
+    case fold of { 0 -> c; _: int64 -> sort_text@upper(c) }
+}
+
+fn compare_text(s: string, i0: int64, ie: int64, j0: int64, je: int64, ignore: int64, fold: int64) -> int64 {
+    i: int64 <- skip_ignored(s, i0, ie, ignore);
+    j: int64 <- skip_ignored(s, j0, je, ignore);
+    case i >= ie or j >= je of {
+        true -> (ie - i) - (je - j);
+        false -> {
+            d: int64 <- folded(sort_text@at(s, i), fold) - folded(sort_text@at(s, j), fold);
+            case d of { 0 -> compare_text(s, i + 1, ie, j + 1, je, ignore, fold); _: int64 -> d }
+        }
+    }
+}
+
+// The month that starts at i, 1 to 12, or 0.
+fn month_at(s: string, i: int64, e: int64) -> int64 {
+    case i + 3 > e of {
+        true -> 0;
+        false -> case upper_ascii(s, i) of {
+            "JAN" -> 1; "FEB" -> 2; "MAR" -> 3; "APR" -> 4; "MAY" -> 5; "JUN" -> 6;
+            "JUL" -> 7; "AUG" -> 8; "SEP" -> 9; "OCT" -> 10; "NOV" -> 11; "DEC" -> 12;
+            _: string -> 0
+        }
+    }
+}
+
+fn upper_ascii(s: string, i: int64) -> string {
+    concat(concat(up(s, i), up(s, i + 1)), up(s, i + 2))
+}
+
+fn up(s: string, i: int64) -> string {
+    sort_text@one_byte(sort_text@upper(sort_text@at(s, i)))
+}
+
+fn month(s: string, i: int64, e: int64) -> int64 {
+    month_at(s, sort_text@skip_blanks(s, i, e), e)
+}
+
+fn compare_key(s: string, i: int64, ie: int64, j: int64, je: int64, mode: int64, ignore: int64, fold: int64) -> int64 {
+    case mode of {
+        0 -> case ignore == 0 and fold == 0 of {
+            true -> compare_bytes(s, i, ie, j, je);
+            false -> compare_text(s, i, ie, j, je, ignore, fold)
+        };
+        4 -> month(s, i, ie) - month(s, j, je);
+        5 -> sort_version@compare(s, i, ie, j, je, fold);
+        _: int64 -> sort_number@compare(s, i, ie, j, je, mode)
+    }
+}
+
+// ---- a number for a key ---------------------------------------------------------------------
+
+// acc, of k bytes, as if of seven.
+fn padded(acc: int64, k: int64) -> int64 {
+    case k >= 7 of { true -> acc; false -> padded(acc * 256, k + 1) }
+}
+
+// The first seven bytes that count, then how many there are (8 for more).
+fn prefix(s: string, i0: int64, e: int64, ignore: int64, fold: int64, k: int64, acc: int64) -> int64 {
+    i: int64 <- skip_ignored(s, i0, e, ignore);
+    case i >= e or k >= 7 of {
+        true -> 16 * padded(acc, k) + case i < e of { true -> 8; false -> k };
+        false -> prefix(s, i + 1, e, ignore, fold, k + 1, acc * 256 + folded(sort_text@at(s, i), fold))
+    }
+}
+
+// A number that orders keys as compare_key does, except that it may be the same for two keys
+// that differ. For those, and only those, the rest after division by 16 is 8.
+fn cache(s: string, i: int64, e: int64, mode: int64, ignore: int64, fold: int64) -> int64 {
+    case mode of {
+        0 -> prefix(s, i, e, ignore, fold, 0, 0);
+        4 -> 16 * month(s, i, e);
+        5 -> 8;
+        _: int64 -> sort_number@cache(s, i, e, mode)
+    }
+}
+
+// Finds the first key of each line from x on, and the number for it.
+fn prepare(s: string, rg: region(L, normal), m: int64, b: buf(L, normal, int64, m), x: int64, n: int64) -> int64 {
+    case x >= n of {
+        true -> n;
+        false -> {
+            _: int64 <- prepare_line(s, rg, m, b, x);
+            prepare(s, rg, m, b, x + 1, n)
+        }
+    }
+}
+
+fn prepare_line(s: string, rg: region(L, normal), m: int64, b: buf(L, normal, int64, m), x: int64) -> int64 {
+    i: int64 <- key_start(s, rg, m, b, 0, x);
+    e: int64 <- max(i, key_stop(s, rg, m, b, 0, x));
+    _i: int64 <- sort_cells@put(rg, m, b, sort_cells@get(rg, m, b, 8) + x, i);
+    _e: int64 <- sort_cells@put(rg, m, b, sort_cells@get(rg, m, b, 9) + x, e);
+    c: int64 <- cache(s, i, e, cell(rg, m, b, 0, 8), cell(rg, m, b, 0, 6), cell(rg, m, b, 0, 7));
+    sort_cells@put(rg, m, b, sort_cells@get(rg, m, b, 10) + x, case cell(rg, m, b, 0, 9) of { 0 -> c; _: int64 -> 0 - c })
+}
+
+// ---- lines ----------------------------------------------------------------------------------
+
+fn bounds(s: string, rg: region(L, normal), m: int64, b: buf(L, normal, int64, m), k: int64, x: int64) -> { start: int64, stop: int64 } {
+    case k of {
+        0 -> { start: sort_cells@get(rg, m, b, sort_cells@get(rg, m, b, 8) + x), stop: sort_cells@get(rg, m, b, sort_cells@get(rg, m, b, 9) + x) };
+        _: int64 -> {
+            i: int64 <- key_start(s, rg, m, b, k, x);
+            { start: i, stop: max(i, key_stop(s, rg, m, b, k, x)) }
+        }
+    }
+}
+
+fn one_key(s: string, rg: region(L, normal), m: int64, b: buf(L, normal, int64, m), k: int64, x: int64, y: int64) -> int64 {
+    p: { start: int64, stop: int64 } <- bounds(s, rg, m, b, k, x);
+    q: { start: int64, stop: int64 } <- bounds(s, rg, m, b, k, y);
+    d: int64 <- compare_key(s, p.start, p.stop, q.start, q.stop, cell(rg, m, b, k, 8), cell(rg, m, b, k, 6), cell(rg, m, b, k, 7));
+    case cell(rg, m, b, k, 9) of { 0 -> d; _: int64 -> 0 - d }
+}
+
+// The keys from k on, then the last resort: the bytes of the lines.
+fn keys(s: string, rg: region(L, normal), m: int64, b: buf(L, normal, int64, m), k: int64, x: int64, y: int64) -> int64 {
+    case k >= sort_cells@get(rg, m, b, 4) of {
+        true -> case sort_cells@get(rg, m, b, 2) of {
+            0 -> {
+                d: int64 <- compare_bytes(s, start(rg, m, b, x), stop(rg, m, b, x), start(rg, m, b, y), stop(rg, m, b, y));
+                case sort_cells@get(rg, m, b, 3) of { 0 -> d; _: int64 -> 0 - d }
+            };
+            _: int64 -> 0
+        };
+        false -> {
+            d: int64 <- one_key(s, rg, m, b, k, x, y);
+            case d of { 0 -> keys(s, rg, m, b, k + 1, x, y); _: int64 -> d }
+        }
+    }
+}
+
+// Negative, 0 or positive, as line x comes before line y, is equal to it or comes after it. The
+// numbers of the first keys mostly tell.
+fn lines(s: string, rg: region(L, normal), m: int64, b: buf(L, normal, int64, m), x: int64, y: int64) -> int64 {
+    base: int64 <- sort_cells@get(rg, m, b, 10);
+    p: int64 <- sort_cells@get(rg, m, b, base + x);
+    q: int64 <- sort_cells@get(rg, m, b, base + y);
+    case p < q of {
+        true -> 0 - 1;
+        false -> case p > q of {
+            true -> 1;
+            false -> keys(s, rg, m, b, case p % 16 == 8 or p % 16 == 0 - 8 of { true -> 0; false -> 1 }, x, y)
+        }
+    }
+}

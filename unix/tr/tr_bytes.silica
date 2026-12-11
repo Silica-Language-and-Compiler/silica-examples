@@ -1,0 +1,126 @@
+// tr_bytes: bytes, lists of them, and how messages show them. Pure.
+module tr_bytes;
+
+export at/2;
+export slice/3;
+export join3/3;
+export none/0;
+export push/2;
+export text_of/1;
+export reversed/1;
+export one/1;
+export printable/1;
+export quote/1;
+
+fn at(s: string, i: int64) -> int64 {
+    sequence proc[transport]
+        b: int64 <- byte_at(s, i)
+    produces
+        pure b
+    end
+}
+
+fn slice(s: string, start: int64, stop: int64) -> string {
+    sequence proc[mem(normal), transport]
+        out: string <- byte_slice(s, start, stop)
+    produces
+        pure out
+    end
+}
+
+fn join3(a: string, b: string, c: string) -> string {
+    concat(concat(a, b), c)
+}
+
+fn none() -> List[int64, mem(normal)] {
+    sequence proc[mem(normal)]
+        xs: List[int64, mem(normal)] <- empty[int64, mem(normal)]()
+    produces
+        pure xs
+    end
+}
+
+fn push(b: int64, xs: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
+    sequence proc[mem(normal)]
+        more: List[int64, mem(normal)] <- prepend[int64, mem(normal)](b, xs)
+    produces
+        pure more
+    end
+}
+
+fn reverse_onto(xs: List[int64, mem(normal)], acc: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
+    case xs of {
+        []: List[int64, mem(normal)] -> acc;
+        [h: int64, t: List[int64, mem(normal)]] -> reverse_onto(t, push(h, acc))
+    }
+}
+
+fn reversed(xs: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
+    reverse_onto(xs, none())
+}
+
+// The string of these bytes.
+fn text_of(xs: List[int64, mem(normal)]) -> string {
+    sequence proc[mem(normal), transport]
+        s: string <- bytes_of(xs)
+    produces
+        pure s
+    end
+}
+
+fn one(b: int64) -> string {
+    text_of(push(b, none()))
+}
+
+// ---- in messages ----------------------------------------------------------------------------
+
+// "\007" for 7.
+fn octal(b: int64) -> string {
+    text_of(push(92, push(48 + b / 64, push(48 + b / 8 % 8, push(48 + b % 8, none())))))
+}
+
+// The byte b escaped: 10 is "\n".
+fn escaped(b: int64) -> string {
+    case b of {
+        7 -> "\\a";
+        8 -> "\\b";
+        9 -> "\\t";
+        10 -> "\\n";
+        11 -> "\\v";
+        12 -> "\\f";
+        13 -> "\\r";
+        92 -> "\\\\";
+        _: int64 -> case b >= 32 and b < 127 of { true -> one(b); false -> octal(b) }
+    }
+}
+
+fn printable_from(s: string, i: int64, acc: string) -> string {
+    case i >= length_bytes(s) of {
+        true -> acc;
+        false -> printable_from(s, i + 1, concat(acc, escaped(at(s, i))))
+    }
+}
+
+// s with everything odd in it escaped.
+fn printable(s: string) -> string {
+    printable_from(s, 0, "")
+}
+
+fn quote_from(s: string, i: int64, acc: string) -> string {
+    case i >= length_bytes(s) of {
+        true -> concat(acc, "'");
+        false -> {
+            b: int64 <- at(s, i);
+            piece: string <- case b == 39 of {
+                true -> "\\'";
+                false -> case b > 127 of { true -> one(b); false -> escaped(b) }
+            };
+            quote_from(s, i + 1, concat(acc, piece))
+        }
+    }
+}
+
+// s in quotes, as GNU quotes the names in its messages. Bytes over 127 are left alone.
+fn quote(s: string) -> string {
+    quote_from(s, 0, "'")
+}

@@ -1,0 +1,71 @@
+// head_text: counting and cutting the text. Pure.
+//
+// A unit is a byte (:bytes) or a line (:lines), and delim is the byte that ends a line.
+module head_text;
+
+export units_in/3;
+export cut/4;
+export slice/3;
+export ends_in/2;
+
+fn at(s: string, i: int64) -> int64 {
+    sequence proc[transport]
+        b: int64 <- byte_at(s, i)
+    produces
+        pure b
+    end
+}
+
+fn slice(s: string, start: int64, stop: int64) -> string {
+    sequence proc[mem(normal), transport]
+        out: string <- byte_slice(s, start, stop)
+    produces
+        pure out
+    end
+}
+
+// Whether the last byte of s is b.
+fn ends_in(s: string, b: int64) -> boolean {
+    n: int64 <- length_bytes(s);
+    case n == 0 of { true -> false; false -> at(s, n - 1) == b }
+}
+
+fn delims(s: string, i: int64, n: int64, delim: int64, acc: int64) -> int64 {
+    case i >= n of {
+        true -> acc;
+        false -> case at(s, i) == delim of {
+            true -> delims(s, i + 1, n, delim, acc + 1);
+            false -> delims(s, i + 1, n, delim, acc)
+        }
+    }
+}
+
+// How many units s has. A line not ended yet does not count.
+fn units_in(s: string, units: atom, delim: int64) -> int64 {
+    case units == :bytes of {
+        true -> length_bytes(s);
+        false -> delims(s, 0, length_bytes(s), delim, 0)
+    }
+}
+
+fn after_lines(s: string, i: int64, n: int64, delim: int64, left: int64) -> { stop: int64, left: int64 } {
+    case i >= n or left <= 0 of {
+        true -> { stop: i, left: left };
+        false -> case at(s, i) == delim of {
+            true -> after_lines(s, i + 1, n, delim, left - 1);
+            false -> after_lines(s, i + 1, n, delim, left)
+        }
+    }
+}
+
+// Where the first left units of s stop, and how many of them s does not have.
+fn cut(s: string, units: atom, delim: int64, left: int64) -> { stop: int64, left: int64 } {
+    n: int64 <- length_bytes(s);
+    case units == :bytes of {
+        false -> after_lines(s, 0, n, delim, left);
+        true -> case left < n of {
+            true -> { stop: left, left: 0 };
+            false -> { stop: n, left: left - n }
+        }
+    }
+}

@@ -1,0 +1,558 @@
+// sort_options: the command line of sort. Pure.
+//
+// It is read in two steps. The first spells it out as a list of entries, one for each option
+// and file, in order:
+//   "n"       an option, by its letter           "k2,3n"  an option with a value
+//   "#name"   a file                             "@help"  and "@version"
+//   "!..."    a mistake that ends with "Try 'sort --help'", and "?..." another mistake
+// The second asks the list what it needs to know.
+//
+// The result's act is :run, :help, :version, :usage or :bad, with the message in bad. The
+// options are one record:
+//   keys     ten numbers for each key (sort_cells)   tab     the byte of -t, or -1
+//   unique   -u       stable  no last resort         reverse -r for the last resort
+//   eol      the byte that ends a line               check   1 for -c, 2 for -C      merge  -m
+module sort_options;
+
+use sort_text;
+
+export parse/1;
+
+fn join3(a: string, b: string, c: string) -> string {
+    concat(concat(a, b), c)
+}
+
+fn first(xs: List[string, mem(normal)]) -> string {
+    case xs of {
+        []: List[string, mem(normal)] -> "";
+        [h: string, _t: List[string, mem(normal)]] -> h
+    }
+}
+
+fn rest(xs: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case xs of {
+        []: List[string, mem(normal)] -> xs;
+        [_h: string, t: List[string, mem(normal)]] -> t
+    }
+}
+
+fn count(xs: List[string, mem(normal)]) -> int64 {
+    case xs of {
+        []: List[string, mem(normal)] -> 0;
+        [_h: string, t: List[string, mem(normal)]] -> 1 + count(t)
+    }
+}
+
+// s from its byte i on.
+fn rest_of(s: string, i: int64) -> string {
+    sort_text@slice(s, i, length_bytes(s))
+}
+
+// The byte at i of s, or -1 after its end.
+fn byte(s: string, i: int64) -> int64 {
+    case i < length_bytes(s) of { true -> sort_text@at(s, i); false -> 0 - 1 }
+}
+
+fn find(s: string, c: int64, i: int64) -> int64 {
+    case i >= length_bytes(s) or byte(s, i) == c of { true -> i; false -> find(s, c, i + 1) }
+}
+
+fn has_byte(s: string, c: int64) -> boolean {
+    find(s, c, 0) < length_bytes(s)
+}
+
+// ---- step 1: the options --------------------------------------------------------------------
+
+fn letters(arg: string, i: int64, args: List[string, mem(normal)], acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case i >= length_bytes(arg) of {
+        true -> walk(args, acc);
+        false -> {
+            c: int64 <- byte(arg, i);
+            letter: string <- sort_text@slice(arg, i, i + 1);
+            case has_byte("bcCdfghiMmnrRsuVz", c) of {
+                true -> letters(arg, i + 1, args, sort_text@push(letter, acc));
+                false -> case has_byte("koStT", c) of {
+                    false -> sort_text@push(join3("!invalid option -- '", letter, "'"), acc);
+                    true -> case i + 1 < length_bytes(arg) of {
+                        true -> walk(args, sort_text@push(concat(letter, rest_of(arg, i + 1)), acc));
+                        false -> case count(args) of {
+                            0 -> sort_text@push(join3("!option requires an argument -- '", letter, "'"), acc);
+                            _: int64 -> walk(rest(args), sort_text@push(concat(letter, first(args)), acc))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn add(name: string, xs: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    sort_text@push(name, xs)
+}
+
+fn long_names() -> List[string, mem(normal)] {
+    a: List[string, mem(normal)] <- add("ignore-leading-blanks", add("dictionary-order", add("ignore-case", add("general-numeric-sort", add("ignore-nonprinting", add("month-sort", sort_text@no_strings()))))));
+    b: List[string, mem(normal)] <- add("human-numeric-sort", add("numeric-sort", add("random-sort", add("random-source", add("reverse", add("sort", add("version-sort", a)))))));
+    c: List[string, mem(normal)] <- add("batch-size", add("check", add("compress-program", add("debug", add("files0-from", add("key", add("merge", b)))))));
+    d: List[string, mem(normal)] <- add("output", add("stable", add("buffer-size", add("field-separator", add("temporary-directory", add("parallel", c))))));
+    add("unique", add("zero-terminated", add("help", add("version", d))))
+}
+
+// The names that start with name, or name alone when it is one of them.
+fn matching(name: string, names: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case names of {
+        []: List[string, mem(normal)] -> names;
+        [h: string, t: List[string, mem(normal)]] -> case h == name of {
+            true -> add(h, sort_text@no_strings());
+            false -> {
+                more: List[string, mem(normal)] <- matching(name, t);
+                case starts_with(h, name) and (name == "" or not (first(more) == name)) of {
+                    true -> add(h, more);
+                    false -> more
+                }
+            }
+        }
+    }
+}
+
+fn listed(names: List[string, mem(normal)]) -> string {
+    case names of {
+        []: List[string, mem(normal)] -> "";
+        [h: string, t: List[string, mem(normal)]] -> concat(join3(" '--", h, "'"), listed(t))
+    }
+}
+
+fn takes_value(name: string) -> boolean {
+    case name of {
+        "sort" -> true; "key" -> true; "output" -> true; "buffer-size" -> true; "field-separator" -> true;
+        "temporary-directory" -> true; "parallel" -> true; "batch-size" -> true; "compress-program" -> true;
+        "files0-from" -> true; "random-source" -> true;
+        _: string -> false
+    }
+}
+
+fn bad_value(option: string, value: string, valid: string) -> string {
+    concat(join3("!invalid argument '", value, "' for '--"), join3(option, "'\nValid arguments are:", valid))
+}
+
+// The word (in valid, which lists them) that value is or starts, its letter going before it.
+fn sort_word(value: string) -> string {
+    words: List[string, mem(normal)] <- add("general-numeric", add("human-numeric", add("month", add("numeric", add("random", add("version", sort_text@no_strings()))))));
+    found: List[string, mem(normal)] <- matching(value, words);
+    case count(found) of {
+        1 -> case first(found) of {
+            "general-numeric" -> "g"; "human-numeric" -> "h"; "month" -> "M"; "numeric" -> "n"; "random" -> "R";
+            _: string -> "V"
+        };
+        _: int64 -> bad_value("sort", value, "\n  - 'general-numeric'\n  - 'human-numeric'\n  - 'month'\n  - 'numeric'\n  - 'random'\n  - 'version'")
+    }
+}
+
+fn check_word(value: string) -> string {
+    words: List[string, mem(normal)] <- add("quiet", add("silent", add("diagnose-first", sort_text@no_strings())));
+    found: List[string, mem(normal)] <- matching(value, words);
+    case count(found) of {
+        1 -> case first(found) of { "diagnose-first" -> "c"; _: string -> "C" };
+        _: int64 -> bad_value("check", value, "\n  - 'quiet', 'silent'\n  - 'diagnose-first'")
+    }
+}
+
+// The entry for a long option; "" for none.
+fn long_entry(name: string, value: string) -> string {
+    case name of {
+        "ignore-leading-blanks" -> "b"; "dictionary-order" -> "d"; "ignore-case" -> "f"; "general-numeric-sort" -> "g";
+        "ignore-nonprinting" -> "i"; "month-sort" -> "M"; "human-numeric-sort" -> "h"; "numeric-sort" -> "n";
+        "random-sort" -> "R"; "reverse" -> "r"; "version-sort" -> "V"; "merge" -> "m"; "stable" -> "s";
+        "unique" -> "u"; "zero-terminated" -> "z"; "help" -> "@help"; "version" -> "@version"; "check" -> "c";
+        "key" -> concat("k", value); "field-separator" -> concat("t", value); "output" -> concat("o", value);
+        "sort" -> sort_word(value);
+        "debug" -> "?--debug is not supported"; "files0-from" -> "?--files0-from is not supported";
+        "random-source" -> "?--random-source is not supported";
+        _: string -> ""
+    }
+}
+
+// Adds an entry and goes on, but after a mistake.
+fn entry(e: string, args: List[string, mem(normal)], acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case e == "" of {
+        true -> walk(args, acc);
+        false -> case starts_with(e, "!") or starts_with(e, "?") of {
+            true -> add(e, acc);
+            false -> walk(args, add(e, acc))
+        }
+    }
+}
+
+fn long(arg: string, args: List[string, mem(normal)], acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    eq: int64 <- find(arg, 61, 2);
+    valued: boolean <- eq < length_bytes(arg);
+    found: List[string, mem(normal)] <- matching(sort_text@slice(arg, 2, eq), long_names());
+    name: string <- first(found);
+    case count(found) of {
+        0 -> add(join3("!unrecognized option '", arg, "'"), acc);
+        1 -> case name == "check" and valued of {
+            true -> entry(check_word(rest_of(arg, eq + 1)), args, acc);
+            false -> case takes_value(name) of {
+                false -> case valued of {
+                    true -> add(join3("!option '--", name, "' doesn't allow an argument"), acc);
+                    false -> entry(long_entry(name, ""), args, acc)
+                };
+                true -> case valued of {
+                    true -> entry(long_entry(name, rest_of(arg, eq + 1)), args, acc);
+                    false -> case count(args) of {
+                        0 -> add(join3("!option '--", name, "' requires an argument"), acc);
+                        _: int64 -> entry(long_entry(name, first(args)), rest(args), acc)
+                    }
+                }
+            }
+        };
+        _: int64 -> add(concat(join3("!option '", arg, "' is ambiguous; possibilities:"), listed(found)), acc)
+    }
+}
+
+fn all_files(args: List[string, mem(normal)], acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case args of {
+        []: List[string, mem(normal)] -> acc;
+        [h: string, t: List[string, mem(normal)]] -> all_files(t, add(concat("#", h), acc))
+    }
+}
+
+// The entries of args in front of acc, the last first.
+fn walk(args: List[string, mem(normal)], acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case args of {
+        []: List[string, mem(normal)] -> acc;
+        [h: string, t: List[string, mem(normal)]] -> case starts_with(h, "-") and length_bytes(h) > 1 of {
+            false -> walk(t, add(concat("#", h), acc));
+            true -> case h == "--" of {
+                true -> all_files(t, acc);
+                false -> case starts_with(h, "--") of {
+                    true -> long(h, t, acc);
+                    false -> letters(h, 1, t, acc)
+                }
+            }
+        }
+    }
+}
+
+// ---- step 2: how to order -------------------------------------------------------------------
+//
+// A set of ordering options is a sum:
+//   1 b at a key's start   2 b at its end   4 d   8 i   16 f   32 g   64 h   128 M   256 n
+//   512 r   1024 V
+
+fn has(mask: int64, bit: int64) -> boolean {
+    mask / bit % 2 == 1
+}
+
+fn with(mask: int64, bit: int64) -> int64 {
+    case has(mask, bit) of { true -> mask; false -> mask + bit }
+}
+
+// What the ordering letter c stands for, or 0.
+fn bit_of(c: int64) -> int64 {
+    case c of {
+        100 -> 4; 105 -> 8; 102 -> 16; 103 -> 32; 104 -> 64; 77 -> 128; 110 -> 256; 114 -> 512; 86 -> 1024;
+        _: int64 -> 0
+    }
+}
+
+// The set of the options that are for every key.
+fn global_mask(entries: List[string, mem(normal)], mask: int64) -> int64 {
+    case entries of {
+        []: List[string, mem(normal)] -> mask;
+        [h: string, t: List[string, mem(normal)]] -> case length_bytes(h) of {
+            1 -> case h == "b" of {
+                true -> global_mask(t, with(with(mask, 1), 2));
+                false -> {
+                    bit: int64 <- bit_of(byte(h, 0));
+                    global_mask(t, case bit of { 0 -> mask; _: int64 -> with(mask, bit) })
+                }
+            };
+            _: int64 -> global_mask(t, mask)
+        }
+    }
+}
+
+fn one(x: boolean) -> int64 {
+    case x of { true -> 1; false -> 0 }
+}
+
+fn letter_if(x: boolean, letter: string) -> string {
+    case x of { true -> letter; false -> "" }
+}
+
+// "" or the message when the options of a set do not go together.
+fn incompatible(m: int64) -> string {
+    d: boolean <- has(m, 4);
+    i: boolean <- has(m, 8);
+    case one(has(m, 256)) + one(has(m, 32)) + one(has(m, 64)) + one(has(m, 128)) + one(has(m, 1024) or d or i) > 1 of {
+        false -> "";
+        true -> {
+            a: string <- join3(letter_if(d, "d"), letter_if(has(m, 16), "f"), letter_if(has(m, 32), "g"));
+            b: string <- join3(letter_if(has(m, 64), "h"), letter_if(i and not d, "i"), letter_if(has(m, 128), "M"));
+            join3("options '-", join3(join3(a, b, letter_if(has(m, 256), "n")), letter_if(has(m, 1024), "V"), ""), "' are incompatible")
+        }
+    }
+}
+
+// ---- -k -------------------------------------------------------------------------------------
+
+fn number_at(s: string, i: int64, n: int64) -> { value: int64, next: int64 } {
+    c: int64 <- byte(s, i);
+    case sort_text@is_digit(c) of {
+        true -> number_at(s, i + 1, case n > 100000000000000000 of { true -> 1000000000000000000; false -> n * 10 + c - 48 });
+        false -> { value: n, next: i }
+    }
+}
+
+// The ordering letters from i; b counts as b.
+fn letters_at(s: string, i: int64, mask: int64, b: int64) -> { value: int64, next: int64 } {
+    c: int64 <- byte(s, i);
+    bit: int64 <- case c of { 98 -> b; _: int64 -> bit_of(c) };
+    case bit of {
+        0 -> { value: mask, next: i };
+        _: int64 -> letters_at(s, i + 1, with(mask, bit), b)
+    }
+}
+
+fn bad_key(why: string) -> { sword: int64, schar: int64, eword: int64, echar: int64, mask: int64, bad: string } {
+    { sword: 0, schar: 0, eword: 0, echar: 0, mask: 0, bad: why }
+}
+
+fn bad_spec(why: string, s: string) -> { sword: int64, schar: int64, eword: int64, echar: int64, mask: int64, bad: string } {
+    bad_key(concat(why, join3(": invalid field specification '", s, "'")))
+}
+
+fn bad_count(why: string, s: string, i: int64) -> { sword: int64, schar: int64, eword: int64, echar: int64, mask: int64, bad: string } {
+    bad_key(concat(why, join3(": invalid count at start of '", rest_of(s, i), "'")))
+}
+
+// What follows the start of a key, read up to i.
+fn key_rest(s: string, i: int64, sword: int64, schar: int64, mask: int64) -> { sword: int64, schar: int64, eword: int64, echar: int64, mask: int64, bad: string } {
+    case i >= length_bytes(s) of {
+        true -> { sword: sword, schar: schar, eword: 1000000000000000000, echar: 0, mask: mask, bad: "" };
+        false -> case byte(s, i) == 44 of {
+            false -> case byte(s, i) == 82 of { true -> bad_key("-R is not supported"); false -> bad_spec("stray character in field spec", s) };
+            true -> {
+                f: { value: int64, next: int64 } <- number_at(s, i + 1, 0);
+                pointed: boolean <- byte(s, f.next) == 46;
+                c: { value: int64, next: int64 } <- case pointed of { true -> number_at(s, f.next + 1, 0); false -> { value: 0, next: f.next } };
+                l: { value: int64, next: int64 } <- letters_at(s, c.next, mask, 2);
+                case f.next == i + 1 of {
+                    true -> bad_count("invalid number after ','", s, i + 1);
+                    false -> case f.value of {
+                        0 -> bad_spec("field number is zero", s);
+                        _: int64 -> case pointed and c.next == f.next + 1 of {
+                            true -> bad_count("invalid number after '.'", s, c.next);
+                            false -> case l.next < length_bytes(s) of {
+                                true -> case byte(s, l.next) == 82 of { true -> bad_key("-R is not supported"); false -> bad_spec("stray character in field spec", s) };
+                                false -> { sword: sword, schar: schar, eword: case c.value of { 0 -> f.value; _: int64 -> f.value - 1 }, echar: c.value, mask: l.value, bad: "" }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The key of -k s: F[.C][OPTS][,F[.C][OPTS]]
+fn key(s: string) -> { sword: int64, schar: int64, eword: int64, echar: int64, mask: int64, bad: string } {
+    f: { value: int64, next: int64 } <- number_at(s, 0, 0);
+    pointed: boolean <- byte(s, f.next) == 46;
+    c: { value: int64, next: int64 } <- case pointed of { true -> number_at(s, f.next + 1, 0); false -> { value: 1, next: f.next } };
+    l: { value: int64, next: int64 } <- letters_at(s, c.next, 0, 1);
+    case f.next of {
+        0 -> bad_count("invalid number at field start", s, 0);
+        _: int64 -> case f.value of {
+            0 -> bad_spec("field number is zero", s);
+            _: int64 -> case pointed and c.next == f.next + 1 of {
+                true -> bad_count("invalid number after '.'", s, c.next);
+                false -> case c.value of {
+                    0 -> bad_spec("character offset is zero", s);
+                    _: int64 -> key_rest(s, l.next, f.value - 1, c.value - 1, l.value)
+                }
+            }
+        }
+    }
+}
+
+fn mode(m: int64) -> int64 {
+    case has(m, 256) of {
+        true -> 1;
+        false -> case has(m, 32) of {
+            true -> 2;
+            false -> case has(m, 64) of {
+                true -> 3;
+                false -> case has(m, 128) of { true -> 4; false -> case has(m, 1024) of { true -> 5; false -> 0 } }
+            }
+        }
+    }
+}
+
+fn num(x: int64, xs: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
+    sort_text@push_int(x, xs)
+}
+
+// The ten numbers of a key, in front of more.
+fn key_numbers(k: { sword: int64, schar: int64, eword: int64, echar: int64, mask: int64, bad: string }, more: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
+    m: int64 <- k.mask;
+    tail: List[int64, mem(normal)] <- num(case has(m, 4) of { true -> 1; false -> case has(m, 8) of { true -> 2; false -> 0 } }, num(one(has(m, 16)), num(mode(m), num(one(has(m, 512)), more))));
+    num(k.sword, num(k.schar, num(k.eword, num(k.echar, num(one(has(m, 1)), num(one(has(m, 2)), tail))))))
+}
+
+fn whole_line(mask: int64) -> { sword: int64, schar: int64, eword: int64, echar: int64, mask: int64, bad: string } {
+    { sword: 0, schar: 0, eword: 1000000000000000000, echar: 0, mask: mask, bad: "" }
+}
+
+// The first mistake in a -k, or "".
+fn key_mistake(entries: List[string, mem(normal)], global: int64) -> string {
+    case entries of {
+        []: List[string, mem(normal)] -> incompatible(global);
+        [h: string, t: List[string, mem(normal)]] -> case starts_with(h, "k") of {
+            false -> key_mistake(t, global);
+            true -> {
+                k: { sword: int64, schar: int64, eword: int64, echar: int64, mask: int64, bad: string } <- key(rest_of(h, 1));
+                why: string <- case k.bad of { "" -> incompatible(case k.mask of { 0 -> global; _: int64 -> k.mask }); _: string -> k.bad };
+                case why of { "" -> key_mistake(t, global); _: string -> why }
+            }
+        }
+    }
+}
+
+// The numbers of all keys. One without options of its own takes those for every key.
+fn keys(entries: List[string, mem(normal)], global: int64) -> List[int64, mem(normal)] {
+    case entries of {
+        []: List[string, mem(normal)] -> sort_text@no_ints();
+        [h: string, t: List[string, mem(normal)]] -> case starts_with(h, "k") of {
+            false -> keys(t, global);
+            true -> {
+                k: { sword: int64, schar: int64, eword: int64, echar: int64, mask: int64, bad: string } <- key(rest_of(h, 1));
+                mask: int64 <- case k.mask of { 0 -> global; _: int64 -> k.mask };
+                key_numbers({ sword: k.sword, schar: k.schar, eword: k.eword, echar: k.echar, mask: mask, bad: "" }, keys(t, global))
+            }
+        }
+    }
+}
+
+// ---- step 2: the rest -----------------------------------------------------------------------
+
+fn given(entries: List[string, mem(normal)], letter: string) -> boolean {
+    case entries of {
+        []: List[string, mem(normal)] -> false;
+        [h: string, t: List[string, mem(normal)]] -> case h == letter of { true -> true; false -> given(t, letter) }
+    }
+}
+
+// The first entry that starts with letter, or "".
+fn starting(entries: List[string, mem(normal)], letter: string) -> string {
+    case entries of {
+        []: List[string, mem(normal)] -> "";
+        [h: string, t: List[string, mem(normal)]] -> case starts_with(h, letter) of { true -> h; false -> starting(t, letter) }
+    }
+}
+
+// The byte of a -t value, -1 for none and -2 for a bad one.
+fn tab_of(value: string) -> int64 {
+    case length_bytes(value) of {
+        1 -> byte(value, 0);
+        _: int64 -> case value == "\\0" of { true -> 0; false -> 0 - 2 }
+    }
+}
+
+fn tab_mistake(entries: List[string, mem(normal)], tab: int64) -> string {
+    case entries of {
+        []: List[string, mem(normal)] -> "";
+        [h: string, t: List[string, mem(normal)]] -> case starts_with(h, "t") of {
+            false -> tab_mistake(t, tab);
+            true -> {
+                value: string <- rest_of(h, 1);
+                this: int64 <- tab_of(value);
+                case value == "" of {
+                    true -> "empty tab";
+                    false -> case this == 0 - 2 of {
+                        true -> join3("multi-character tab '", value, "'");
+                        false -> case tab >= 0 and not (tab == this) of { true -> "incompatible tabs"; false -> tab_mistake(t, this) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn files(entries: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case entries of {
+        []: List[string, mem(normal)] -> entries;
+        [h: string, t: List[string, mem(normal)]] -> case starts_with(h, "#") of {
+            true -> add(rest_of(h, 1), files(t));
+            false -> files(t)
+        }
+    }
+}
+
+fn or_else(a: string, b: string) -> string {
+    case a == "" of { true -> b; false -> a }
+}
+
+// What is wrong with the options as a whole, or "".
+fn mistake(entries: List[string, mem(normal)], names: List[string, mem(normal)]) -> string {
+    random: string <- letter_if(given(entries, "R"), "-R is not supported");
+    output: string <- letter_if(not (starting(entries, "o") == ""), "-o is not supported; redirect the output instead");
+    c: boolean <- given(entries, "c");
+    q: boolean <- given(entries, "C");
+    both: string <- letter_if(c and q, "options '-cC' are incompatible");
+    extra: string <- case (c or q) and count(names) > 1 of {
+        true -> concat(join3("extra operand '", first(rest(names)), "' not allowed with -"), letter_if(c, "c"));
+        false -> ""
+    };
+    last: string <- concat(extra, letter_if(not (extra == "") and q, "C"));
+    or_else(random, or_else(output, or_else(key_mistake(entries, global_mask(entries, 0)), or_else(tab_mistake(entries, 0 - 1), or_else(both, last)))))
+}
+
+fn options(entries: List[string, mem(normal)]) -> { keys: List[int64, mem(normal)], tab: int64, unique: boolean, stable: boolean, reverse: boolean, eol: int64, check: int64, merge: boolean } {
+    global: int64 <- global_mask(entries, 0);
+    keyed: boolean <- not (starting(entries, "k") == "");
+    // Without -k, options that order make a key of the whole line. With none (but perhaps -r),
+    // the whole line is the only key too, and there is no last resort.
+    plain: boolean <- not keyed and (global == 0 or global == 512);
+    t: string <- starting(entries, "t");
+    {
+        keys: case keyed of { true -> keys(entries, global); false -> key_numbers(whole_line(global), sort_text@no_ints()) },
+        tab: case t == "" of { true -> 0 - 1; false -> tab_of(rest_of(t, 1)) },
+        unique: given(entries, "u"),
+        stable: given(entries, "s") or plain,
+        reverse: has(global, 512),
+        eol: case given(entries, "z") of { true -> 0; false -> 10 },
+        check: case given(entries, "c") of { true -> 1; false -> case given(entries, "C") of { true -> 2; false -> 0 } },
+        merge: given(entries, "m")
+    }
+}
+
+fn result(entries: List[string, mem(normal)], names: List[string, mem(normal)], act: atom, bad: string) -> { o: { keys: List[int64, mem(normal)], tab: int64, unique: boolean, stable: boolean, reverse: boolean, eol: int64, check: int64, merge: boolean }, files: List[string, mem(normal)], act: atom, bad: string } {
+    { o: options(sort_text@no_strings()), files: names, act: act, bad: bad }
+}
+
+fn parse(args: List[string, mem(normal)]) -> { o: { keys: List[int64, mem(normal)], tab: int64, unique: boolean, stable: boolean, reverse: boolean, eol: int64, check: int64, merge: boolean }, files: List[string, mem(normal)], act: atom, bad: string } {
+    entries: List[string, mem(normal)] <- sort_text@reversed(walk(args, sort_text@no_strings()), sort_text@no_strings());
+    names: List[string, mem(normal)] <- files(entries);
+    usage: string <- starting(entries, "!");
+    odd: string <- starting(entries, "?");
+    asked: string <- starting(entries, "@");
+    case asked of {
+        "@help" -> result(entries, names, :help, "");
+        "@version" -> result(entries, names, :version, "");
+        _: string -> case usage == "" of {
+            false -> result(entries, names, :usage, rest_of(usage, 1));
+            true -> case odd == "" of {
+                false -> result(entries, names, :bad, rest_of(odd, 1));
+                true -> {
+                    wrong: string <- mistake(entries, names);
+                    case wrong == "" of {
+                        false -> result(entries, names, :bad, wrong);
+                        true -> { o: options(entries), files: names, act: :run, bad: "" }
+                    }
+                }
+            }
+        }
+    }
+}

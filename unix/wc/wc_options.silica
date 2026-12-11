@@ -1,0 +1,262 @@
+// wc_options: the command line of wc. Pure.
+//
+//   wc [-clLmw] [--bytes] [--chars] [--lines] [--words] [--max-line-length] [--total=WHEN]
+//      [--files0-from=F] [--] [file ...]
+//
+// Options and files may be mixed. Short options may be grouped, and a long option may be
+// shortened to any prefix that fits only one. "--" ends the options; "-" alone is a file name
+// (standard input).
+//
+// The options are one record (Silica has no type aliases, so its type is written out):
+//   lines -l   words -w   chars -m   octets -c   longest -L
+//   total  :auto, :always, :only or :never
+//   given  whether --files0-from was given, and names its argument
+// With none of the five counts asked for, it is -lwc.
+//
+// The result's act is :run, :help, :version, or :bad with the message (after "wc: ") in bad.
+module wc_options;
+
+export parse/1;
+
+fn at(s: string, i: int64) -> int64 {
+    sequence proc[transport]
+        b: int64 <- byte_at(s, i)
+    produces
+        pure b
+    end
+}
+
+fn slice(s: string, start: int64, stop: int64) -> string {
+    sequence proc[mem(normal), transport]
+        out: string <- byte_slice(s, start, stop)
+    produces
+        pure out
+    end
+}
+
+fn join3(a: string, b: string, c: string) -> string {
+    concat(concat(a, b), c)
+}
+
+fn no_strings() -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        xs: List[string, mem(normal)] <- empty[string, mem(normal)]()
+    produces
+        pure xs
+    end
+}
+
+fn push(s: string, xs: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        more: List[string, mem(normal)] <- prepend[string, mem(normal)](s, xs)
+    produces
+        pure more
+    end
+}
+
+fn reverse_strings(xs: List[string, mem(normal)], acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case xs of {
+        []: List[string, mem(normal)] -> acc;
+        [h: string, t: List[string, mem(normal)]] -> reverse_strings(t, push(h, acc))
+    }
+}
+
+// ---- the options ----------------------------------------------------------------------------
+
+fn known(c: int64) -> boolean {
+    c == 99 or c == 108 or c == 76 or c == 109 or c == 119
+}
+
+// o with the option letter c.
+fn with(o: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, c: int64) -> { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string } {
+    { lines: o.lines or c == 108, words: o.words or c == 119, chars: o.chars or c == 109, octets: o.octets or c == 99, longest: o.longest or c == 76, total: o.total, given: o.given, names: o.names }
+}
+
+fn result(o: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)], act: atom, bad: string) -> { opts: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)], act: atom, bad: string } {
+    { opts: o, files: reverse_strings(files, no_strings()), act: act, bad: bad }
+}
+
+// The command line is read: what is still to check, and what goes without saying.
+fn complete(o: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, backwards: List[string, mem(normal)]) -> { opts: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)], act: atom, bad: string } {
+    files: List[string, mem(normal)] <- reverse_strings(backwards, no_strings());
+    case o.given and count(files) > 0 of {
+        true -> result(o, no_strings(), :bad, join3("extra operand '", first(files), "'\nfile operands cannot be combined with --files0-from"));
+        false -> case o.lines or o.words or o.chars or o.octets or o.longest of {
+            true -> { opts: o, files: files, act: :run, bad: "" };
+            false -> { opts: { lines: true, words: true, chars: o.chars, octets: true, longest: o.longest, total: o.total, given: o.given, names: o.names }, files: files, act: :run, bad: "" }
+        }
+    }
+}
+
+// The letters of a group from index i; rest is the arguments after it.
+fn letters(arg: string, i: int64, rest: List[string, mem(normal)], o: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)]) -> { opts: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)], act: atom, bad: string } {
+    case i >= length_bytes(arg) of {
+        true -> walk(rest, o, files);
+        false -> {
+            c: int64 <- at(arg, i);
+            case known(c) of {
+                true -> letters(arg, i + 1, rest, with(o, c), files);
+                false -> result(o, files, :bad, join3("invalid option -- '", slice(arg, i, i + 1), "'"))
+            }
+        }
+    }
+}
+
+// ---- long options ---------------------------------------------------------------------------
+
+fn long_names() -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        xs: List[string, mem(normal)] <- ["bytes", "chars", "lines", "words", "files0-from", "max-line-length", "total", "help", "version"]
+    produces
+        pure xs
+    end
+}
+
+fn whens() -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        xs: List[string, mem(normal)] <- ["auto", "always", "only", "never"]
+    produces
+        pure xs
+    end
+}
+
+// The names that start with name, or name alone when it is one of them.
+fn matching(name: string, names: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case names of {
+        []: List[string, mem(normal)] -> names;
+        [h: string, t: List[string, mem(normal)]] -> case h == name of {
+            true -> push(h, no_strings());
+            false -> {
+                more: List[string, mem(normal)] <- matching(name, t);
+                case starts_with(h, name) and (name == "" or not (first(more) == name)) of {
+                    true -> push(h, more);
+                    false -> more
+                }
+            }
+        }
+    }
+}
+
+fn count(xs: List[string, mem(normal)]) -> int64 {
+    case xs of {
+        []: List[string, mem(normal)] -> 0;
+        [_h: string, t: List[string, mem(normal)]] -> 1 + count(t)
+    }
+}
+
+fn first(xs: List[string, mem(normal)]) -> string {
+    case xs of {
+        []: List[string, mem(normal)] -> "";
+        [h: string, _t: List[string, mem(normal)]] -> h
+    }
+}
+
+fn listed(names: List[string, mem(normal)]) -> string {
+    case names of {
+        []: List[string, mem(normal)] -> "";
+        [h: string, t: List[string, mem(normal)]] -> concat(join3(" '--", h, "'"), listed(t))
+    }
+}
+
+// The index of the first '=' in s, or its length.
+fn equals_at(s: string, i: int64) -> int64 {
+    case i >= length_bytes(s) of {
+        true -> i;
+        false -> case at(s, i) == 61 of { true -> i; false -> equals_at(s, i + 1) }
+    }
+}
+
+// --total=when
+fn total_option(when: string, rest: List[string, mem(normal)], o: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)]) -> { opts: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)], act: atom, bad: string } {
+    found: List[string, mem(normal)] <- matching(when, whens());
+    case count(found) == 1 of {
+        true -> walk(rest, { lines: o.lines, words: o.words, chars: o.chars, octets: o.octets, longest: o.longest, total: case first(found) of { "auto" -> :auto; "always" -> :always; "only" -> :only; _: string -> :never }, given: o.given, names: o.names }, files);
+        false -> {
+            what: string <- case count(found) == 0 of { true -> "invalid"; false -> "ambiguous" };
+            result(o, files, :bad, join3(concat(what, " argument '"), when, "' for '--total'\nValid arguments are:\n  - 'auto'\n  - 'always'\n  - 'only'\n  - 'never'"))
+        }
+    }
+}
+
+// The long option name, spelled out, with its argument.
+fn with_argument(name: string, value: string, rest: List[string, mem(normal)], o: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)]) -> { opts: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)], act: atom, bad: string } {
+    case name == "total" of {
+        true -> total_option(value, rest, o, files);
+        false -> walk(rest, { lines: o.lines, words: o.words, chars: o.chars, octets: o.octets, longest: o.longest, total: o.total, given: true, names: value }, files)
+    }
+}
+
+// The long option name, spelled out, which takes no argument.
+fn long_option(name: string, rest: List[string, mem(normal)], o: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)]) -> { opts: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)], act: atom, bad: string } {
+    case name of {
+        "help" -> result(o, files, :help, "");
+        "version" -> result(o, files, :version, "");
+        _: string -> walk(rest, with(o, case name of {
+            "bytes" -> 99;
+            "chars" -> 109;
+            "lines" -> 108;
+            "words" -> 119;
+            _: string -> 76
+        }), files)
+    }
+}
+
+// The long option name, spelled out, of the argument arg, which has an '=' at eq or ends there.
+fn named(name: string, arg: string, eq: int64, rest: List[string, mem(normal)], o: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)]) -> { opts: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)], act: atom, bad: string } {
+    given: boolean <- eq < length_bytes(arg);
+    case name == "total" or name == "files0-from" of {
+        true -> case given of {
+            true -> with_argument(name, slice(arg, eq + 1, length_bytes(arg)), rest, o, files);
+            false -> case rest of {
+                []: List[string, mem(normal)] -> result(o, files, :bad, join3("option '--", name, "' requires an argument"));
+                [h: string, t: List[string, mem(normal)]] -> with_argument(name, h, t, o, files)
+            }
+        };
+        false -> case given of {
+            true -> result(o, files, :bad, join3("option '--", name, "' doesn't allow an argument"));
+            false -> long_option(name, rest, o, files)
+        }
+    }
+}
+
+// The argument arg, which starts with "--" and is longer.
+fn long(arg: string, rest: List[string, mem(normal)], o: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)]) -> { opts: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)], act: atom, bad: string } {
+    eq: int64 <- equals_at(arg, 2);
+    found: List[string, mem(normal)] <- matching(slice(arg, 2, eq), long_names());
+    case count(found) of {
+        0 -> result(o, files, :bad, join3("unrecognized option '", arg, "'"));
+        1 -> named(first(found), arg, eq, rest, o, files);
+        _: int64 -> result(o, files, :bad, concat(join3("option '", arg, "' is ambiguous; possibilities:"), listed(found)))
+    }
+}
+
+// ---- the command line -----------------------------------------------------------------------
+
+fn all_files(args: List[string, mem(normal)], o: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)]) -> { opts: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)], act: atom, bad: string } {
+    case args of {
+        []: List[string, mem(normal)] -> complete(o, files);
+        [h: string, t: List[string, mem(normal)]] -> all_files(t, o, push(h, files))
+    }
+}
+
+// files holds the files so far, the last first.
+fn walk(args: List[string, mem(normal)], o: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)]) -> { opts: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)], act: atom, bad: string } {
+    case args of {
+        []: List[string, mem(normal)] -> complete(o, files);
+        [h: string, t: List[string, mem(normal)]] -> case starts_with(h, "-") and length_bytes(h) > 1 of {
+            false -> walk(t, o, push(h, files));
+            true -> case h == "--" of {
+                true -> all_files(t, o, files);
+                false -> case starts_with(h, "--") of {
+                    true -> long(h, t, o, files);
+                    false -> letters(h, 1, t, o, files)
+                }
+            }
+        }
+    }
+}
+
+// The options and files of a command line (program_args()).
+fn parse(args: List[string, mem(normal)]) -> { opts: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)], act: atom, bad: string } {
+    walk(args, { lines: false, words: false, chars: false, octets: false, longest: false, total: :auto, given: false, names: "" }, no_strings())
+}

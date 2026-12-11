@@ -1,0 +1,342 @@
+// tr_sets: the language of tr's sets ("a-z", "[:digit:]", "\n", "[x*4]"). Pure.
+//
+// A set is a list of elements, in order. An element is
+//
+//   { kind: atom, set: string, n: int64 }
+//
+// and stands for n bytes: the k-th is set's byte k, or set's only byte when it is repeated.
+//
+//   :plain          a byte, a range, or [=c=] as :equiv
+//   :upper :lower   [:upper:] and [:lower:]
+//   :class          any other [:class:]
+//   :repeat         [c*n]
+//   :fill           [c*]: n is 0 until tr_table works out how many it needs
+//
+// Classes are those of the C locale.
+module tr_sets;
+
+use tr_bytes;
+
+export parse/1;
+
+// ---- escapes --------------------------------------------------------------------------------
+//
+// First the backslashes are resolved. That gives the text, and in marks a byte for each of the
+// text's: 1 when it was escaped, which means that it is no part of a construct.
+
+// The octal digit at i, or -1.
+fn octal_at(s: string, i: int64) -> int64 {
+    case i < length_bytes(s) of {
+        false -> 0 - 1;
+        true -> {
+            b: int64 <- tr_bytes@at(s, i);
+            case b >= 48 and b <= 55 of { true -> b - 48; false -> 0 - 1 }
+        }
+    }
+}
+
+// The byte of a backslash and the letter b.
+fn letter(b: int64) -> int64 {
+    case b of {
+        97 -> 7;
+        98 -> 8;
+        102 -> 12;
+        110 -> 10;
+        114 -> 13;
+        116 -> 9;
+        118 -> 11;
+        _: int64 -> b
+    }
+}
+
+fn add_line(text: string, line: string) -> string {
+    case text == "" of {
+        true -> concat("tr: ", line);
+        false -> tr_bytes@join3(text, "\ntr: ", line)
+    }
+}
+
+// The warning that "\400" is the two bytes "\040" and "0"; i is where the 4 is.
+fn ambiguous(s: string, i: int64) -> string {
+    two: string <- tr_bytes@slice(s, i, i + 2);
+    three: string <- tr_bytes@slice(s, i, i + 3);
+    a: string <- tr_bytes@join3("warning: the ambiguous octal escape \\", three, " is being\n\tinterpreted as the 2-byte sequence \\0");
+    concat(a, tr_bytes@join3(two, ", ", tr_bytes@slice(s, i + 2, i + 3)))
+}
+
+// The octal escape whose first digit is at i.
+fn octal(s: string, i: int64, text: List[int64, mem(normal)], marks: List[int64, mem(normal)], warn: string) -> { text: string, marks: string, warn: string } {
+    d1: int64 <- octal_at(s, i);
+    d2: int64 <- octal_at(s, i + 1);
+    case d2 < 0 of {
+        true -> unquote(s, i + 1, tr_bytes@push(d1, text), tr_bytes@push(1, marks), warn);
+        false -> {
+            d3: int64 <- octal_at(s, i + 2);
+            v: int64 <- d1 * 8 + d2;
+            case d3 >= 0 and v * 8 + d3 < 256 of {
+                true -> unquote(s, i + 3, tr_bytes@push(v * 8 + d3, text), tr_bytes@push(1, marks), warn);
+                false -> {
+                    w: string <- case d3 >= 0 of { true -> add_line(warn, ambiguous(s, i)); false -> warn };
+                    unquote(s, i + 2, tr_bytes@push(v, text), tr_bytes@push(1, marks), w)
+                }
+            }
+        }
+    }
+}
+
+// s from i. text and marks hold what came before, the last byte first.
+fn unquote(s: string, i: int64, text: List[int64, mem(normal)], marks: List[int64, mem(normal)], warn: string) -> { text: string, marks: string, warn: string } {
+    case i >= length_bytes(s) of {
+        true -> { text: tr_bytes@text_of(tr_bytes@reversed(text)), marks: tr_bytes@text_of(tr_bytes@reversed(marks)), warn: warn };
+        false -> {
+            b: int64 <- tr_bytes@at(s, i);
+            case b == 92 of {
+                false -> unquote(s, i + 1, tr_bytes@push(b, text), tr_bytes@push(0, marks), warn);
+                true -> case i + 1 >= length_bytes(s) of {
+                    true -> unquote(s, i + 1, tr_bytes@push(92, text), tr_bytes@push(0, marks), add_line(warn, "warning: an unescaped backslash at end of string is not portable"));
+                    false -> case octal_at(s, i + 1) >= 0 of {
+                        true -> octal(s, i + 1, text, marks, warn);
+                        false -> unquote(s, i + 2, tr_bytes@push(letter(tr_bytes@at(s, i + 1)), text), tr_bytes@push(1, marks), warn)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- classes --------------------------------------------------------------------------------
+
+fn is_upper(b: int64) -> boolean { b >= 65 and b <= 90 }
+fn is_lower(b: int64) -> boolean { b >= 97 and b <= 122 }
+fn is_digit(b: int64) -> boolean { b >= 48 and b <= 57 }
+fn is_alnum(b: int64) -> boolean { is_upper(b) or is_lower(b) or is_digit(b) }
+
+fn member(name: string, b: int64) -> boolean {
+    case name of {
+        "alnum" -> is_alnum(b);
+        "alpha" -> is_upper(b) or is_lower(b);
+        "blank" -> b == 9 or b == 32;
+        "cntrl" -> b < 32 or b == 127;
+        "digit" -> is_digit(b);
+        "graph" -> b >= 33 and b <= 126;
+        "lower" -> is_lower(b);
+        "print" -> b >= 32 and b <= 126;
+        "punct" -> b >= 33 and b <= 126 and not is_alnum(b);
+        "space" -> b == 32 or (b >= 9 and b <= 13);
+        "upper" -> is_upper(b);
+        "xdigit" -> is_digit(b) or (b >= 65 and b <= 70) or (b >= 97 and b <= 102);
+        _: string -> false
+    }
+}
+
+fn members(name: string, b: int64, acc: List[int64, mem(normal)]) -> string {
+    case b < 0 of {
+        true -> tr_bytes@text_of(acc);
+        false -> members(name, b - 1, case member(name, b) of { true -> tr_bytes@push(b, acc); false -> acc })
+    }
+}
+
+fn class_kind(name: string) -> atom {
+    case name of {
+        "upper" -> :upper;
+        "lower" -> :lower;
+        _: string -> :class
+    }
+}
+
+fn range(a: int64, b: int64, acc: List[int64, mem(normal)]) -> string {
+    case b < a of {
+        true -> tr_bytes@text_of(acc);
+        false -> range(a, b - 1, tr_bytes@push(b, acc))
+    }
+}
+
+// ---- elements -------------------------------------------------------------------------------
+
+fn no_elems() -> List[{ kind: atom, set: string, n: int64 }, mem(normal)] {
+    sequence proc[mem(normal)]
+        xs: List[{ kind: atom, set: string, n: int64 }, mem(normal)] <- empty[{ kind: atom, set: string, n: int64 }, mem(normal)]()
+    produces
+        pure xs
+    end
+}
+
+fn add(kind: atom, set: string, n: int64, xs: List[{ kind: atom, set: string, n: int64 }, mem(normal)]) -> List[{ kind: atom, set: string, n: int64 }, mem(normal)] {
+    e: { kind: atom, set: string, n: int64 } <- { kind: kind, set: set, n: n };
+    sequence proc[mem(normal)]
+        more: List[{ kind: atom, set: string, n: int64 }, mem(normal)] <- prepend[{ kind: atom, set: string, n: int64 }, mem(normal)](e, xs)
+    produces
+        pure more
+    end
+}
+
+fn add_all(kind: atom, set: string, xs: List[{ kind: atom, set: string, n: int64 }, mem(normal)]) -> List[{ kind: atom, set: string, n: int64 }, mem(normal)] {
+    add(kind, set, length_bytes(set), xs)
+}
+
+fn reverse_elems(xs: List[{ kind: atom, set: string, n: int64 }, mem(normal)], acc: List[{ kind: atom, set: string, n: int64 }, mem(normal)]) -> List[{ kind: atom, set: string, n: int64 }, mem(normal)] {
+    case xs of {
+        []: List[{ kind: atom, set: string, n: int64 }, mem(normal)] -> acc;
+        [h: { kind: atom, set: string, n: int64 }, t: List[{ kind: atom, set: string, n: int64 }, mem(normal)]] -> reverse_elems(t, add(h.kind, h.set, h.n, acc))
+    }
+}
+
+fn done(xs: List[{ kind: atom, set: string, n: int64 }, mem(normal)], bad: string) -> { elems: List[{ kind: atom, set: string, n: int64 }, mem(normal)], bad: string } {
+    { elems: reverse_elems(xs, no_elems()), bad: bad }
+}
+
+// Whether the byte at i is c, and was not escaped.
+fn is(text: string, marks: string, i: int64, c: int64) -> boolean {
+    case i < length_bytes(text) of {
+        false -> false;
+        true -> tr_bytes@at(text, i) == c and tr_bytes@at(marks, i) == 0
+    }
+}
+
+// Where "c]" begins, from i, or -1.
+fn closing(text: string, marks: string, i: int64, c: int64) -> int64 {
+    case i + 1 >= length_bytes(text) of {
+        true -> 0 - 1;
+        false -> case is(text, marks, i, c) and is(text, marks, i + 1, 93) of {
+            true -> i;
+            false -> closing(text, marks, i + 1, c)
+        }
+    }
+}
+
+// Where the "]" is, from i, with nothing escaped before it, or -1.
+fn bracket_at(text: string, marks: string, i: int64) -> int64 {
+    case i >= length_bytes(text) of {
+        true -> 0 - 1;
+        false -> case tr_bytes@at(marks, i) == 1 of {
+            true -> 0 - 1;
+            false -> case tr_bytes@at(text, i) == 93 of { true -> i; false -> bracket_at(text, marks, i + 1) }
+        }
+    }
+}
+
+fn digits_then_bracket(text: string, marks: string, i: int64) -> boolean {
+    case i >= length_bytes(text) of {
+        true -> false;
+        false -> case is_digit(tr_bytes@at(text, i)) of {
+            true -> digits_then_bracket(text, marks, i + 1);
+            false -> is(text, marks, i, 93)
+        }
+    }
+}
+
+// The number whose digits in this base are s, from i, or -1 when it is none, or over 10^18.
+fn number(s: string, i: int64, base: int64, acc: int64) -> int64 {
+    case i >= length_bytes(s) of {
+        true -> acc;
+        false -> {
+            d: int64 <- tr_bytes@at(s, i) - 48;
+            case d < 0 or d >= base or acc > 100000000000000000 of {
+                true -> 0 - 1;
+                false -> number(s, i + 1, base, acc * base + d)
+            }
+        }
+    }
+}
+
+fn repeat_count(digits: string) -> int64 {
+    case digits == "" of {
+        true -> 0;
+        false -> number(digits, 0, case tr_bytes@at(digits, 0) == 48 of { true -> 8; false -> 10 }, 0)
+    }
+}
+
+// The byte at i, or the range that begins with it.
+fn single(text: string, marks: string, i: int64, acc: List[{ kind: atom, set: string, n: int64 }, mem(normal)]) -> { elems: List[{ kind: atom, set: string, n: int64 }, mem(normal)], bad: string } {
+    a: int64 <- tr_bytes@at(text, i);
+    case is(text, marks, i + 1, 45) of {
+        false -> elems(text, marks, i + 1, add(:plain, tr_bytes@one(a), 1, acc));
+        true -> {
+            b: int64 <- tr_bytes@at(text, i + 2);
+            case a > b of {
+                false -> elems(text, marks, i + 3, add_all(:plain, range(a, b, tr_bytes@none()), acc));
+                true -> done(acc, concat(tr_bytes@join3("range-endpoints of '", shown(a), "-"), concat(shown(b), "' are in reverse collating sequence order")))
+            }
+        }
+    }
+}
+
+// A byte in a message, with no escape for the printable backslash.
+fn shown(b: int64) -> string {
+    case b >= 32 and b < 127 of {
+        true -> tr_bytes@one(b);
+        false -> tr_bytes@text_of(tr_bytes@push(92, tr_bytes@push(48 + b / 64, tr_bytes@push(48 + b / 8 % 8, tr_bytes@push(48 + b % 8, tr_bytes@none())))))
+    }
+}
+
+// The "[" at i may begin "[c*]" or "[c*n]".
+fn repeat(text: string, marks: string, i: int64, acc: List[{ kind: atom, set: string, n: int64 }, mem(normal)]) -> { elems: List[{ kind: atom, set: string, n: int64 }, mem(normal)], bad: string } {
+    close: int64 <- case is(text, marks, i + 2, 42) of { true -> bracket_at(text, marks, i + 3); false -> 0 - 1 };
+    case close < 0 of {
+        true -> single(text, marks, i, acc);
+        false -> {
+            digits: string <- tr_bytes@slice(text, i + 3, close);
+            n: int64 <- repeat_count(digits);
+            case n < 0 of {
+                true -> done(acc, tr_bytes@join3("invalid repeat count ", tr_bytes@quote(tr_bytes@printable(digits)), " in [c*n] construct"));
+                false -> elems(text, marks, close + 1, add(case n == 0 of { true -> :fill; false -> :repeat }, tr_bytes@slice(text, i + 1, i + 2), n, acc))
+            }
+        }
+    }
+}
+
+// The "[" at i begins "[:name:]" or "[=c=]", whose end is at close.
+fn named(text: string, marks: string, i: int64, close: int64, acc: List[{ kind: atom, set: string, n: int64 }, mem(normal)]) -> { elems: List[{ kind: atom, set: string, n: int64 }, mem(normal)], bad: string } {
+    name: string <- tr_bytes@slice(text, i + 2, close);
+    class: boolean <- tr_bytes@at(text, i + 1) == 58;
+    case name == "" of {
+        true -> done(acc, case class of { true -> "missing character class name '[::]'"; false -> "missing equivalence class character '[==]'" });
+        false -> {
+            set: string <- case class of {
+                true -> members(name, 255, tr_bytes@none());
+                false -> case length_bytes(name) == 1 of { true -> name; false -> "" }
+            };
+            case set == "" of {
+                false -> elems(text, marks, close + 2, add_all(case class of { true -> class_kind(name); false -> :equiv }, set, acc));
+                true -> case is(text, marks, i + 2, 42) and digits_then_bracket(text, marks, i + 3) of {
+                    true -> repeat(text, marks, i, acc);
+                    false -> done(acc, case class of {
+                        true -> concat("invalid character class ", tr_bytes@quote(tr_bytes@printable(name)));
+                        false -> concat(tr_bytes@printable(name), ": equivalence class operand must be a single character")
+                    })
+                }
+            }
+        }
+    }
+}
+
+// The elements from i; acc holds those before, the last first.
+fn elems(text: string, marks: string, i: int64, acc: List[{ kind: atom, set: string, n: int64 }, mem(normal)]) -> { elems: List[{ kind: atom, set: string, n: int64 }, mem(normal)], bad: string } {
+    n: int64 <- length_bytes(text);
+    case i + 2 < n of {
+        false -> case i < n of {
+            true -> elems(text, marks, i + 1, add(:plain, tr_bytes@slice(text, i, i + 1), 1, acc));
+            false -> done(acc, "")
+        };
+        true -> case is(text, marks, i, 91) of {
+            false -> single(text, marks, i, acc);
+            true -> {
+                close: int64 <- case is(text, marks, i + 1, 58) or is(text, marks, i + 1, 61) of {
+                    true -> closing(text, marks, i + 2, tr_bytes@at(text, i + 1));
+                    false -> 0 - 1
+                };
+                case close < 0 of {
+                    true -> repeat(text, marks, i, acc);
+                    false -> named(text, marks, i, close, acc)
+                }
+            }
+        }
+    }
+}
+
+// The set written s. bad is what is wrong with it, or "", and warn the lines to warn with.
+fn parse(s: string) -> { elems: List[{ kind: atom, set: string, n: int64 }, mem(normal)], bad: string, warn: string } {
+    u: { text: string, marks: string, warn: string } <- unquote(s, 0, tr_bytes@none(), tr_bytes@none(), "");
+    p: { elems: List[{ kind: atom, set: string, n: int64 }, mem(normal)], bad: string } <- elems(u.text, u.marks, 0, no_elems());
+    { elems: p.elems, bad: p.bad, warn: u.warn }
+}

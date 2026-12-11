@@ -1,0 +1,340 @@
+// cut_options: the command line of cut. Pure.
+//
+// Options and files may be mixed. Short options may be grouped, a value may follow its option
+// in the same argument or be the next one, and a long option may be shortened to any prefix that
+// fits only one. "--" ends the options; "-" alone is a file name (standard input).
+//
+// The result's act is :run, :help, :version, or :bad with the message (after "cut: ") in bad.
+// Its opts are described in cut_lines.
+module cut_options;
+
+use cut_list;
+
+export parse/1;
+
+fn at(s: string, i: int64) -> int64 {
+    sequence proc[transport]
+        b: int64 <- byte_at(s, i)
+    produces
+        pure b
+    end
+}
+
+fn slice(s: string, start: int64, stop: int64) -> string {
+    sequence proc[mem(normal), transport]
+        out: string <- byte_slice(s, start, stop)
+    produces
+        pure out
+    end
+}
+
+fn no_strings() -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        xs: List[string, mem(normal)] <- empty[string, mem(normal)]()
+    produces
+        pure xs
+    end
+}
+
+fn push(s: string, xs: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        more: List[string, mem(normal)] <- prepend[string, mem(normal)](s, xs)
+    produces
+        pure more
+    end
+}
+
+fn reversed(xs: List[string, mem(normal)], acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case xs of {
+        []: List[string, mem(normal)] -> acc;
+        [h: string, t: List[string, mem(normal)]] -> reversed(t, push(h, acc))
+    }
+}
+
+fn join3(a: string, b: string, c: string) -> string {
+    concat(concat(a, b), c)
+}
+
+fn one_byte(b: int64) -> string {
+    sequence proc[mem(normal), transport]
+        none: List[int64, mem(normal)] <- empty[int64, mem(normal)]();
+        all: List[int64, mem(normal)] <- prepend[int64, mem(normal)](b, none);
+        out: string <- bytes_of(all)
+    produces
+        pure out
+    end
+}
+
+fn no_ranges() -> List[{ lo: int64, hi: int64 }, mem(normal)] {
+    sequence proc[mem(normal)]
+        xs: List[{ lo: int64, hi: int64 }, mem(normal)] <- empty[{ lo: int64, hi: int64 }, mem(normal)]()
+    produces
+        pure xs
+    end
+}
+
+// ---- what the options say -------------------------------------------------------------------
+
+// w with the option key, whose argument is v.
+fn with(w: { act: atom, bad: string, kind: atom, list: string, delim: string, split: boolean, suppress: boolean, zero: boolean, complement: boolean, out: string, joined: boolean }, key: atom, v: string) -> { act: atom, bad: string, kind: atom, list: string, delim: string, split: boolean, suppress: boolean, zero: boolean, complement: boolean, out: string, joined: boolean } {
+    {
+        act: case key == :help or key == :version or key == :bad of { true -> key; false -> w.act },
+        bad: case key == :bad of { true -> v; false -> w.bad },
+        kind: case key == :bytes or key == :fields of { true -> key; false -> w.kind },
+        list: case key == :bytes or key == :fields of { true -> v; false -> w.list },
+        delim: case key == :delim of { true -> v; false -> w.delim },
+        split: w.split or key == :delim,
+        suppress: w.suppress or key == :suppress,
+        zero: w.zero or key == :zero,
+        complement: w.complement or key == :complement,
+        out: case key == :out of { true -> v; false -> w.out },
+        joined: w.joined or key == :out
+    }
+}
+
+// w with the option, unless its argument cannot be.
+fn option(w: { act: atom, bad: string, kind: atom, list: string, delim: string, split: boolean, suppress: boolean, zero: boolean, complement: boolean, out: string, joined: boolean }, key: atom, v: string) -> { act: atom, bad: string, kind: atom, list: string, delim: string, split: boolean, suppress: boolean, zero: boolean, complement: boolean, out: string, joined: boolean } {
+    case (key == :bytes or key == :fields) and w.kind != :none of {
+        true -> with(w, :bad, "only one list may be specified");
+        false -> case key == :delim and length_bytes(v) > 1 of {
+            true -> with(w, :bad, "the delimiter must be a single character");
+            false -> with(w, key, v)
+        }
+    }
+}
+
+fn nothing() -> { octets: boolean, delim: int64, eol: int64, whole: boolean, suppress: boolean, first: boolean, held: boolean, lo: int64, same: boolean, out: string, term: string, ranges: List[{ lo: int64, hi: int64 }, mem(normal)] } {
+    xs: List[{ lo: int64, hi: int64 }, mem(normal)] <- no_ranges();
+    options({ act: :run, bad: "", kind: :bytes, list: "", delim: "\t", split: false, suppress: false, zero: false, complement: false, out: "", joined: false }, xs)
+}
+
+fn lowest(xs: List[{ lo: int64, hi: int64 }, mem(normal)]) -> int64 {
+    case xs of {
+        []: List[{ lo: int64, hi: int64 }, mem(normal)] -> 9223372036854775807;
+        [h: { lo: int64, hi: int64 }, _t: List[{ lo: int64, hi: int64 }, mem(normal)]] -> h.lo
+    }
+}
+
+// The options that w comes to. An empty delimiter is a NUL byte.
+fn options(w: { act: atom, bad: string, kind: atom, list: string, delim: string, split: boolean, suppress: boolean, zero: boolean, complement: boolean, out: string, joined: boolean }, xs: List[{ lo: int64, hi: int64 }, mem(normal)]) -> { octets: boolean, delim: int64, eol: int64, whole: boolean, suppress: boolean, first: boolean, held: boolean, lo: int64, same: boolean, out: string, term: string, ranges: List[{ lo: int64, hi: int64 }, mem(normal)] } {
+    by_byte: boolean <- w.kind == :bytes;
+    delim: int64 <- case w.delim == "" of { true -> 0; false -> at(w.delim, 0) };
+    eol: int64 <- case w.zero of { true -> 0; false -> 10 };
+    whole: boolean <- not by_byte and delim == eol;
+    first: boolean <- lowest(xs) == 1;
+    out: string <- case w.joined of {
+        true -> case w.out == "" of { true -> one_byte(0); false -> w.out };
+        false -> case by_byte of { true -> ""; false -> one_byte(delim) }
+    };
+    {
+        octets: by_byte, delim: delim, eol: case whole of { true -> 0 - 1; false -> eol }, whole: whole,
+        suppress: w.suppress, first: first, held: w.suppress == first, lo: lowest(xs),
+        same: out == one_byte(delim), out: out, term: one_byte(eol), ranges: xs
+    }
+}
+
+fn refused(why: string, files: List[string, mem(normal)]) -> { act: atom, bad: string, opts: { octets: boolean, delim: int64, eol: int64, whole: boolean, suppress: boolean, first: boolean, held: boolean, lo: int64, same: boolean, out: string, term: string, ranges: List[{ lo: int64, hi: int64 }, mem(normal)] }, files: List[string, mem(normal)] } {
+    { act: :bad, bad: why, opts: nothing(), files: files }
+}
+
+// The whole command line is read.
+fn result(w: { act: atom, bad: string, kind: atom, list: string, delim: string, split: boolean, suppress: boolean, zero: boolean, complement: boolean, out: string, joined: boolean }, files: List[string, mem(normal)]) -> { act: atom, bad: string, opts: { octets: boolean, delim: int64, eol: int64, whole: boolean, suppress: boolean, first: boolean, held: boolean, lo: int64, same: boolean, out: string, term: string, ranges: List[{ lo: int64, hi: int64 }, mem(normal)] }, files: List[string, mem(normal)] } {
+    names: List[string, mem(normal)] <- reversed(files, no_strings());
+    by_byte: boolean <- w.kind == :bytes;
+    case w.act == :run of {
+        false -> { act: w.act, bad: w.bad, opts: nothing(), files: names };
+        true -> case w.kind == :none of {
+            true -> refused("you must specify a list of bytes, characters, or fields", names);
+            false -> case by_byte and w.split of {
+                true -> refused("an input delimiter may be specified only when operating on fields", names);
+                false -> case by_byte and w.suppress of {
+                    true -> refused("suppressing non-delimited lines makes sense\n\tonly when operating on fields", names);
+                    false -> checked(w, names)
+                }
+            }
+        }
+    }
+}
+
+fn checked(w: { act: atom, bad: string, kind: atom, list: string, delim: string, split: boolean, suppress: boolean, zero: boolean, complement: boolean, out: string, joined: boolean }, names: List[string, mem(normal)]) -> { act: atom, bad: string, opts: { octets: boolean, delim: int64, eol: int64, whole: boolean, suppress: boolean, first: boolean, held: boolean, lo: int64, same: boolean, out: string, term: string, ranges: List[{ lo: int64, hi: int64 }, mem(normal)] }, files: List[string, mem(normal)] } {
+    r: { ranges: List[{ lo: int64, hi: int64 }, mem(normal)], why: atom, where: int64 } <- cut_list@parse(w.list, w.complement);
+    case r.why == :ok of {
+        true -> { act: :run, bad: "", opts: options(w, r.ranges), files: names };
+        false -> refused(cut_list@message(w.list, w.kind == :fields, r.why, r.where), names)
+    }
+}
+
+// ---- short options --------------------------------------------------------------------------
+
+fn letter(c: int64) -> atom {
+    case c of {
+        98 -> :bytes;
+        99 -> :bytes;
+        102 -> :fields;
+        100 -> :delim;
+        110 -> :ignored;
+        115 -> :suppress;
+        122 -> :zero;
+        _: int64 -> :unknown
+    }
+}
+
+fn takes_value(key: atom) -> boolean {
+    key == :bytes or key == :fields or key == :delim or key == :out
+}
+
+// The letters of a group from index i; rest is the arguments after it.
+fn letters(arg: string, i: int64, rest: List[string, mem(normal)], w: { act: atom, bad: string, kind: atom, list: string, delim: string, split: boolean, suppress: boolean, zero: boolean, complement: boolean, out: string, joined: boolean }, files: List[string, mem(normal)]) -> { act: atom, bad: string, opts: { octets: boolean, delim: int64, eol: int64, whole: boolean, suppress: boolean, first: boolean, held: boolean, lo: int64, same: boolean, out: string, term: string, ranges: List[{ lo: int64, hi: int64 }, mem(normal)] }, files: List[string, mem(normal)] } {
+    n: int64 <- length_bytes(arg);
+    case i >= n of {
+        true -> walk(rest, w, files);
+        false -> {
+            key: atom <- letter(at(arg, i));
+            case key == :unknown of {
+                true -> walk(rest, with(w, :bad, join3("invalid option -- '", slice(arg, i, i + 1), "'")), files);
+                false -> case takes_value(key) of {
+                    false -> letters(arg, i + 1, rest, with(w, key, ""), files);
+                    true -> case i + 1 < n of {
+                        true -> walk(rest, option(w, key, slice(arg, i + 1, n)), files);
+                        false -> case rest of {
+                            []: List[string, mem(normal)] -> walk(rest, with(w, :bad, join3("option requires an argument -- '", slice(arg, i, n), "'")), files);
+                            [h: string, t: List[string, mem(normal)]] -> walk(t, option(w, key, h), files)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- long options ---------------------------------------------------------------------------
+
+fn long_names() -> List[string, mem(normal)] {
+    push("bytes", push("characters", push("fields", push("delimiter", push("only-delimited", push("output-delimiter", push("complement", push("zero-terminated", push("help", push("version", no_strings()))))))))))
+}
+
+fn long_key(name: string) -> atom {
+    case name of {
+        "bytes" -> :bytes;
+        "characters" -> :bytes;
+        "fields" -> :fields;
+        "delimiter" -> :delim;
+        "only-delimited" -> :suppress;
+        "output-delimiter" -> :out;
+        "complement" -> :complement;
+        "zero-terminated" -> :zero;
+        "help" -> :help;
+        _: string -> :version
+    }
+}
+
+// The names that start with name, or name alone when it is one of them.
+fn matching(name: string, names: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case names of {
+        []: List[string, mem(normal)] -> names;
+        [h: string, t: List[string, mem(normal)]] -> case h == name of {
+            true -> push(h, no_strings());
+            false -> {
+                more: List[string, mem(normal)] <- matching(name, t);
+                case starts_with(h, name) and (name == "" or not (first(more) == name)) of {
+                    true -> push(h, more);
+                    false -> more
+                }
+            }
+        }
+    }
+}
+
+fn count(xs: List[string, mem(normal)]) -> int64 {
+    case xs of {
+        []: List[string, mem(normal)] -> 0;
+        [_h: string, t: List[string, mem(normal)]] -> 1 + count(t)
+    }
+}
+
+fn first(xs: List[string, mem(normal)]) -> string {
+    case xs of {
+        []: List[string, mem(normal)] -> "";
+        [h: string, _t: List[string, mem(normal)]] -> h
+    }
+}
+
+fn listed(names: List[string, mem(normal)]) -> string {
+    case names of {
+        []: List[string, mem(normal)] -> "";
+        [h: string, t: List[string, mem(normal)]] -> concat(join3(" '--", h, "'"), listed(t))
+    }
+}
+
+// The index of the first '=' in s, or its length.
+fn equals_at(s: string, i: int64) -> int64 {
+    case i >= length_bytes(s) of {
+        true -> i;
+        false -> case at(s, i) == 61 of { true -> i; false -> equals_at(s, i + 1) }
+    }
+}
+
+// The long option name, spelled out. arg has its value after the '=' at eq, if there is one.
+fn long_option(name: string, arg: string, eq: int64, rest: List[string, mem(normal)], w: { act: atom, bad: string, kind: atom, list: string, delim: string, split: boolean, suppress: boolean, zero: boolean, complement: boolean, out: string, joined: boolean }, files: List[string, mem(normal)]) -> { act: atom, bad: string, opts: { octets: boolean, delim: int64, eol: int64, whole: boolean, suppress: boolean, first: boolean, held: boolean, lo: int64, same: boolean, out: string, term: string, ranges: List[{ lo: int64, hi: int64 }, mem(normal)] }, files: List[string, mem(normal)] } {
+    key: atom <- long_key(name);
+    n: int64 <- length_bytes(arg);
+    case takes_value(key) of {
+        false -> case eq < n of {
+            true -> walk(rest, with(w, :bad, join3("option '--", name, "' doesn't allow an argument")), files);
+            false -> walk(rest, with(w, key, ""), files)
+        };
+        true -> case eq < n of {
+            true -> walk(rest, option(w, key, slice(arg, eq + 1, n)), files);
+            false -> case rest of {
+                []: List[string, mem(normal)] -> walk(rest, with(w, :bad, join3("option '--", name, "' requires an argument")), files);
+                [h: string, t: List[string, mem(normal)]] -> walk(t, option(w, key, h), files)
+            }
+        }
+    }
+}
+
+// The argument arg, which starts with "--" and is longer.
+fn long(arg: string, rest: List[string, mem(normal)], w: { act: atom, bad: string, kind: atom, list: string, delim: string, split: boolean, suppress: boolean, zero: boolean, complement: boolean, out: string, joined: boolean }, files: List[string, mem(normal)]) -> { act: atom, bad: string, opts: { octets: boolean, delim: int64, eol: int64, whole: boolean, suppress: boolean, first: boolean, held: boolean, lo: int64, same: boolean, out: string, term: string, ranges: List[{ lo: int64, hi: int64 }, mem(normal)] }, files: List[string, mem(normal)] } {
+    eq: int64 <- equals_at(arg, 2);
+    found: List[string, mem(normal)] <- matching(slice(arg, 2, eq), long_names());
+    case count(found) of {
+        0 -> walk(rest, with(w, :bad, join3("unrecognized option '", arg, "'")), files);
+        1 -> long_option(first(found), arg, eq, rest, w, files);
+        _: int64 -> walk(rest, with(w, :bad, concat(join3("option '", arg, "' is ambiguous; possibilities:"), listed(found))), files)
+    }
+}
+
+// ---- the command line -----------------------------------------------------------------------
+
+fn all_files(args: List[string, mem(normal)], w: { act: atom, bad: string, kind: atom, list: string, delim: string, split: boolean, suppress: boolean, zero: boolean, complement: boolean, out: string, joined: boolean }, files: List[string, mem(normal)]) -> { act: atom, bad: string, opts: { octets: boolean, delim: int64, eol: int64, whole: boolean, suppress: boolean, first: boolean, held: boolean, lo: int64, same: boolean, out: string, term: string, ranges: List[{ lo: int64, hi: int64 }, mem(normal)] }, files: List[string, mem(normal)] } {
+    case args of {
+        []: List[string, mem(normal)] -> result(w, files);
+        [h: string, t: List[string, mem(normal)]] -> all_files(t, w, push(h, files))
+    }
+}
+
+// files holds the files so far, the last first. The first option that decides what cut does
+// (--help, --version or a mistake) ends the walk.
+fn walk(args: List[string, mem(normal)], w: { act: atom, bad: string, kind: atom, list: string, delim: string, split: boolean, suppress: boolean, zero: boolean, complement: boolean, out: string, joined: boolean }, files: List[string, mem(normal)]) -> { act: atom, bad: string, opts: { octets: boolean, delim: int64, eol: int64, whole: boolean, suppress: boolean, first: boolean, held: boolean, lo: int64, same: boolean, out: string, term: string, ranges: List[{ lo: int64, hi: int64 }, mem(normal)] }, files: List[string, mem(normal)] } {
+    case args of {
+        []: List[string, mem(normal)] -> result(w, files);
+        [h: string, t: List[string, mem(normal)]] -> case w.act != :run of {
+            true -> result(w, files);
+            false -> case starts_with(h, "-") and length_bytes(h) > 1 of {
+                false -> walk(t, w, push(h, files));
+                true -> case h == "--" of {
+                    true -> all_files(t, w, files);
+                    false -> case starts_with(h, "--") of {
+                        true -> long(h, t, w, files);
+                        false -> letters(h, 1, t, w, files)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The options and files of a command line (program_args()).
+fn parse(args: List[string, mem(normal)]) -> { act: atom, bad: string, opts: { octets: boolean, delim: int64, eol: int64, whole: boolean, suppress: boolean, first: boolean, held: boolean, lo: int64, same: boolean, out: string, term: string, ranges: List[{ lo: int64, hi: int64 }, mem(normal)] }, files: List[string, mem(normal)] } {
+    walk(args, { act: :run, bad: "", kind: :none, list: "", delim: "\t", split: false, suppress: false, zero: false, complement: false, out: "", joined: false }, no_strings())
+}

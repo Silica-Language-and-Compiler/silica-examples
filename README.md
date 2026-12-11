@@ -22,13 +22,23 @@ Small, runnable programs written in [Silica](https://github.com/Silica-Language-
 | [`unix/cd`](unix/cd/) | `cd` rewritten from scratch: `-L`, `-P`, `-`, `CDPATH` and logical `..`, with a small bash and zsh function that moves the shell to the folder the Silica program finds |
 | [`unix/chmod`](unix/chmod/) | `chmod` rewritten from scratch with every GNU option: octal and symbolic modes, `-R` with `-H`/`-L`/`-P`, `-v`, `-c` and `--reference` |
 | [`unix/cp`](unix/cp/) | `cp` rewritten from scratch with GNU's options: `-r`, `-a`, `-p`, `-i`, `-u`, backups, hard and symbolic links and `--parents` |
+| [`unix/cut`](unix/cut/) | `cut` rewritten from scratch with every GNU option: fields, bytes, range lists, `--complement` and `--output-delimiter`, streaming the input |
 | [`unix/echo`](unix/echo/) | `echo` rewritten from scratch in pure Silica, with no C: `-n`, `-e`, `-E` and every GNU escape, byte for byte (NUL included) |
+| [`unix/find`](unix/find/) | `find` rewritten from scratch, read-only: names, types, sizes, times, owners and permissions, with `!`, `-a`, `-o`, `,`, `-prune` and `-quit`, and loop detection under `-L` |
 | [`unix/grep`](unix/grep/) | `grep` rewritten from scratch with GNU's options and its own UTF-8 regular-expression engine: a lazy DFA in a mutable buffer, and a backtracker for back-references |
+| [`unix/head`](unix/head/) | `head` rewritten from scratch with every GNU option: `-n` and `-c` with negative counts and size suffixes, `-q`, `-v`, `-z` and the old `-N`, stopping as soon as it has enough |
+| [`unix/ln`](unix/ln/) | `ln` rewritten from scratch with GNU's options: hard and symbolic links, `-r` relative links, prompts and backups |
 | [`unix/ls`](unix/ls/) | `ls` rewritten from scratch: `-l`, `-a`, `-R`, `-t`, `-S`, `-h`, `-F` and terminal-width columns, reading the file system through the `path` extension's FFI worker, with an actor that runs one request at a time |
 | [`unix/mkdir`](unix/mkdir/) | `mkdir` rewritten from scratch with every GNU option: `-p`, `-v` and `-m` with octal and symbolic modes |
 | [`unix/mv`](unix/mv/) | `mv` rewritten from scratch with GNU's options: prompts, `-u`, backups, and moves between file systems that delete the source only after a complete copy |
 | [`unix/pwd`](unix/pwd/) | `pwd` rewritten from scratch with every GNU option: `-P`, and `-L` that believes `$PWD` only when it names the current folder |
 | [`unix/rm`](unix/rm/) | `rm` rewritten from scratch with every GNU option: `-r`, `-f`, `-i`, `-I`, `-d` and `-v`, walking folders through open descriptors so that it never follows a symbolic link |
+| [`unix/sort`](unix/sort/) | `sort` rewritten from scratch in C-locale byte order: `-n`, `-g`, `-h`, `-M`, `-V`, full `-k` keys, `-u`, `-s`, `-c` and `-m`, with a stable merge sort in a mutable buffer |
+| [`unix/tail`](unix/tail/) | `tail` rewritten from scratch with GNU's options except following: last or `+NUM` lines and bytes, `-z`, headers and the old `-NUM`, keeping only the end of what it reads |
+| [`unix/touch`](unix/touch/) | `touch` rewritten from scratch: `-a`, `-m`, `-c`, `-h`, `-r`, `-t`, and `-d` with ISO 8601, `@seconds` and relative dates, in local time across daylight saving |
+| [`unix/tr`](unix/tr/) | `tr` rewritten from scratch with every GNU option: `-c`, `-d`, `-s` and `-t`, with ranges, escapes, classes and repeats, byte for byte (NUL included) |
+| [`unix/uniq`](unix/uniq/) | `uniq` rewritten from scratch with GNU's options: `-c`, `-d`, `-D`, `-u`, `--group`, `-i`, `-f`, `-s`, `-w` and `-z`, keeping only the line it compares with |
+| [`unix/wc`](unix/wc/) | `wc` rewritten from scratch with every GNU option: lines, words, UTF-8 characters, bytes and display width, streaming in 64 KiB chunks, with `--files0-from` and `--total` |
 | [`glass-mine`](glass-mine/) | A choose-your-own-adventure played from the keyboard: standard input through the `(:serial) (:stdin)` carrier, put back into lines with `wireframe`'s `:lines` framing (needs a compiler from `compiler-84b6e087` on; see its README) |
 | [`tempus-viewer`](tempus-viewer/) | A larger project: a macOS viewer for TEMPUS networks, a SwiftUI app around a Silica core of supervised actors, with a local test network of Silica nodes built on BEES. Built with its own scripts, not the `silica` CLI, and needs [project-bees](https://github.com/Silica-Language-and-Compiler/project-bees) beside this repository; see its [RUNNING.md](tempus-viewer/RUNNING.md) |
 

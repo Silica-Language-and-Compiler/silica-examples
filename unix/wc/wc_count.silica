@@ -1,0 +1,191 @@
+// wc_count: counting lines, words, characters, bytes and columns. Pure.
+//
+// The text comes in chunks that may end anywhere, so what one chunk leaves for the next is kept
+// in a place:
+//   inword  1 in the middle of a word, else 0
+//   column  how far into the line, in columns, for -L
+//   carry   the start of a UTF-8 sequence that the chunk cut short (at most 3 bytes)
+//
+// The text is UTF-8. A byte that is no part of a valid sequence is not a character and takes no
+// columns, but it is part of a word.
+module wc_count;
+
+export add/5;
+
+use wc_width;
+
+fn at(s: string, i: int64) -> int64 {
+    sequence proc[transport]
+        b: int64 <- byte_at(s, i)
+    produces
+        pure b
+    end
+}
+
+// ---- UTF-8 ----------------------------------------------------------------------------------
+
+// The character whose first byte, b >= 128, is at i, as its code point * 8 + its length.
+// -1 when it is not valid; -2 when s ends in the middle of it.
+fn rune(s: string, i: int64, n: int64, b: int64) -> int64 {
+    case b < 194 or b > 244 of {
+        true -> 0 - 1;
+        false -> case b < 224 of {
+            true -> more(s, i + 1, n, 1, b - 192, 128, 191, 2);
+            false -> case b < 240 of {
+                // No overlong forms (after E0) and no surrogates (after ED).
+                true -> more(s, i + 1, n, 2, b - 224, case b == 224 of { true -> 160; false -> 128 }, case b == 237 of { true -> 159; false -> 191 }, 3);
+                // No overlong forms (after F0) and nothing over 10FFFF (after F4).
+                false -> more(s, i + 1, n, 3, b - 240, case b == 240 of { true -> 144; false -> 128 }, case b == 244 of { true -> 143; false -> 191 }, 4)
+            }
+        }
+    }
+}
+
+// The rest of it: left bytes from i, the first of them between low and high.
+fn more(s: string, i: int64, n: int64, left: int64, acc: int64, low: int64, high: int64, len: int64) -> int64 {
+    case left == 0 of {
+        true -> acc * 8 + len;
+        false -> case i >= n of {
+            true -> 0 - 2;
+            false -> {
+                b: int64 <- at(s, i);
+                case b < low or b > high of {
+                    true -> 0 - 1;
+                    false -> more(s, i + 1, n, left - 1, acc * 64 + b - 128, 128, 191, len)
+                }
+            }
+        }
+    }
+}
+
+// Whether the character c, beyond ASCII, separates words. As GNU wc does, this counts the
+// no-break spaces too.
+fn wide_space(c: int64) -> boolean {
+    case c < 8192 of {
+        true -> c == 160 or c == 5760;
+        false -> c <= 8202 or c == 8232 or c == 8233 or c == 8239 or c == 8287 or c == 8288 or c == 12288
+    }
+}
+
+// ---- counting -------------------------------------------------------------------------------
+
+fn newlines(s: string, i: int64, n: int64, count: int64) -> int64 {
+    case i >= n of {
+        true -> count;
+        false -> case at(s, i) == 10 of {
+            true -> newlines(s, i + 1, n, count + 1);
+            false -> newlines(s, i + 1, n, count)
+        }
+    }
+}
+
+// Counts lines, words and characters from i. It stops at the end, or before a sequence that is
+// cut short, unless last says that nothing follows: then that is not valid.
+fn tally(s: string, i: int64, n: int64, lines: int64, words: int64, inword: int64, chars: int64, last: boolean) -> { stop: int64, lines: int64, words: int64, inword: int64, chars: int64 } {
+    case i >= n of {
+        true -> { stop: i, lines: lines, words: words, inword: inword, chars: chars };
+        false -> {
+            b: int64 <- at(s, i);
+            case b > 32 of {
+                true -> case b < 128 of {
+                    true -> tally(s, i + 1, n, lines, words + 1 - inword, 1, chars + 1, last);
+                    false -> {
+                        r: int64 <- rune(s, i, n, b);
+                        case r >= 0 of {
+                            true -> case wide_space(r / 8) of {
+                                true -> tally(s, i + r % 8, n, lines, words, 0, chars + 1, last);
+                                false -> tally(s, i + r % 8, n, lines, words + 1 - inword, 1, chars + 1, last)
+                            };
+                            false -> case r == 0 - 2 and not last of {
+                                true -> { stop: i, lines: lines, words: words, inword: inword, chars: chars };
+                                false -> tally(s, i + 1, n, lines, words + 1 - inword, 1, chars, last)
+                            }
+                        }
+                    }
+                };
+                false -> case b == 10 of {
+                    true -> tally(s, i + 1, n, lines + 1, words, 0, chars + 1, last);
+                    false -> case b == 32 or (b >= 9 and b <= 13) of {
+                        true -> tally(s, i + 1, n, lines, words, 0, chars + 1, last);
+                        false -> tally(s, i + 1, n, lines, words + 1 - inword, 1, chars + 1, last)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn larger(a: int64, b: int64) -> int64 {
+    case a > b of { true -> a; false -> b }
+}
+
+// Measures the lines from i, stopping where tally does.
+fn measure(s: string, i: int64, n: int64, column: int64, longest: int64, last: boolean) -> { stop: int64, column: int64, longest: int64 } {
+    case i >= n of {
+        true -> { stop: i, column: column, longest: longest };
+        false -> {
+            b: int64 <- at(s, i);
+            case b >= 32 and b < 127 of {
+                true -> measure(s, i + 1, n, column + 1, longest, last);
+                false -> case b < 128 of {
+                    true -> case b == 10 or b == 12 or b == 13 of {
+                        true -> measure(s, i + 1, n, 0, larger(longest, column), last);
+                        false -> case b == 9 of {
+                            true -> measure(s, i + 1, n, column + 8 - column % 8, longest, last);
+                            false -> measure(s, i + 1, n, column, longest, last)
+                        }
+                    };
+                    false -> {
+                        r: int64 <- rune(s, i, n, b);
+                        case r >= 0 of {
+                            true -> measure(s, i + r % 8, n, column + wc_width@columns(r / 8), longest, last);
+                            false -> case r == 0 - 2 and not last of {
+                                true -> { stop: i, column: column, longest: longest };
+                                false -> measure(s, i + 1, n, column, longest, last)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn remainder(s: string, start: int64) -> string {
+    sequence proc[mem(normal), transport]
+        out: string <- byte_slice(s, start, length_bytes(s))
+    produces
+        pure out
+    end
+}
+
+// Counts that need no more than the bytes.
+fn simple(s: string, o: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, c: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, p: { inword: int64, column: int64, carry: string }) -> { now: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, place: { inword: int64, column: int64, carry: string } } {
+    lines: int64 <- case o.lines of { true -> newlines(s, 0, length_bytes(s), c.lines); false -> c.lines };
+    { now: { lines: lines, words: c.words, chars: c.chars, octets: c.octets + length_bytes(s), longest: c.longest }, place: p }
+}
+
+// Counts that need the characters.
+fn careful(new: string, o: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, c: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, p: { inword: int64, column: int64, carry: string }, last: boolean) -> { now: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, place: { inword: int64, column: int64, carry: string } } {
+    s: string <- case p.carry == "" of { true -> new; false -> concat(p.carry, new) };
+    n: int64 <- length_bytes(s);
+    t: { stop: int64, lines: int64, words: int64, inword: int64, chars: int64 } <- case o.lines or o.words or o.chars of {
+        true -> tally(s, 0, n, c.lines, c.words, p.inword, c.chars, last);
+        false -> { stop: 0, lines: 0, words: 0, inword: 0, chars: 0 }
+    };
+    m: { stop: int64, column: int64, longest: int64 } <- case o.longest of {
+        true -> measure(s, 0, n, p.column, c.longest, last);
+        false -> { stop: t.stop, column: 0, longest: 0 }
+    };
+    longest: int64 <- case last of { true -> larger(m.longest, m.column); false -> m.longest };
+    carry: string <- case m.stop < n of { true -> remainder(s, m.stop); false -> "" };
+    { now: { lines: t.lines, words: t.words, chars: t.chars, octets: c.octets + length_bytes(new), longest: longest }, place: { inword: t.inword, column: m.column, carry: carry } }
+}
+
+// The counts c with the chunk s, which starts at the place p. last says that nothing follows it.
+fn add(s: string, o: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, c: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, p: { inword: int64, column: int64, carry: string }, last: boolean) -> { now: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, place: { inword: int64, column: int64, carry: string } } {
+    case o.words or o.chars or o.longest of {
+        true -> careful(s, o, c, p, last);
+        false -> simple(s, o, c, p)
+    }
+}

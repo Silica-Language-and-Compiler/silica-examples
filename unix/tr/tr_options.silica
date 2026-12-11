@@ -1,0 +1,179 @@
+// tr_options: the command line of tr. Pure.
+//
+//   tr [-cCdst] [--complement] [--delete] [--squeeze-repeats] [--truncate-set1] [--] set1 [set2]
+//
+// The options come first: what follows the first set is never one. Short options may be
+// grouped, and a long option may be shortened to any prefix that fits only one.
+//
+// The result's act is :run, :help, :version, or :bad with the message (after "tr: ") in bad.
+module tr_options;
+
+use tr_bytes;
+
+export parse/1;
+
+fn no_strings() -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        xs: List[string, mem(normal)] <- empty[string, mem(normal)]()
+    produces
+        pure xs
+    end
+}
+
+fn push(s: string, xs: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        more: List[string, mem(normal)] <- prepend[string, mem(normal)](s, xs)
+    produces
+        pure more
+    end
+}
+
+fn count(xs: List[string, mem(normal)]) -> int64 {
+    case xs of {
+        []: List[string, mem(normal)] -> 0;
+        [_h: string, t: List[string, mem(normal)]] -> 1 + count(t)
+    }
+}
+
+fn nth(xs: List[string, mem(normal)], n: int64) -> string {
+    case xs of {
+        []: List[string, mem(normal)] -> "";
+        [h: string, t: List[string, mem(normal)]] -> case n == 0 of { true -> h; false -> nth(t, n - 1) }
+    }
+}
+
+// ---- the options ----------------------------------------------------------------------------
+
+// -A is GNU's, undocumented there: it asks for the C locale, which is the only one here.
+fn known(c: int64) -> boolean {
+    c == 65 or c == 99 or c == 67 or c == 100 or c == 115 or c == 116
+}
+
+fn with(o: { complement: boolean, delete: boolean, squeeze: boolean, truncate: boolean }, c: int64) -> { complement: boolean, delete: boolean, squeeze: boolean, truncate: boolean } {
+    {
+        complement: o.complement or c == 99 or c == 67,
+        delete: o.delete or c == 100,
+        squeeze: o.squeeze or c == 115,
+        truncate: o.truncate or c == 116
+    }
+}
+
+fn result(o: { complement: boolean, delete: boolean, squeeze: boolean, truncate: boolean }, sets: List[string, mem(normal)], act: atom, bad: string) -> { opts: { complement: boolean, delete: boolean, squeeze: boolean, truncate: boolean }, sets: List[string, mem(normal)], act: atom, bad: string } {
+    { opts: o, sets: sets, act: act, bad: bad }
+}
+
+fn bad(o: { complement: boolean, delete: boolean, squeeze: boolean, truncate: boolean }, message: string) -> { opts: { complement: boolean, delete: boolean, squeeze: boolean, truncate: boolean }, sets: List[string, mem(normal)], act: atom, bad: string } {
+    result(o, no_strings(), :bad, message)
+}
+
+fn letters(arg: string, i: int64, rest: List[string, mem(normal)], o: { complement: boolean, delete: boolean, squeeze: boolean, truncate: boolean }) -> { opts: { complement: boolean, delete: boolean, squeeze: boolean, truncate: boolean }, sets: List[string, mem(normal)], act: atom, bad: string } {
+    case i >= length_bytes(arg) of {
+        true -> walk(rest, o);
+        false -> {
+            c: int64 <- tr_bytes@at(arg, i);
+            case known(c) of {
+                true -> letters(arg, i + 1, rest, with(o, c));
+                false -> bad(o, tr_bytes@join3("invalid option -- '", tr_bytes@slice(arg, i, i + 1), "'"))
+            }
+        }
+    }
+}
+
+// ---- long options ---------------------------------------------------------------------------
+
+fn long_names() -> List[string, mem(normal)] {
+    push("complement", push("delete", push("squeeze-repeats", push("truncate-set1", push("help", push("version", no_strings()))))))
+}
+
+// The names that start with name. (None is the start of another.)
+fn matching(name: string, names: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case names of {
+        []: List[string, mem(normal)] -> names;
+        [h: string, t: List[string, mem(normal)]] -> case starts_with(h, name) of {
+            true -> push(h, matching(name, t));
+            false -> matching(name, t)
+        }
+    }
+}
+
+fn listed(names: List[string, mem(normal)]) -> string {
+    case names of {
+        []: List[string, mem(normal)] -> "";
+        [h: string, t: List[string, mem(normal)]] -> concat(tr_bytes@join3(" '--", h, "'"), listed(t))
+    }
+}
+
+fn equals_at(s: string, i: int64) -> int64 {
+    case i >= length_bytes(s) of {
+        true -> i;
+        false -> case tr_bytes@at(s, i) == 61 of { true -> i; false -> equals_at(s, i + 1) }
+    }
+}
+
+fn long_option(name: string, rest: List[string, mem(normal)], o: { complement: boolean, delete: boolean, squeeze: boolean, truncate: boolean }) -> { opts: { complement: boolean, delete: boolean, squeeze: boolean, truncate: boolean }, sets: List[string, mem(normal)], act: atom, bad: string } {
+    case name of {
+        "help" -> result(o, no_strings(), :help, "");
+        "version" -> result(o, no_strings(), :version, "");
+        _: string -> walk(rest, with(o, tr_bytes@at(name, 0)))
+    }
+}
+
+// The argument arg, which starts with "--" and is longer.
+fn long(arg: string, rest: List[string, mem(normal)], o: { complement: boolean, delete: boolean, squeeze: boolean, truncate: boolean }) -> { opts: { complement: boolean, delete: boolean, squeeze: boolean, truncate: boolean }, sets: List[string, mem(normal)], act: atom, bad: string } {
+    eq: int64 <- equals_at(arg, 2);
+    found: List[string, mem(normal)] <- matching(tr_bytes@slice(arg, 2, eq), long_names());
+    case count(found) of {
+        0 -> bad(o, tr_bytes@join3("unrecognized option '", arg, "'"));
+        1 -> case eq < length_bytes(arg) of {
+            true -> bad(o, tr_bytes@join3("option '--", nth(found, 0), "' doesn't allow an argument"));
+            false -> long_option(nth(found, 0), rest, o)
+        };
+        _: int64 -> bad(o, concat(tr_bytes@join3("option '", arg, "' is ambiguous; possibilities:"), listed(found)))
+    }
+}
+
+// ---- the command line -----------------------------------------------------------------------
+
+// The options are done: are there as many sets as they need?
+fn operands(sets: List[string, mem(normal)], o: { complement: boolean, delete: boolean, squeeze: boolean, truncate: boolean }) -> { opts: { complement: boolean, delete: boolean, squeeze: boolean, truncate: boolean }, sets: List[string, mem(normal)], act: atom, bad: string } {
+    n: int64 <- count(sets);
+    least: int64 <- case o.delete == o.squeeze of { true -> 2; false -> 1 };
+    most: int64 <- case o.delete and not o.squeeze of { true -> 1; false -> 2 };
+    case n < least of {
+        true -> case n == 0 of {
+            true -> bad(o, "missing operand");
+            false -> bad(o, tr_bytes@join3("missing operand after ", tr_bytes@quote(nth(sets, n - 1)), case o.squeeze of {
+                true -> "\nTwo strings must be given when both deleting and squeezing repeats.";
+                false -> "\nTwo strings must be given when translating."
+            }))
+        };
+        false -> case n > most of {
+            true -> bad(o, tr_bytes@join3("extra operand ", tr_bytes@quote(nth(sets, most)), case n == 2 of {
+                true -> "\nOnly one string may be given when deleting without squeezing repeats.";
+                false -> ""
+            }));
+            false -> result(o, sets, :run, "")
+        }
+    }
+}
+
+fn walk(args: List[string, mem(normal)], o: { complement: boolean, delete: boolean, squeeze: boolean, truncate: boolean }) -> { opts: { complement: boolean, delete: boolean, squeeze: boolean, truncate: boolean }, sets: List[string, mem(normal)], act: atom, bad: string } {
+    case args of {
+        []: List[string, mem(normal)] -> operands(args, o);
+        [h: string, t: List[string, mem(normal)]] -> case starts_with(h, "-") and length_bytes(h) > 1 of {
+            false -> operands(args, o);
+            true -> case h == "--" of {
+                true -> operands(t, o);
+                false -> case starts_with(h, "--") of {
+                    true -> long(h, t, o);
+                    false -> letters(h, 1, t, o)
+                }
+            }
+        }
+    }
+}
+
+// The options and sets of a command line (program_args()).
+fn parse(args: List[string, mem(normal)]) -> { opts: { complement: boolean, delete: boolean, squeeze: boolean, truncate: boolean }, sets: List[string, mem(normal)], act: atom, bad: string } {
+    walk(args, { complement: false, delete: false, squeeze: false, truncate: false })
+}

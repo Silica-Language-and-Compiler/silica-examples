@@ -1,0 +1,395 @@
+// sort_lines: sorts, merges or checks the lines of a text, and asks extension-io to write them.
+//
+// The lines stay where they are in the text. What is sorted is a list of their numbers, in the
+// working memory (sort_cells), by a merge sort that goes from runs of one line to runs of two,
+// four and so on, and is stable.
+module sort_lines;
+
+use io;
+use sort_text;
+use sort_cells;
+use sort_compare;
+
+export sort/4;
+export check/3;
+
+// ---- setting up -----------------------------------------------------------------------------
+
+fn count(s: string, i: int64, eol: int64, n: int64) -> int64 {
+    case i >= length_bytes(s) of {
+        true -> n;
+        false -> count(s, i + 1, eol, n + case sort_text@at(s, i) == eol of { true -> 1; false -> 0 })
+    }
+}
+
+fn how_many(xs: List[int64, mem(normal)], n: int64) -> int64 {
+    case xs of {
+        []: List[int64, mem(normal)] -> n;
+        [_h: int64, t: List[int64, mem(normal)]] -> how_many(t, n + 1)
+    }
+}
+
+// The cells for n lines and the list of keys.
+fn size(n: int64, keys: List[int64, mem(normal)]) -> int64 {
+    16 + how_many(keys, 0) + 6 * n + 1
+}
+
+fn fill(xs: List[int64, mem(normal)], rg: region(L, normal), m: int64, b: buf(L, normal, int64, m), i: int64) -> int64 {
+    case xs of {
+        []: List[int64, mem(normal)] -> i;
+        [h: int64, t: List[int64, mem(normal)]] -> {
+            _: int64 <- sort_cells@put(rg, m, b, i, h);
+            fill(t, rg, m, b, i + 1)
+        }
+    }
+}
+
+// The start of each line. base is the cell of the first.
+fn index(s: string, rg: region(L, normal), m: int64, b: buf(L, normal, int64, m), base: int64, i: int64, eol: int64) -> int64 {
+    case i >= length_bytes(s) of {
+        true -> base;
+        false -> case sort_text@at(s, i) == eol of {
+            false -> index(s, rg, m, b, base, i + 1, eol);
+            true -> {
+                _: int64 <- sort_cells@put(rg, m, b, base, i + 1);
+                index(s, rg, m, b, base + 1, i + 1, eol)
+            }
+        }
+    }
+}
+
+fn identity(rg: region(L, normal), m: int64, b: buf(L, normal, int64, m), base: int64, i: int64, n: int64) -> int64 {
+    case i >= n of {
+        true -> n;
+        false -> {
+            _: int64 <- sort_cells@put(rg, m, b, base + i, i);
+            identity(rg, m, b, base, i + 1, n)
+        }
+    }
+}
+
+fn flag(x: boolean) -> int64 {
+    case x of { true -> 1; false -> 0 }
+}
+
+fn setup(s: string, o: { keys: List[int64, mem(normal)], tab: int64, unique: boolean, stable: boolean, reverse: boolean, eol: int64, check: int64, merge: boolean }, rg: region(L, normal), m: int64, b: buf(L, normal, int64, m), n: int64) -> int64 {
+    base: int64 <- fill(o.keys, rg, m, b, 16);
+    _2: int64 <- sort_cells@put(rg, m, b, 2, flag(o.stable or o.unique));
+    _3: int64 <- sort_cells@put(rg, m, b, 3, flag(o.reverse));
+    _4: int64 <- sort_cells@put(rg, m, b, 4, (base - 16) / 10);
+    _5: int64 <- sort_cells@put(rg, m, b, 5, o.tab);
+    _6: int64 <- sort_cells@put(rg, m, b, 6, n);
+    _0: int64 <- sort_cells@put(rg, m, b, 0, base);
+    _1: int64 <- sort_cells@put(rg, m, b, 1, base + n);
+    _8: int64 <- sort_cells@put(rg, m, b, 8, base + 2 * n);
+    _9: int64 <- sort_cells@put(rg, m, b, 9, base + 3 * n);
+    _10: int64 <- sort_cells@put(rg, m, b, 10, base + 4 * n);
+    _7: int64 <- sort_cells@put(rg, m, b, 7, base + 5 * n);
+    _i: int64 <- index(s, rg, m, b, base + 5 * n + 1, 0, o.eol);
+    _o: int64 <- identity(rg, m, b, base, 0, n);
+    sort_compare@prepare(s, rg, m, b, 0, n)
+}
+
+// ---- sorting --------------------------------------------------------------------------------
+
+// The line at place i of the order.
+fn line(rg: region(L, normal), m: int64, b: buf(L, normal, int64, m), i: int64) -> int64 {
+    sort_cells@get(rg, m, b, sort_cells@get(rg, m, b, 0) + i)
+}
+
+// Puts line x at place i of the next order.
+fn place(rg: region(L, normal), m: int64, b: buf(L, normal, int64, m), i: int64, x: int64) -> int64 {
+    sort_cells@put(rg, m, b, sort_cells@get(rg, m, b, 1) + i, x)
+}
+
+fn swap(rg: region(L, normal), m: int64, b: buf(L, normal, int64, m)) -> int64 {
+    a: int64 <- sort_cells@get(rg, m, b, 0);
+    _: int64 <- sort_cells@put(rg, m, b, 0, sort_cells@get(rg, m, b, 1));
+    sort_cells@put(rg, m, b, 1, a)
+}
+
+fn copy(rg: region(L, normal), m: int64, b: buf(L, normal, int64, m), i: int64, e: int64) -> int64 {
+    case i >= e of {
+        true -> e;
+        false -> {
+            _: int64 <- place(rg, m, b, i, line(rg, m, b, i));
+            copy(rg, m, b, i + 1, e)
+        }
+    }
+}
+
+// Merges the runs from i up to ie and from j up to je, where the second starts where the first
+// ends. Of two equal lines, the one of the first goes first.
+fn merge(s: string, rg: region(L, normal), m: int64, b: buf(L, normal, int64, m), i: int64, ie: int64, j: int64, je: int64) -> int64 {
+    case i >= ie and j >= je of {
+        true -> je;
+        false -> {
+            first: boolean <- case i >= ie of {
+                true -> false;
+                false -> case j >= je of {
+                    true -> true;
+                    false -> sort_compare@lines(s, rg, m, b, line(rg, m, b, i), line(rg, m, b, j)) <= 0
+                }
+            };
+            case first of {
+                true -> {
+                    _: int64 <- place(rg, m, b, i + j - ie, line(rg, m, b, i));
+                    merge(s, rg, m, b, i + 1, ie, j, je)
+                };
+                false -> {
+                    _: int64 <- place(rg, m, b, i + j - ie, line(rg, m, b, j));
+                    merge(s, rg, m, b, i, ie, j + 1, je)
+                }
+            }
+        }
+    }
+}
+
+fn min(a: int64, b: int64) -> int64 {
+    case a < b of { true -> a; false -> b }
+}
+
+// Merges the runs of w lines from i on, two by two. Two that are in order already are copied.
+fn pass(s: string, rg: region(L, normal), m: int64, b: buf(L, normal, int64, m), i: int64, w: int64, n: int64) -> int64 {
+    case i >= n of {
+        true -> n;
+        false -> {
+            j: int64 <- min(i + w, n);
+            e: int64 <- min(j + w, n);
+            ordered: boolean <- case j >= e of {
+                true -> true;
+                false -> sort_compare@lines(s, rg, m, b, line(rg, m, b, j - 1), line(rg, m, b, j)) <= 0
+            };
+            _: int64 <- case ordered of {
+                true -> copy(rg, m, b, i, e);
+                false -> merge(s, rg, m, b, i, j, j, e)
+            };
+            pass(s, rg, m, b, e, w, n)
+        }
+    }
+}
+
+fn passes(s: string, rg: region(L, normal), m: int64, b: buf(L, normal, int64, m), w: int64, n: int64) -> int64 {
+    case w >= n of {
+        true -> n;
+        false -> {
+            _p: int64 <- pass(s, rg, m, b, 0, w, n);
+            _s: int64 <- swap(rg, m, b);
+            passes(s, rg, m, b, w * 2, n)
+        }
+    }
+}
+
+// ---- merging (-m) ---------------------------------------------------------------------------
+
+// The first line from lo up to hi that starts at offset or later.
+fn line_at(rg: region(L, normal), m: int64, b: buf(L, normal, int64, m), offset: int64, lo: int64, hi: int64) -> int64 {
+    case lo >= hi of {
+        true -> lo;
+        false -> {
+            mid: int64 <- (lo + hi) / 2;
+            case sort_cells@get(rg, m, b, sort_cells@get(rg, m, b, 7) + mid) >= offset of {
+                true -> line_at(rg, m, b, offset, lo, mid);
+                false -> line_at(rg, m, b, offset, mid + 1, hi)
+            }
+        }
+    }
+}
+
+// The line after the last of each file, then n. starts are where the files end in the text.
+fn runs(starts: List[int64, mem(normal)], rg: region(L, normal), m: int64, b: buf(L, normal, int64, m), n: int64) -> List[int64, mem(normal)] {
+    case starts of {
+        []: List[int64, mem(normal)] -> sort_text@push_int(n, sort_text@no_ints());
+        [h: int64, t: List[int64, mem(normal)]] -> sort_text@push_int(line_at(rg, m, b, h, 0, n), runs(t, rg, m, b, n))
+    }
+}
+
+fn head_or(xs: List[int64, mem(normal)], none: int64) -> int64 {
+    case xs of {
+        []: List[int64, mem(normal)] -> none;
+        [h: int64, _t: List[int64, mem(normal)]] -> h
+    }
+}
+
+fn rest(xs: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
+    case xs of {
+        []: List[int64, mem(normal)] -> xs;
+        [_h: int64, t: List[int64, mem(normal)]] -> t
+    }
+}
+
+// Merges the runs from i up to j and from j up to e; e.
+fn merge_pair(s: string, rg: region(L, normal), m: int64, b: buf(L, normal, int64, m), i: int64, j: int64, e: int64) -> int64 {
+    _: int64 <- merge(s, rg, m, b, i, j, j, e);
+    e
+}
+
+// Merges the runs two by two. i is where the first starts and ends are where each ends; the
+// ends of the new ones are put in front of acc, the last first. (The list is taken apart by
+// head_or and rest: with a pattern for two items compiler 999888 loses the second.)
+fn merge_pairs(s: string, rg: region(L, normal), m: int64, b: buf(L, normal, int64, m), i: int64, ends: List[int64, mem(normal)], acc: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
+    j: int64 <- head_or(ends, 0 - 1);
+    e: int64 <- head_or(rest(ends), 0 - 1);
+    case j < 0 of {
+        true -> acc;
+        false -> case e < 0 of {
+            true -> sort_text@push_int(copy(rg, m, b, i, j), acc);
+            false -> {
+                done: int64 <- merge_pair(s, rg, m, b, i, j, e);
+                merge_pairs(s, rg, m, b, done, rest(rest(ends)), sort_text@push_int(done, acc))
+            }
+        }
+    }
+}
+
+fn reversed(xs: List[int64, mem(normal)], acc: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
+    case xs of {
+        []: List[int64, mem(normal)] -> acc;
+        [h: int64, t: List[int64, mem(normal)]] -> reversed(t, sort_text@push_int(h, acc))
+    }
+}
+
+fn merge_runs(s: string, rg: region(L, normal), m: int64, b: buf(L, normal, int64, m), ends: List[int64, mem(normal)]) -> int64 {
+    case how_many(ends, 0) <= 1 of {
+        true -> 0;
+        false -> {
+            fewer: List[int64, mem(normal)] <- reversed(merge_pairs(s, rg, m, b, 0, ends, sort_text@no_ints()), sort_text@no_ints());
+            _: int64 <- swap(rg, m, b);
+            merge_runs(s, rg, m, b, fewer)
+        }
+    }
+}
+
+// ---- writing --------------------------------------------------------------------------------
+
+// With -u, keeps the first of each run of equal lines: k are kept so far. Returns how many are.
+fn unique(s: string, rg: region(L, normal), m: int64, b: buf(L, normal, int64, m), i: int64, k: int64, n: int64) -> int64 {
+    case i >= n of {
+        true -> k;
+        false -> {
+            x: int64 <- line(rg, m, b, i);
+            same: boolean <- case k of { 0 -> false; _: int64 -> sort_compare@lines(s, rg, m, b, line(rg, m, b, k - 1), x) == 0 };
+            case same of {
+                true -> unique(s, rg, m, b, i + 1, k, n);
+                false -> {
+                    _: int64 <- sort_cells@put(rg, m, b, sort_cells@get(rg, m, b, 0) + k, x);
+                    unique(s, rg, m, b, i + 1, k + 1, n)
+                }
+            }
+        }
+    }
+}
+
+fn start(rg: region(L, normal), m: int64, b: buf(L, normal, int64, m), x: int64) -> int64 {
+    sort_cells@get(rg, m, b, sort_cells@get(rg, m, b, 7) + x)
+}
+
+// The place after the lines from i on that make up some 128 KiB.
+fn batch_end(rg: region(L, normal), m: int64, b: buf(L, normal, int64, m), i: int64, n: int64, taken: int64) -> int64 {
+    case i >= n or taken >= 131072 of {
+        true -> i;
+        false -> {
+            x: int64 <- line(rg, m, b, i);
+            batch_end(rg, m, b, i + 1, n, taken + start(rg, m, b, x + 1) - start(rg, m, b, x))
+        }
+    }
+}
+
+// The lines from place i up to k, in front of those of acc. The text up to stop, which follows
+// line k in the text, is wanted too: lines that follow one another are one piece.
+fn pieces(s: string, rg: region(L, normal), m: int64, b: buf(L, normal, int64, m), i: int64, k: int64, stop: int64, acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    x: int64 <- line(rg, m, b, k);
+    case k > i of {
+        false -> sort_text@push(sort_text@slice(s, start(rg, m, b, x), stop), acc);
+        true -> {
+            before: int64 <- line(rg, m, b, k - 1);
+            case before + 1 == x of {
+                true -> pieces(s, rg, m, b, i, k - 1, stop, acc);
+                false -> pieces(s, rg, m, b, i, k - 1, start(rg, m, b, before + 1), sort_text@push(sort_text@slice(s, start(rg, m, b, x), stop), acc))
+            }
+        }
+    }
+}
+
+fn write_batch(s: string, rg: region(L, normal), m: int64, b: buf(L, normal, int64, m), i: int64, e: int64, me: actor_ref) -> int64 {
+    last: int64 <- line(rg, m, b, e - 1);
+    out: string <- sort_text@joined(pieces(s, rg, m, b, i, e - 1, start(rg, m, b, last + 1), sort_text@no_strings()));
+    _: boolean <- io@request(:write, me, 0, 1, 0, out);
+    sort_cells@put(rg, m, b, 12, sort_cells@get(rg, m, b, 12) + 1)
+}
+
+// Writes the lines from place i on. Returns how many writes were asked for.
+fn write_all(s: string, rg: region(L, normal), m: int64, b: buf(L, normal, int64, m), i: int64, n: int64, me: actor_ref) -> int64 {
+    case i >= n of {
+        true -> sort_cells@get(rg, m, b, 12);
+        false -> {
+            e: int64 <- batch_end(rg, m, b, i, n, 0);
+            _: int64 <- write_batch(s, rg, m, b, i, e, me);
+            write_all(s, rg, m, b, e, n, me)
+        }
+    }
+}
+
+// ---- the whole ------------------------------------------------------------------------------
+
+// Sorts the lines of s (or merges its files, which end at starts), and asks
+// for them to be written. Returns the number of :write requests that me will get answers to.
+fn sort(s: string, o: { keys: List[int64, mem(normal)], tab: int64, unique: boolean, stable: boolean, reverse: boolean, eol: int64, check: int64, merge: boolean }, starts: List[int64, mem(normal)], me: actor_ref) -> int64 {
+    n: int64 <- count(s, 0, o.eol, 0);
+    m: int64 <- size(n, o.keys);
+    sequence proc[mem(normal)]
+        L: lifetime <- fresh_lifetime();
+        rg: region(L, normal) <- alloc_region(normal);
+        b: buf(L, normal, int64, m) <- alloc_buf(rg, m);
+        _s: int64 <- setup(s, o, rg, m, b, n);
+        _m: int64 <- case o.merge of {
+            true -> merge_runs(s, rg, m, b, runs(starts, rg, m, b, n));
+            false -> passes(s, rg, m, b, 1, n)
+        };
+        k: int64 <- case o.unique of { true -> unique(s, rg, m, b, 0, 0, n); false -> n };
+        w: int64 <- write_all(s, rg, m, b, 0, k, me)
+    produces
+        pure w
+    end
+}
+
+// The first line from i on that does not belong after the one before it, or 0.
+fn disorder(s: string, rg: region(L, normal), m: int64, b: buf(L, normal, int64, m), i: int64, n: int64, unique: boolean) -> int64 {
+    case i >= n of {
+        true -> 0;
+        false -> {
+            d: int64 <- sort_compare@lines(s, rg, m, b, i - 1, i);
+            case d > 0 or (d == 0 and unique) of {
+                true -> i;
+                false -> disorder(s, rg, m, b, i + 1, n, unique)
+            }
+        }
+    }
+}
+
+fn complain(s: string, rg: region(L, normal), m: int64, b: buf(L, normal, int64, m), x: int64, name: string) -> atom {
+    place: string <- concat(concat(concat(concat("sort: ", name), ":"), sort_text@decimal(x + 1)), ": disorder: ");
+    text: string <- concat(place, sort_text@slice(s, start(rg, m, b, x), start(rg, m, b, x + 1) - 1));
+    sequence proc[device_io]
+        o: atom <- println_stderr(text)
+    produces
+        pure o
+    end
+}
+
+// Checks that the lines of s are sorted, and with -c says where they are not. Returns the exit
+// status.
+fn check(s: string, o: { keys: List[int64, mem(normal)], tab: int64, unique: boolean, stable: boolean, reverse: boolean, eol: int64, check: int64, merge: boolean }, name: string) -> int64 {
+    n: int64 <- count(s, 0, o.eol, 0);
+    m: int64 <- size(n, o.keys);
+    sequence proc[mem(normal)]
+        L: lifetime <- fresh_lifetime();
+        rg: region(L, normal) <- alloc_region(normal);
+        b: buf(L, normal, int64, m) <- alloc_buf(rg, m);
+        _s: int64 <- setup(s, o, rg, m, b, n);
+        x: int64 <- disorder(s, rg, m, b, 1, n, o.unique);
+        _c: atom <- case x > 0 and o.check == 1 of { true -> complain(s, rg, m, b, x, name); false -> :quiet }
+    produces
+        pure case x of { 0 -> 0; _: int64 -> 1 }
+    end
+}

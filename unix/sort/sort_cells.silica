@@ -1,0 +1,38 @@
+// sort_cells: the sorter's working memory, one buffer of m int64 cells made for the size of the
+// input. It holds where the lines are and the order they go in; the text itself stays one string.
+//
+// The first cells:
+//   0  where the current order of the lines is    1  where the next pass writes its order
+//   2  1 for no last resort (-s, -u)              3  1 to reverse the last resort (-r)
+//   4  the number of keys                         5  the byte between fields (-t), or -1
+//   6  the number of lines
+//   7  the start of each line (and the end of the last)
+//   8, 9  the start and the end of each line's first key
+//   10 a number for each line's first key (sort_compare@cache)
+//   12 how many writes were asked for
+//
+// Cells 16 on are the keys, ten cells each:
+//   0 fields and 1 characters to skip to the key's start, 2 and 3 to its end (sort_options)
+//   4, 5 1 to skip blanks at the start, the end   6 bytes to ignore (1 -d, 2 -i)   7 1 for -f
+//   8 how to compare (0 bytes, 1 -n, 2 -g, 3 -h, 4 -M, 5 -V)   9 1 for -r
+module sort_cells;
+
+export get/4;
+export put/5;
+
+fn get(rg: region(L, normal), m: int64, b: buf(L, normal, int64, m), i: int64) -> int64 {
+    sequence proc[mem(normal)]
+        v: int64 <- read_buf(b, i)
+    produces
+        pure v
+    end
+}
+
+// Writes v and returns it.
+fn put(rg: region(L, normal), m: int64, b: buf(L, normal, int64, m), i: int64, v: int64) -> int64 {
+    sequence proc[mem(normal)]
+        _: atom <- write_buf(b, i, v)
+    produces
+        pure v
+    end
+}
