@@ -5,10 +5,18 @@
 # such a folder one level down in a folder that groups examples (unix/ls), so adding an example
 # needs no change here. See .github/scripts/run-examples.sh for what "works" means and how an
 # example's own ci-setup.sh and ci.sh add setup or checks.
+#
+# Nearly all of the time is the compiler building the library modules that the examples use,
+# so each example's build folder (.silica-build) is cached. `silica build` checks by content
+# what in it is still valid, so a restored folder only saves time: an example whose sources,
+# library modules and toolchain are unchanged is not compiled again. A pull request can read
+# the caches of its own earlier runs and of main, which is why this also runs on pushes to main.
 name: Examples
 
 on:
   pull_request:
+  push:
+    branches: [main]  # fills the build cache that pull requests start from
   workflow_dispatch:  # run by hand, e.g. after a new compiler release
 
 permissions:
@@ -27,12 +35,17 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # jobs: how many examples build at once. One build uses one core and up to about
+          # 4 GB, so this follows the runner's cores and memory.
           - platform: macos-applesilicon
             runner: macos-latest
+            jobs: 2
           - platform: linux-aarch64
             runner: ubuntu-24.04-arm
+            jobs: 3
           - platform: linux-x86_64
             runner: ubuntu-24.04
+            jobs: 3
     env:
       GITHUB_TOKEN: ${{ github.token }}  # raises the GitHub API rate limit for the compiler lookup
     steps:
@@ -46,5 +59,36 @@ jobs:
       - name: Show versions
         run: silica version
 
+      # One hash of what every build depends on besides the example itself: the CLI, the
+      # compiler and the library sources. A build folder made with another toolchain is thrown
+      # away by `silica build`, so it is not worth restoring.
+      - name: Fingerprint the toolchain
+        id: toolchain
+        run: |
+          sha() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
+          compiler="$(silica version | awk '/^compiler:/ {print $2}')"
+          stdlib="$(silica version | awk '/^stdlib:/ {print $2}')"
+          hash="$({ sha "$(command -v silica)" "$compiler"; find "$stdlib" -type f | LC_ALL=C sort | while IFS= read -r f; do sha "$f"; done; } | sha | cut -d' ' -f1)"
+          echo "hash=$hash" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the build folders
+        id: build-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: '**/.silica-build'
+          key: examples-build-${{ matrix.platform }}-${{ steps.toolchain.outputs.hash }}-${{ hashFiles('**/*.silica', '**/silica.bom') }}
+          restore-keys: |
+            examples-build-${{ matrix.platform }}-${{ steps.toolchain.outputs.hash }}-
+
       - name: Build, run and check every example
+        env:
+          JOBS: ${{ matrix.jobs }}
         run: .github/scripts/run-examples.sh
+
+      # Also after a failed example, so the ones that did build are not built again next time.
+      - name: Save the build folders
+        if: ${{ !cancelled() && steps.build-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: '**/.silica-build'
+          key: ${{ steps.build-cache.outputs.cache-primary-key }}

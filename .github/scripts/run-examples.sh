@@ -22,11 +22,21 @@
 # (default 180). Running out of time is a failure. Each one runs in its own process group,
 # and the whole group is killed afterwards, so nothing it started (a server, say) is left running.
 #
+# Steps 0 and 1 come first for every example, JOBS of them at a time (default 1). The compiler
+# uses one core and almost all of the time, so JOBS near the core count cuts the wait; a build
+# of an example that uses the larger library modules can take about 4 GB of memory. Step 2 then
+# goes one example at a time, in order, since examples may listen on the same port.
+#
+# `silica build` keeps its output in <example>/.silica-build and reuses what is still valid, so
+# a second pass over unchanged examples takes seconds. The workflow caches those folders.
+#
 # Needs `silica` on PATH. Works with the bash 3.2 that ships with macOS.
 set -uo pipefail
 
 BUILD_TIMEOUT="${BUILD_TIMEOUT:-900}"
 RUN_TIMEOUT="${RUN_TIMEOUT:-180}"
+JOBS="${JOBS:-1}"
+case "$JOBS" in ''|*[!0-9]*|0) echo "error: JOBS must be a positive number, not '$JOBS'" >&2; exit 1 ;; esac
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 cd "$root" || exit 1
@@ -74,7 +84,7 @@ fi
 # ends or runs out of time, kills the group. Sets RUN_STATUS, and RUN_TIMED_OUT to 1 or 0.
 run_limited() {
   local limit="$1" log="$2"; shift 2
-  local marker="$logs/.timed-out"
+  local marker="$log.timed-out"  # one per example: builds run side by side
   rm -f "$marker"
 
   set -m  # gives each background job its own process group
@@ -101,35 +111,64 @@ run_limited() {
   return 0
 }
 
-summary_rows=""
-failures=()
+log_of() { printf '%s/%s.log' "$logs" "$(printf '%s' "$1" | tr '/' '_')"; }
 
-for example in "${examples[@]}"; do
-  log="$logs/$(printf '%s' "$example" | tr '/' '_').log"
-  : > "$log"
+# build_example <example>
+# Steps 0 and 1. Writes <log>.build: the seconds taken, then what failed (empty when nothing did).
+build_example() {
+  local example="$1" log start detail=""
+  log="$(log_of "$example")"
   start=$SECONDS
-  result="" detail=""
 
-  printf '\n===== %s =====\n' "$example" >> "$log"
+  printf '\n===== %s =====\n' "$example" > "$log"
   RUN_STATUS=0 RUN_TIMED_OUT=0
   if [ -f "$example/ci-setup.sh" ]; then
     printf '$ bash %s/ci-setup.sh\n' "$example" >> "$log"
     run_limited "$RUN_TIMEOUT" "$log" env SILICA_EXAMPLE="$example" bash "$example/ci-setup.sh"
   fi
   if [ "$RUN_TIMED_OUT" = 1 ]; then
-    result=fail detail="ci-setup.sh timed out after ${RUN_TIMEOUT}s"
+    detail="ci-setup.sh timed out after ${RUN_TIMEOUT}s"
   elif [ "$RUN_STATUS" != 0 ]; then
-    result=fail detail="ci-setup.sh failed (exit $RUN_STATUS)"
+    detail="ci-setup.sh failed (exit $RUN_STATUS)"
   else
     printf '$ silica build %s\n' "$example" >> "$log"
     run_limited "$BUILD_TIMEOUT" "$log" silica build "$example"
+    if [ "$RUN_TIMED_OUT" = 1 ]; then
+      detail="build timed out after ${BUILD_TIMEOUT}s"
+    elif [ "$RUN_STATUS" != 0 ]; then
+      detail="build failed (exit $RUN_STATUS)"
+    fi
   fi
-  if [ -n "$result" ]; then
-    :
-  elif [ "$RUN_TIMED_OUT" = 1 ]; then
-    result=fail detail="build timed out after ${BUILD_TIMEOUT}s"
-  elif [ "$RUN_STATUS" != 0 ]; then
-    result=fail detail="build failed (exit $RUN_STATUS)"
+  printf '%s\n%s\n' "$((SECONDS - start))" "$detail" > "$log.build"
+  echo "built $example: ${detail:-ok} ($((SECONDS - start))s)"
+}
+
+# JOBS workers each take the next example nobody has taken (mkdir is the claim) until none is left.
+echo "Building ${#examples[@]} examples, $JOBS at a time"
+workers=()
+for ((w = 0; w < JOBS && w < ${#examples[@]}; w++)); do
+  (
+    for i in "${!examples[@]}"; do
+      mkdir "$logs/.claim.$i" 2>/dev/null || continue
+      build_example "${examples[$i]}"
+    done
+  ) &
+  workers+=($!)
+done
+wait "${workers[@]}"
+echo
+
+summary_rows=""
+failures=()
+
+for example in "${examples[@]}"; do
+  log="$(log_of "$example")"
+  result="" detail="" build_seconds=0
+  { read -r build_seconds; read -r detail; } < "$log.build" || true
+  start=$SECONDS
+
+  if [ -n "$detail" ]; then
+    result=fail
   elif [ -f "$example/ci.sh" ]; then
     printf '\n$ bash %s/ci.sh\n' "$example" >> "$log"
     run_limited "$RUN_TIMEOUT" "$log" env SILICA_EXAMPLE="$example" bash "$example/ci.sh"
@@ -151,20 +190,20 @@ for example in "${examples[@]}"; do
       result=fail detail="run failed (exit $RUN_STATUS)"
     fi
   fi
-  elapsed=$((SECONDS - start))
+  elapsed="build ${build_seconds}s, check $((SECONDS - start))s"
 
   if [ "$on_github" = 1 ]; then
-    echo "::group::$example: $result, $detail (${elapsed}s)"
+    echo "::group::$example: $result, $detail ($elapsed)"
     cat "$log"
     echo "::endgroup::"
     [ "$result" = pass ] || echo "::error title=Example $example failed::$detail"
   else
-    printf '%-4s  %-32s %s (%ss)\n' "$(echo "$result" | tr '[:lower:]' '[:upper:]')" "$example" "$detail" "$elapsed"
+    printf '%-4s  %-32s %s (%s)\n' "$(echo "$result" | tr '[:lower:]' '[:upper:]')" "$example" "$detail" "$elapsed"
     [ "$result" = pass ] || { cat "$log"; echo; }
   fi
 
   if [ "$result" = pass ]; then icon="✅"; else icon="❌"; failures+=("$example"); fi
-  summary_rows="$summary_rows| \`$example\` | $icon $detail | ${elapsed}s |"$'\n'
+  summary_rows="$summary_rows| \`$example\` | $icon $detail | $elapsed |"$'\n'
 done
 
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
