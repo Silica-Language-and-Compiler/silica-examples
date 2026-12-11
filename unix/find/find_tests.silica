@@ -1,0 +1,173 @@
+// find_tests: runs the program of an expression (find_parse) for one file. Pure.
+//
+// What is known of the file is a record of facts. When the program comes to a test that needs a
+// fact not known yet, it stops and says which: the walker (dangerous_find) finds it out and runs
+// the program again from the start. That is why the actions do nothing themselves but are part
+// of the result.
+//
+//   need   0 nothing: the result is final        1 the file's metadata (stat)
+//          2 what a folder holds   3 its owner's name   4 its group's name
+//   out    what to print           prune, quit   whether -prune or -quit was run
+module find_tests;
+
+use find_text;
+use find_glob;
+
+export run/6;
+
+fn skip(code: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)], n: int64) -> List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)] {
+    case n < 1 of {
+        true -> code;
+        false -> case code of {
+            []: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)] -> code;
+            [_h: { op: atom, cmp: int64, n: int64, per: int64, s: string }, t: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)]] -> skip(t, n - 1)
+        }
+    }
+}
+
+fn result(need: int64, out: string, prune: boolean, quit: boolean) -> { need: int64, out: string, prune: boolean, quit: boolean } {
+    { need: need, out: out, prune: prune, quit: quit }
+}
+
+fn truth(b: boolean) -> int64 {
+    case b of { true -> 1; false -> 0 }
+}
+
+// cmp 1: more than n; -1: less than n; 0: exactly n.
+fn compare(cmp: int64, value: int64, n: int64) -> boolean {
+    case cmp of {
+        1 -> value > n;
+        0 -> value == n;
+        _: int64 -> value < n
+    }
+}
+
+// a / b rounded down.
+fn floor_div(a: int64, b: int64) -> int64 {
+    case a < 0 of {
+        true -> 0 - 1 - (0 - a - 1) / b;
+        false -> a / b
+    }
+}
+
+fn kind_letter(kind: atom) -> string {
+    case kind of {
+        :file -> "f";
+        :dir -> "d";
+        :symlink -> "l";
+        :fifo -> "p";
+        :socket -> "s";
+        :char_device -> "c";
+        :block_device -> "b";
+        _: atom -> "?"
+    }
+}
+
+fn time_of(f: { path: string, name: string, kind: atom, depth: int64, after: boolean, stat: int64, mode: int64, size: int64, links: int64, uid: int64, gid: int64, dev: int64, ino: int64, ident: string, modified: int64, accessed: int64, changed: int64, listed: int64, count: int64, body: string, has_user: int64, user: string, has_group: int64, group: string }, per: int64) -> int64 {
+    case per of {
+        1 -> f.modified;
+        2 -> f.accessed;
+        _: int64 -> f.changed
+    }
+}
+
+fn trimmed(s: string) -> string {
+    n: int64 <- length_bytes(s);
+    case n > 1 and ends_with(s, "/") of {
+        true -> trimmed(find_text@slice(s, 0, n - 1));
+        false -> s
+    }
+}
+
+fn permitted(cmp: int64, mode: int64, n: int64) -> boolean {
+    common: uint64 <- to_uint64(mode) band to_uint64(n);
+    case cmp of {
+        0 -> mode == n;
+        1 -> n == 0 or to_int64(common) != 0;
+        _: int64 -> to_int64(common) == n
+    }
+}
+
+// The tests of a file's metadata.
+fn metadata(k: { op: atom, cmp: int64, n: int64, per: int64, s: string }, f: { path: string, name: string, kind: atom, depth: int64, after: boolean, stat: int64, mode: int64, size: int64, links: int64, uid: int64, gid: int64, dev: int64, ino: int64, ident: string, modified: int64, accessed: int64, changed: int64, listed: int64, count: int64, body: string, has_user: int64, user: string, has_group: int64, group: string }, now: int64) -> boolean {
+    case k.op of {
+        :size -> compare(k.cmp, (f.size + k.per - 1) / k.per, k.n);
+        :days -> compare(k.cmp, floor_div(now - time_of(f, k.per), 86400000000000), k.n);
+        :mins -> case k.cmp of {
+            0 -> floor_div(now - time_of(f, k.per), 60000000000) == k.n - 1;
+            1 -> floor_div(now - time_of(f, k.per), 60000000000) >= k.n;
+            _: int64 -> floor_div(now - time_of(f, k.per), 60000000000) < k.n
+        };
+        :newer -> f.modified > k.n;
+        :samefile -> f.ident == k.s;
+        :perm -> permitted(k.cmp, f.mode, k.n);
+        :uid -> compare(k.cmp, f.uid, k.n);
+        :gid -> compare(k.cmp, f.gid, k.n);
+        :links -> compare(k.cmp, f.links, k.n);
+        _: atom -> compare(k.cmp, f.ino, k.n)
+    }
+}
+
+// 1 or 0 for true or false, -n for a need of n.
+fn when_stat(f: { path: string, name: string, kind: atom, depth: int64, after: boolean, stat: int64, mode: int64, size: int64, links: int64, uid: int64, gid: int64, dev: int64, ino: int64, ident: string, modified: int64, accessed: int64, changed: int64, listed: int64, count: int64, body: string, has_user: int64, user: string, has_group: int64, group: string }, k: { op: atom, cmp: int64, n: int64, per: int64, s: string }, now: int64) -> int64 {
+    case f.stat of {
+        0 -> 0 - 1;
+        _: int64 -> truth(metadata(k, f, now))
+    }
+}
+
+fn is_empty(f: { path: string, name: string, kind: atom, depth: int64, after: boolean, stat: int64, mode: int64, size: int64, links: int64, uid: int64, gid: int64, dev: int64, ino: int64, ident: string, modified: int64, accessed: int64, changed: int64, listed: int64, count: int64, body: string, has_user: int64, user: string, has_group: int64, group: string }) -> int64 {
+    case f.kind of {
+        :file -> case f.stat of { 0 -> 0 - 1; _: int64 -> truth(f.size == 0) };
+        :dir -> case f.listed of { 0 -> 0 - 2; 1 -> truth(f.count == 0); _: int64 -> 0 };
+        _: atom -> 0
+    }
+}
+
+fn named(f: { path: string, name: string, kind: atom, depth: int64, after: boolean, stat: int64, mode: int64, size: int64, links: int64, uid: int64, gid: int64, dev: int64, ino: int64, ident: string, modified: int64, accessed: int64, changed: int64, listed: int64, count: int64, body: string, has_user: int64, user: string, has_group: int64, group: string }, known: int64, name: string, wanted: string, need: int64) -> int64 {
+    case f.stat of {
+        0 -> 0 - 1;
+        _: int64 -> case known of { 0 -> 0 - need; _: int64 -> truth(name == wanted) }
+    }
+}
+
+fn test(k: { op: atom, cmp: int64, n: int64, per: int64, s: string }, f: { path: string, name: string, kind: atom, depth: int64, after: boolean, stat: int64, mode: int64, size: int64, links: int64, uid: int64, gid: int64, dev: int64, ino: int64, ident: string, modified: int64, accessed: int64, changed: int64, listed: int64, count: int64, body: string, has_user: int64, user: string, has_group: int64, group: string }, now: int64) -> int64 {
+    case k.op of {
+        :name -> truth(find_glob@fits(k.s, trimmed(f.name), k.n == 1));
+        :path -> truth(find_glob@fits(k.s, f.path, k.n == 1));
+        :type -> truth(contains(k.s, kind_letter(f.kind)));
+        :empty -> is_empty(f);
+        :user -> named(f, f.has_user, f.user, k.s, 3);
+        :group -> named(f, f.has_group, f.group, k.s, 4);
+        :false -> 0;
+        :true -> 1;
+        :maxdepth -> 1;
+        :mindepth -> 1;
+        :depth -> 1;
+        :xdev -> 1;
+        _: atom -> when_stat(f, k, now)
+    }
+}
+
+// v is the value so far, out and prune what was done.
+fn run(code: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)], v: boolean, f: { path: string, name: string, kind: atom, depth: int64, after: boolean, stat: int64, mode: int64, size: int64, links: int64, uid: int64, gid: int64, dev: int64, ino: int64, ident: string, modified: int64, accessed: int64, changed: int64, listed: int64, count: int64, body: string, has_user: int64, user: string, has_group: int64, group: string }, now: int64, out: string, prune: boolean) -> { need: int64, out: string, prune: boolean, quit: boolean } {
+    case code of {
+        []: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)] -> result(0, out, prune, false);
+        [k: { op: atom, cmp: int64, n: int64, per: int64, s: string }, t: List[{ op: atom, cmp: int64, n: int64, per: int64, s: string }, mem(normal)]] -> case k.op of {
+            :else_skip -> case v of { true -> run(t, v, f, now, out, prune); false -> run(skip(t, k.n), v, f, now, out, prune) };
+            :then_skip -> case v of { false -> run(t, v, f, now, out, prune); true -> run(skip(t, k.n), v, f, now, out, prune) };
+            :negate -> run(t, not v, f, now, out, prune);
+            :print -> run(t, true, f, now, concat(concat(out, f.path), "\n"), prune);
+            :print0 -> run(t, true, f, now, concat(concat(out, f.path), find_text@byte_string(0)), prune);
+            :prune -> run(t, true, f, now, out, true);
+            :quit -> result(0, out, prune, true);
+            _: atom -> {
+                r: int64 <- test(k, f, now);
+                case r < 0 of {
+                    true -> result(0 - r, "", false, false);
+                    false -> run(t, r == 1, f, now, out, prune)
+                }
+            }
+        }
+    }
+}

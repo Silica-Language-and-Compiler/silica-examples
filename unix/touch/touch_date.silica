@@ -1,0 +1,529 @@
+// touch_date: the times that -t and -d write. Pure.
+//
+// stamp/1 reads -t's [[CC]YY]MMDDhhmm[.ss] and date/1 reads -d's text. Neither knows the time or
+// the time zone; what they give says how to work it out:
+//
+//   ok      whether the text was understood
+//   epoch   secs and ns are the time itself, from 1970 ("@1700000000")
+//   dated   year, month and day were written; else they are those of now (a year of -1 is this
+//           year, for -t)
+//   timed   the time of day was written: tod, in seconds, and ns. Else it is midnight when
+//           dated, or else that of now
+//   zoned   the time zone was written: zone, in seconds east of UTC. Else it is the local one
+//   months, days, secs    what to add, in that order ("1 month ago")
+//
+// naive/2 then gives the date and time that is meant, as the seconds from 1970 to it on a clock
+// without time zones.
+module touch_date;
+
+export stamp/1;
+export date/1;
+export local/1;
+export naive/2;
+export exists/2;
+export floor_div/2;
+
+// The byte at i, or 0 past the end.
+fn at(s: string, i: int64) -> int64 {
+    case i < length_bytes(s) of {
+        true -> byte(s, i);
+        false -> 0
+    }
+}
+
+fn byte(s: string, i: int64) -> int64 {
+    sequence proc[transport]
+        b: int64 <- byte_at(s, i)
+    produces
+        pure b
+    end
+}
+
+fn slice(s: string, start: int64, stop: int64) -> string {
+    sequence proc[mem(normal), transport]
+        out: string <- byte_slice(s, start, stop)
+    produces
+        pure out
+    end
+}
+
+fn is_digit(c: int64) -> boolean {
+    c >= 48 and c <= 57
+}
+
+// The index after the digits of s from i.
+fn digits_end(s: string, i: int64) -> int64 {
+    case is_digit(at(s, i)) of {
+        true -> digits_end(s, i + 1);
+        false -> i
+    }
+}
+
+fn number_from(s: string, i: int64, stop: int64, acc: int64) -> int64 {
+    case i >= stop of {
+        true -> acc;
+        false -> number_from(s, i + 1, stop, acc * 10 + at(s, i) - 48)
+    }
+}
+
+// The number that s[start..stop] is, or -1 when that is not 1 to 12 digits.
+fn number(s: string, start: int64, stop: int64) -> int64 {
+    case start < stop and stop - start <= 12 and digits_end(s, start) >= stop of {
+        true -> number_from(s, start, stop, 0);
+        false -> 0 - 1
+    }
+}
+
+fn floor_div(a: int64, b: int64) -> int64 {
+    case a >= 0 of {
+        true -> a / b;
+        false -> (a - b + 1) / b
+    }
+}
+
+// ---- calendar -------------------------------------------------------------------------------
+
+// Days from 1970-01-01 to a date (H. Hinnant's algorithm). A day past the month's end runs on
+// into the next month, as a month past 12 does into the next year.
+fn days_to(year: int64, month: int64, day: int64) -> int64 {
+    y0: int64 <- year + floor_div(month - 1, 12);
+    m: int64 <- month - floor_div(month - 1, 12) * 12;
+    y: int64 <- case m <= 2 of { true -> y0 - 1; false -> y0 };
+    era: int64 <- floor_div(y, 400);
+    yoe: int64 <- y - era * 400;
+    mp: int64 <- case m > 2 of { true -> m - 3; false -> m + 9 };
+    doy: int64 <- (153 * mp + 2) / 5 + day - 1;
+    doe: int64 <- yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+// The year, month and day of a day counted from 1970-01-01.
+fn civil(days: int64) -> { year: int64, month: int64, day: int64 } {
+    z: int64 <- days + 719468;
+    era: int64 <- floor_div(z, 146097);
+    doe: int64 <- z - era * 146097;
+    yoe: int64 <- (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    doy: int64 <- doe - (365 * yoe + yoe / 4 - yoe / 100);
+    mp: int64 <- (5 * doy + 2) / 153;
+    month: int64 <- case mp < 10 of { true -> mp + 3; false -> mp - 9 };
+    year: int64 <- yoe + era * 400 + case month <= 2 of { true -> 1; false -> 0 };
+    { year: year, month: month, day: doy - (153 * mp + 2) / 5 + 1 }
+}
+
+fn real_day(year: int64, month: int64, day: int64) -> boolean {
+    case month >= 1 and month <= 12 and day >= 1 of {
+        false -> false;
+        true -> days_to(year, month, day) < days_to(year, month + 1, 1)
+    }
+}
+
+// ---- what is written ------------------------------------------------------------------------
+
+fn bad() -> { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 } {
+    { ok: false, epoch: false, dated: false, year: 0, month: 0, day: 0, timed: false, tod: 0, ns: 0, zoned: false, zone: 0, months: 0, days: 0, secs: 0 }
+}
+
+fn nothing() -> { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 } {
+    { ok: true, epoch: false, dated: false, year: 0, month: 0, day: 0, timed: false, tod: 0, ns: 0, zoned: false, zone: 0, months: 0, days: 0, secs: 0 }
+}
+
+fn with_date(d: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }, year: int64, month: int64, day: int64) -> { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 } {
+    case d.dated or year < 1 or not real_day(year, month, day) of {
+        true -> bad();
+        false -> { ok: d.ok, epoch: false, dated: true, year: year, month: month, day: day, timed: d.timed, tod: d.tod, ns: d.ns, zoned: d.zoned, zone: d.zone, months: d.months, days: d.days, secs: d.secs }
+    }
+}
+
+fn with_time(d: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }, tod: int64, ns: int64) -> { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 } {
+    case d.timed of {
+        true -> bad();
+        false -> { ok: d.ok, epoch: false, dated: d.dated, year: d.year, month: d.month, day: d.day, timed: true, tod: tod, ns: ns, zoned: d.zoned, zone: d.zone, months: d.months, days: d.days, secs: d.secs }
+    }
+}
+
+fn with_zone(d: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }, zone: int64) -> { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 } {
+    case d.zoned of {
+        true -> bad();
+        false -> { ok: d.ok, epoch: false, dated: d.dated, year: d.year, month: d.month, day: d.day, timed: d.timed, tod: d.tod, ns: d.ns, zoned: true, zone: zone, months: d.months, days: d.days, secs: d.secs }
+    }
+}
+
+fn plus(d: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }, months: int64, days: int64, secs: int64) -> { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 } {
+    { ok: d.ok, epoch: false, dated: d.dated, year: d.year, month: d.month, day: d.day, timed: d.timed, tod: d.tod, ns: d.ns, zoned: d.zoned, zone: d.zone, months: d.months + months, days: d.days + days, secs: d.secs + secs }
+}
+
+// ---- -t -------------------------------------------------------------------------------------
+
+// The year, month, ... of -t, with the seconds read already. start is where the month is.
+fn stamp_at(s: string, year: int64, start: int64, secs: int64) -> { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 } {
+    month: int64 <- number(s, start, start + 2);
+    day: int64 <- number(s, start + 2, start + 4);
+    hour: int64 <- number(s, start + 4, start + 6);
+    minute: int64 <- number(s, start + 6, start + 8);
+    // A leap year stands in for this one, which is not known here.
+    fine: boolean <- real_day(case year < 0 of { true -> 2000; false -> year }, month, day);
+    case fine and hour >= 0 and hour <= 23 and minute >= 0 and minute <= 59 and secs >= 0 and secs <= 60 of {
+        false -> bad();
+        true -> { ok: true, epoch: false, dated: true, year: year, month: month, day: day, timed: true, tod: hour * 3600 + minute * 60, ns: 0, zoned: false, zone: 0, months: 0, days: 0, secs: secs }
+    }
+}
+
+fn century(yy: int64) -> int64 {
+    case yy < 0 of {
+        true -> 0;
+        false -> case yy >= 69 of { true -> 1900 + yy; false -> 2000 + yy }
+    }
+}
+
+// The time that -t's argument writes.
+fn stamp(s: string) -> { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 } {
+    n: int64 <- length_bytes(s);
+    d: int64 <- digits_end(s, 0);
+    secs: int64 <- case d == n of {
+        true -> 0;
+        false -> case at(s, d) == 46 and n == d + 3 of {
+            true -> number(s, d + 1, n);
+            false -> 0 - 1
+        }
+    };
+    case d of {
+        8 -> stamp_at(s, 0 - 1, 0, secs);
+        10 -> stamp_at(s, century(number(s, 0, 2)), 2, secs);
+        12 -> stamp_at(s, number(s, 0, 4), 4, secs);
+        _: int64 -> bad()
+    }
+}
+
+// ---- words ----------------------------------------------------------------------------------
+
+fn no_words() -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        xs: List[string, mem(normal)] <- empty[string, mem(normal)]()
+    produces
+        pure xs
+    end
+}
+
+fn push(s: string, xs: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        more: List[string, mem(normal)] <- prepend[string, mem(normal)](s, xs)
+    produces
+        pure more
+    end
+}
+
+fn no_codes() -> List[int64, mem(normal)] {
+    sequence proc[mem(normal)]
+        xs: List[int64, mem(normal)] <- empty[int64, mem(normal)]()
+    produces
+        pure xs
+    end
+}
+
+fn push_code(c: int64, xs: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
+    sequence proc[mem(normal)]
+        more: List[int64, mem(normal)] <- prepend[int64, mem(normal)](c, xs)
+    produces
+        pure more
+    end
+}
+
+fn text_of(codes: List[int64, mem(normal)]) -> string {
+    sequence proc[mem(normal), transport]
+        s: string <- bytes_of(codes)
+    produces
+        pure s
+    end
+}
+
+fn is_space(c: int64) -> boolean {
+    c == 32 or (c >= 9 and c <= 13)
+}
+
+// The words of s[..i], in small letters, put before those in acc; codes is the word that s[i..]
+// starts in the middle of.
+fn words(s: string, i: int64, codes: List[int64, mem(normal)], any: boolean, acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case i == 0 of {
+        true -> case any of { true -> push(text_of(codes), acc); false -> acc };
+        false -> {
+            c: int64 <- at(s, i - 1);
+            case is_space(c) of {
+                true -> words(s, i - 1, no_codes(), false, case any of { true -> push(text_of(codes), acc); false -> acc });
+                false -> words(s, i - 1, push_code(case c >= 65 and c <= 90 of { true -> c + 32; false -> c }, codes), true, acc)
+            }
+        }
+    }
+}
+
+fn front(ws: List[string, mem(normal)]) -> string {
+    case ws of {
+        []: List[string, mem(normal)] -> "";
+        [h: string, _t: List[string, mem(normal)]] -> h
+    }
+}
+
+fn behind(ws: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case ws of {
+        []: List[string, mem(normal)] -> ws;
+        [_h: string, t: List[string, mem(normal)]] -> t
+    }
+}
+
+// ---- -d -------------------------------------------------------------------------------------
+
+// The nanoseconds of the fraction whose digits are s[i..stop]; those past the ninth are dropped.
+fn fraction(s: string, i: int64, stop: int64, place: int64, acc: int64) -> int64 {
+    case i >= stop or place == 0 of {
+        true -> acc;
+        false -> fraction(s, i + 1, stop, place / 10, acc + (at(s, i) - 48) * place)
+    }
+}
+
+fn is_point(c: int64) -> boolean {
+    c == 46 or c == 44
+}
+
+// "@secs", with a fraction or not.
+fn epoch(s: string) -> { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 } {
+    n: int64 <- length_bytes(s);
+    minus: boolean <- at(s, 1) == 45;
+    start: int64 <- case minus or at(s, 1) == 43 of { true -> 2; false -> 1 };
+    d: int64 <- digits_end(s, start);
+    secs: int64 <- number(s, start, d);
+    pointed: boolean <- is_point(at(s, d));
+    stop: int64 <- case pointed of { true -> digits_end(s, d + 1); false -> d };
+    ns: int64 <- case pointed of { true -> fraction(s, d + 1, stop, 100000000, 0); false -> 0 };
+    case secs < 0 or stop != n or (pointed and stop == d + 1) of {
+        true -> bad();
+        false -> case minus of {
+            false -> { ok: true, epoch: true, dated: false, year: 0, month: 0, day: 0, timed: false, tod: 0, ns: ns, zoned: false, zone: 0, months: 0, days: 0, secs: secs };
+            true -> { ok: true, epoch: true, dated: false, year: 0, month: 0, day: 0, timed: false, tod: 0, ns: case ns > 0 of { true -> 1000000000 - ns; false -> 0 }, zoned: false, zone: 0, months: 0, days: 0, secs: case ns > 0 of { true -> 0 - secs - 1; false -> 0 - secs } }
+        }
+    }
+}
+
+// Seconds east of UTC of a zone "+hh", "+hhmm", "+hh:mm" or "z", "utc", "gmt"; 999999 for none.
+fn zone_of(s: string) -> int64 {
+    n: int64 <- length_bytes(s);
+    sign: int64 <- case at(s, 0) of { 43 -> 1; 45 -> 0 - 1; _: int64 -> 0 };
+    hours: int64 <- number(s, 1, 3);
+    minutes: int64 <- case n of {
+        3 -> 0;
+        5 -> number(s, 3, 5);
+        6 -> case at(s, 3) == 58 of { true -> number(s, 4, 6); false -> 0 - 1 };
+        _: int64 -> 0 - 1
+    };
+    case s == "z" or s == "utc" or s == "gmt" of {
+        true -> 0;
+        false -> case sign == 0 or n < 3 or hours < 0 or hours > 24 or minutes < 0 or minutes > 59 of {
+            true -> 999999;
+            false -> sign * (hours * 3600 + minutes * 60)
+        }
+    }
+}
+
+fn add_zone(d: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }, s: string) -> { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 } {
+    z: int64 <- zone_of(s);
+    case z == 999999 or not d.timed of {
+        true -> bad();
+        false -> with_zone(d, z)
+    }
+}
+
+// "hh:mm[:ss[.fraction]][zone]" in s from i on; a zone must be there when zoned is asked for.
+fn clock(d: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }, s: string, i: int64) -> { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 } {
+    n: int64 <- length_bytes(s);
+    h_end: int64 <- digits_end(s, i);
+    hour: int64 <- number(s, i, h_end);
+    m_end: int64 <- digits_end(s, h_end + 1);
+    minute: int64 <- number(s, h_end + 1, m_end);
+    has_s: boolean <- at(s, m_end) == 58;
+    s_end: int64 <- case has_s of { true -> digits_end(s, m_end + 1); false -> m_end };
+    second: int64 <- case has_s of { true -> number(s, m_end + 1, s_end); false -> 0 };
+    pointed: boolean <- has_s and is_point(at(s, s_end));
+    stop: int64 <- case pointed of { true -> digits_end(s, s_end + 1); false -> s_end };
+    ns: int64 <- case pointed of { true -> fraction(s, s_end + 1, stop, 100000000, 0); false -> 0 };
+    case at(s, h_end) != 58 or h_end - i > 2 or m_end - h_end != 3 or (has_s and s_end - m_end != 3) or (pointed and stop == s_end + 1) or hour < 0 or hour > 23 or minute < 0 or minute > 59 or second < 0 or second > 59 of {
+        true -> bad();
+        false -> {
+            t: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 } <- with_time(d, hour * 3600 + minute * 60 + second, ns);
+            case stop == n or not t.ok of {
+                true -> t;
+                false -> add_zone(t, slice(s, stop, n))
+            }
+        }
+    }
+}
+
+// A date that ends at i in s: nothing more, or 't' and the time of day.
+fn after_date(d: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }, s: string, i: int64) -> { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 } {
+    case not d.ok or i == length_bytes(s) of {
+        true -> d;
+        false -> case at(s, i) == 116 of {
+            true -> clock(d, s, i + 1);
+            false -> bad()
+        }
+    }
+}
+
+// n of the unit, counted in d: 0 months, or days, or seconds. A bad unit gives :none.
+fn unit_kind(u: string) -> (atom, int64) {
+    case u of {
+        "sec" -> (:secs, 1);
+        "second" -> (:secs, 1);
+        "min" -> (:secs, 60);
+        "minute" -> (:secs, 60);
+        "hour" -> (:secs, 3600);
+        "day" -> (:days, 1);
+        "week" -> (:days, 7);
+        "fortnight" -> (:days, 14);
+        "month" -> (:months, 1);
+        "year" -> (:months, 12);
+        _: string -> (:none, 0)
+    }
+}
+
+fn unit_of(u: string) -> (atom, int64) {
+    n: int64 <- length_bytes(u);
+    unit_kind(case n > 1 and at(u, n - 1) == 115 of { true -> slice(u, 0, n - 1); false -> u })
+}
+
+fn is_unit(u: string) -> boolean {
+    k: (atom, int64) <- unit_of(u);
+    (kind: atom, _x: int64) <- k;
+    kind != :none
+}
+
+fn add_units(d: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }, count: int64, u: string) -> { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 } {
+    k: (atom, int64) <- unit_of(u);
+    (kind: atom, size: int64) <- k;
+    case kind of {
+        :secs -> plus(d, 0, 0, count * size);
+        :days -> plus(d, 0, count * size, 0);
+        :months -> plus(d, count * size, 0, 0);
+        _: atom -> bad()
+    }
+}
+
+// count units u, and the words after them, the first of which may be "ago".
+fn relative(d: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }, count: int64, u: string, ws: List[string, mem(normal)]) -> { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 } {
+    case front(ws) == "ago" of {
+        true -> read(add_units(d, 0 - count, u), behind(ws));
+        false -> read(add_units(d, count, u), ws)
+    }
+}
+
+// A word that starts with a digit or a sign, and the words after it.
+fn numeric(d: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }, w: string, ws: List[string, mem(normal)]) -> { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 } {
+    n: int64 <- length_bytes(w);
+    minus: boolean <- at(w, 0) == 45;
+    start: int64 <- case minus or at(w, 0) == 43 of { true -> 1; false -> 0 };
+    stop: int64 <- digits_end(w, start);
+    count: int64 <- case stop - start <= 9 of { true -> number(w, start, stop); false -> 0 - 1 };
+    signed: int64 <- case minus of { true -> 0 - count; false -> count };
+    what: string <- case stop < n of { true -> slice(w, stop, n); false -> front(ws) };
+    case count >= 0 and is_unit(what) of {
+        true -> relative(d, signed, what, case stop < n of { true -> ws; false -> behind(ws) });
+        false -> case start == 1 of {
+            true -> read(add_zone(d, w), ws);
+            false -> case at(w, stop) == 58 of {
+                true -> read(clock(d, w, 0), ws);
+                false -> read(written_date(d, w, stop), ws)
+            }
+        }
+    }
+}
+
+// "yyyy-mm-dd", "yyyy/mm/dd" or "yyyymmdd", in w, whose first digits end at stop.
+fn written_date(d: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }, w: string, stop: int64) -> { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 } {
+    sep: int64 <- at(w, 4);
+    case stop == 8 of {
+        true -> after_date(with_date(d, number(w, 0, 4), number(w, 4, 6), number(w, 6, 8)), w, 8);
+        false -> case stop == 4 and (sep == 45 or sep == 47) and at(w, 7) == sep of {
+            true -> after_date(with_date(d, number(w, 0, 4), number(w, 5, 7), number(w, 8, 10)), w, 10);
+            false -> bad()
+        }
+    }
+}
+
+// "next" or "last" and a unit.
+fn one_unit(d: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }, count: int64, ws: List[string, mem(normal)]) -> { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 } {
+    relative(d, count, front(ws), behind(ws))
+}
+
+fn word(d: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }, w: string, ws: List[string, mem(normal)]) -> { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 } {
+    case w of {
+        "now" -> read(d, ws);
+        "today" -> read(d, ws);
+        "tomorrow" -> read(plus(d, 0, 1, 0), ws);
+        "yesterday" -> read(plus(d, 0, 0 - 1, 0), ws);
+        "next" -> one_unit(d, 1, ws);
+        "last" -> one_unit(d, 0 - 1, ws);
+        _: string -> case is_unit(w) of {
+            true -> relative(d, 1, w, ws);
+            false -> read(add_zone(d, w), ws)
+        }
+    }
+}
+
+fn read(d: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }, ws: List[string, mem(normal)]) -> { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 } {
+    case ws of {
+        []: List[string, mem(normal)] -> d;
+        [w: string, t: List[string, mem(normal)]] -> case d.ok of {
+            false -> d;
+            true -> {
+                c: int64 <- at(w, 0);
+                case is_digit(c) or c == 43 or c == 45 of {
+                    true -> numeric(d, w, t);
+                    false -> word(d, w, t)
+                }
+            }
+        }
+    }
+}
+
+// The time that -d's argument writes. An empty one is midnight, as in GNU touch.
+fn date(s: string) -> { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 } {
+    ws: List[string, mem(normal)] <- words(s, length_bytes(s), no_codes(), false, no_words());
+    first: string <- front(ws);
+    case first == "" of {
+        true -> with_time(nothing(), 0, 0);
+        false -> case at(first, 0) == 64 of {
+            true -> case front(behind(ws)) == "" of { true -> epoch(first); false -> bad() };
+            false -> read(nothing(), ws)
+        }
+    }
+}
+
+// ---- which time is meant --------------------------------------------------------------------
+
+// Whether the date or time of day is to be worked out on the local clock.
+fn local(d: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }) -> boolean {
+    not d.epoch and (d.dated or d.timed or d.months != 0 or d.days != 0)
+}
+
+// The date and time meant, before d.secs is added, when the local date and time is now: both
+// as seconds from 1970 on a clock without time zones.
+fn naive(d: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }, now: int64) -> int64 {
+    today: int64 <- floor_div(now, 86400);
+    c: { year: int64, month: int64, day: int64 } <- civil(today);
+    year: int64 <- case d.dated and d.year >= 0 of { true -> d.year; false -> c.year };
+    month: int64 <- case d.dated of { true -> d.month; false -> c.month };
+    day: int64 <- case d.dated of { true -> d.day; false -> c.day };
+    tod: int64 <- case d.timed of {
+        true -> d.tod;
+        false -> case d.dated of { true -> 0; false -> now - today * 86400 }
+    };
+    (days_to(year, month + d.months, 1) + day - 1 + d.days) * 86400 + tod
+}
+
+// Whether naive/2's date is in the calendar: -t may write February 29 of this year.
+fn exists(d: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }, now: int64) -> boolean {
+    case d.dated and d.year < 0 of {
+        true -> {
+            c: { year: int64, month: int64, day: int64 } <- civil(floor_div(now, 86400));
+            real_day(c.year, d.month, d.day)
+        };
+        false -> true
+    }
+}

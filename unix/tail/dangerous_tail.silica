@@ -1,0 +1,377 @@
+// tail: print the end of files, in Silica.
+//
+//   silica run unix/tail -- [-c [+]NUM] [-n [+]NUM] [-qvz] [file ...]
+//
+// It does what GNU tail does, but does not follow files (-f); see README.md.
+//
+// Silica has no built-in for reading a file, so the FFI worker of extension-io (ext/io,
+// installed with `silica install io`) does it. The printer actor below casts it one request at
+// a time and goes on when the answer comes back as an (:io_reply, raw) message:
+//
+//   :open    open the next file
+//   :header  write its name above it, if wanted
+//   :read    read a chunk (at most 64 KiB). tail_keep keeps the end of what has been read
+//   :out     at the end of the file, write what is kept, a block at a time
+//
+// With +NUM, the first lines or bytes are read and passed over instead; then
+//
+//   :rest    write what is left of the last chunk read
+//   :copy    copy the rest of the file to standard output
+//
+// Exit status: 0 when everything was printed, else 1.
+module dangerous_tail;
+
+use io;
+use dangerous_io;
+use tail_text;
+use tail_options;
+use tail_keep;
+
+// ---- output ---------------------------------------------------------------------------------
+
+fn say(s: string) -> atom {
+    sequence proc[device_io]
+        o: atom <- println(s)
+    produces
+        pure o
+    end
+}
+
+fn warn(s: string) -> atom {
+    sequence proc[device_io]
+        o: atom <- println_stderr(concat("tail: ", s))
+    produces
+        pure o
+    end
+}
+
+fn usage_error(message: string) -> int64 {
+    sequence proc[device_io]
+        _m: atom <- warn(message);
+        _t: atom <- println_stderr("Try 'tail --help' for more information.")
+    produces
+        pure 1
+    end
+}
+
+fn help() -> int64 {
+    _a: atom <- say("Usage: tail [OPTION]... [FILE]...");
+    _b: atom <- say("Print the last 10 lines of each FILE to standard output.");
+    _c: atom <- say("With more than one FILE, precede each with a header giving the file name.");
+    _d: atom <- say("");
+    _e: atom <- say("With no FILE, or when FILE is -, read standard input.");
+    _f: atom <- say("");
+    _g: atom <- say("  -c, --bytes=[+]NUM       output the last NUM bytes; or use -c +NUM to");
+    _h: atom <- say("                             output starting with byte NUM of each file");
+    _i: atom <- say("  -n, --lines=[+]NUM       output the last NUM lines, instead of the last 10;");
+    _j: atom <- say("                             or use -n +NUM to skip NUM-1 lines at the start");
+    _k: atom <- say("  -q, --quiet, --silent    never output headers giving file names");
+    _l: atom <- say("  -v, --verbose            always output headers giving file names");
+    _m: atom <- say("  -z, --zero-terminated    line delimiter is NUL, not newline");
+    _n: atom <- say("      --help        display this help and exit");
+    _o: atom <- say("      --version     output version information and exit");
+    _p: atom <- say("");
+    _q: atom <- say("NUM may have a multiplier suffix:");
+    _r: atom <- say("b 512, kB 1000, K 1024, MB 1000*1000, M 1024*1024,");
+    _s: atom <- say("GB 1000*1000*1000, G 1024*1024*1024, and so on for T, P, E, Z, Y, R, Q.");
+    _t: atom <- say("Binary prefixes can be used, too: KiB=K, MiB=M, and so on.");
+    _u: atom <- say("");
+    _v: atom <- say("This tail does not follow files: there is no -f.");
+    0
+}
+
+// ---- the printer ----------------------------------------------------------------------------
+//
+// Its state:
+//   o       the options           files   the files left, the one being read first
+//   named   whether to print headers      count   how many have been printed
+//   fd      the file's descriptor         phase   the request it waits for
+//   status  the exit status so far
+//   left    with +NUM, how many lines or bytes of this file are still to be passed over
+//   q       the end of what has been read of it (tail_keep)
+
+fn at_phase(st: { o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)], named: boolean, count: int64, fd: int64, phase: atom, status: int64, left: int64, q: { pieces: List[string, mem(normal)], held: int64, loose: int64, front: List[{ ref: actor_ref, n: int64 }, mem(normal)], back: List[{ ref: actor_ref, n: int64 }, mem(normal)], total: int64, spare: List[{ ref: actor_ref, n: int64 }, mem(normal)], partial: boolean } }, phase: atom) -> { o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)], named: boolean, count: int64, fd: int64, phase: atom, status: int64, left: int64, q: { pieces: List[string, mem(normal)], held: int64, loose: int64, front: List[{ ref: actor_ref, n: int64 }, mem(normal)], back: List[{ ref: actor_ref, n: int64 }, mem(normal)], total: int64, spare: List[{ ref: actor_ref, n: int64 }, mem(normal)], partial: boolean } } {
+    { o: st.o, files: st.files, named: st.named, count: st.count, fd: st.fd, phase: phase, status: st.status, left: st.left, q: st.q }
+}
+
+fn keeping(st: { o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)], named: boolean, count: int64, fd: int64, phase: atom, status: int64, left: int64, q: { pieces: List[string, mem(normal)], held: int64, loose: int64, front: List[{ ref: actor_ref, n: int64 }, mem(normal)], back: List[{ ref: actor_ref, n: int64 }, mem(normal)], total: int64, spare: List[{ ref: actor_ref, n: int64 }, mem(normal)], partial: boolean } }, phase: atom, left: int64, q: { pieces: List[string, mem(normal)], held: int64, loose: int64, front: List[{ ref: actor_ref, n: int64 }, mem(normal)], back: List[{ ref: actor_ref, n: int64 }, mem(normal)], total: int64, spare: List[{ ref: actor_ref, n: int64 }, mem(normal)], partial: boolean }) -> { o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)], named: boolean, count: int64, fd: int64, phase: atom, status: int64, left: int64, q: { pieces: List[string, mem(normal)], held: int64, loose: int64, front: List[{ ref: actor_ref, n: int64 }, mem(normal)], back: List[{ ref: actor_ref, n: int64 }, mem(normal)], total: int64, spare: List[{ ref: actor_ref, n: int64 }, mem(normal)], partial: boolean } } {
+    { o: st.o, files: st.files, named: st.named, count: st.count, fd: st.fd, phase: phase, status: st.status, left: left, q: q }
+}
+
+fn ask(op: atom, me: actor_ref, a: int64, b: int64, text: string) -> boolean {
+    io@request(op, me, 0, a, b, text)
+}
+
+fn write(st: { o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)], named: boolean, count: int64, fd: int64, phase: atom, status: int64, left: int64, q: { pieces: List[string, mem(normal)], held: int64, loose: int64, front: List[{ ref: actor_ref, n: int64 }, mem(normal)], back: List[{ ref: actor_ref, n: int64 }, mem(normal)], total: int64, spare: List[{ ref: actor_ref, n: int64 }, mem(normal)], partial: boolean } }, me: actor_ref, phase: atom, text: string) -> { o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)], named: boolean, count: int64, fd: int64, phase: atom, status: int64, left: int64, q: { pieces: List[string, mem(normal)], held: int64, loose: int64, front: List[{ ref: actor_ref, n: int64 }, mem(normal)], back: List[{ ref: actor_ref, n: int64 }, mem(normal)], total: int64, spare: List[{ ref: actor_ref, n: int64 }, mem(normal)], partial: boolean } } {
+    _: boolean <- ask(:write, me, 1, 0, text);
+    at_phase(st, phase)
+}
+
+fn finish(st: { o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)], named: boolean, count: int64, fd: int64, phase: atom, status: int64, left: int64, q: { pieces: List[string, mem(normal)], held: int64, loose: int64, front: List[{ ref: actor_ref, n: int64 }, mem(normal)], back: List[{ ref: actor_ref, n: int64 }, mem(normal)], total: int64, spare: List[{ ref: actor_ref, n: int64 }, mem(normal)], partial: boolean } }, status: int64) -> { o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)], named: boolean, count: int64, fd: int64, phase: atom, status: int64, left: int64, q: { pieces: List[string, mem(normal)], held: int64, loose: int64, front: List[{ ref: actor_ref, n: int64 }, mem(normal)], back: List[{ ref: actor_ref, n: int64 }, mem(normal)], total: int64, spare: List[{ ref: actor_ref, n: int64 }, mem(normal)], partial: boolean } } {
+    sequence proc[concurrency]
+        _: boolean <- cast_exit(status)
+    produces
+        pure at_phase(st, :done)
+    end
+}
+
+fn first(files: List[string, mem(normal)]) -> string {
+    case files of {
+        []: List[string, mem(normal)] -> "-";
+        [h: string, _t: List[string, mem(normal)]] -> h
+    }
+}
+
+fn rest(files: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case files of {
+        []: List[string, mem(normal)] -> files;
+        [_h: string, t: List[string, mem(normal)]] -> t
+    }
+}
+
+// Opens the first of files, or ends the program when there are none.
+fn open(st: { o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)], named: boolean, count: int64, fd: int64, phase: atom, status: int64, left: int64, q: { pieces: List[string, mem(normal)], held: int64, loose: int64, front: List[{ ref: actor_ref, n: int64 }, mem(normal)], back: List[{ ref: actor_ref, n: int64 }, mem(normal)], total: int64, spare: List[{ ref: actor_ref, n: int64 }, mem(normal)], partial: boolean } }, me: actor_ref, files: List[string, mem(normal)], status: int64) -> { o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)], named: boolean, count: int64, fd: int64, phase: atom, status: int64, left: int64, q: { pieces: List[string, mem(normal)], held: int64, loose: int64, front: List[{ ref: actor_ref, n: int64 }, mem(normal)], back: List[{ ref: actor_ref, n: int64 }, mem(normal)], total: int64, spare: List[{ ref: actor_ref, n: int64 }, mem(normal)], partial: boolean } } {
+    case files of {
+        []: List[string, mem(normal)] -> finish(st, status);
+        [h: string, _t: List[string, mem(normal)]] -> {
+            _: boolean <- case h == "-" of {
+                true -> ask(:stdin, me, 0, 0, "");
+                false -> ask(:open, me, 0, 0, h)
+            };
+            { o: st.o, files: files, named: st.named, count: st.count, fd: st.fd, phase: :open, status: status, left: st.o.count, q: tail_keep@emptied(st.q.spare) }
+        }
+    }
+}
+
+// Goes on to the next file after closing this one. The answer to :close is not waited for:
+// the next request's follows it, and step passes it over. Standard input stays open.
+fn next(st: { o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)], named: boolean, count: int64, fd: int64, phase: atom, status: int64, left: int64, q: { pieces: List[string, mem(normal)], held: int64, loose: int64, front: List[{ ref: actor_ref, n: int64 }, mem(normal)], back: List[{ ref: actor_ref, n: int64 }, mem(normal)], total: int64, spare: List[{ ref: actor_ref, n: int64 }, mem(normal)], partial: boolean } }, me: actor_ref, status: int64) -> { o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)], named: boolean, count: int64, fd: int64, phase: atom, status: int64, left: int64, q: { pieces: List[string, mem(normal)], held: int64, loose: int64, front: List[{ ref: actor_ref, n: int64 }, mem(normal)], back: List[{ ref: actor_ref, n: int64 }, mem(normal)], total: int64, spare: List[{ ref: actor_ref, n: int64 }, mem(normal)], partial: boolean } } {
+    _: boolean <- case first(st.files) == "-" of { true -> true; false -> ask(:close, me, st.fd, 0, "") };
+    open(st, me, rest(st.files), status)
+}
+
+// The name of the file being read, for people.
+fn title(st: { o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)], named: boolean, count: int64, fd: int64, phase: atom, status: int64, left: int64, q: { pieces: List[string, mem(normal)], held: int64, loose: int64, front: List[{ ref: actor_ref, n: int64 }, mem(normal)], back: List[{ ref: actor_ref, n: int64 }, mem(normal)], total: int64, spare: List[{ ref: actor_ref, n: int64 }, mem(normal)], partial: boolean } }) -> string {
+    case first(st.files) of { "-" -> "standard input"; name: string -> name }
+}
+
+fn complain(what: string, st: { o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)], named: boolean, count: int64, fd: int64, phase: atom, status: int64, left: int64, q: { pieces: List[string, mem(normal)], held: int64, loose: int64, front: List[{ ref: actor_ref, n: int64 }, mem(normal)], back: List[{ ref: actor_ref, n: int64 }, mem(normal)], total: int64, spare: List[{ ref: actor_ref, n: int64 }, mem(normal)], partial: boolean } }, why: string) -> int64 {
+    _: atom <- warn(concat(tail_text@join3(what, " '", title(st)), concat("'", why)));
+    1
+}
+
+fn read_failed(st: { o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)], named: boolean, count: int64, fd: int64, phase: atom, status: int64, left: int64, q: { pieces: List[string, mem(normal)], held: int64, loose: int64, front: List[{ ref: actor_ref, n: int64 }, mem(normal)], back: List[{ ref: actor_ref, n: int64 }, mem(normal)], total: int64, spare: List[{ ref: actor_ref, n: int64 }, mem(normal)], partial: boolean } }, me: actor_ref, why: string) -> { o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)], named: boolean, count: int64, fd: int64, phase: atom, status: int64, left: int64, q: { pieces: List[string, mem(normal)], held: int64, loose: int64, front: List[{ ref: actor_ref, n: int64 }, mem(normal)], back: List[{ ref: actor_ref, n: int64 }, mem(normal)], total: int64, spare: List[{ ref: actor_ref, n: int64 }, mem(normal)], partial: boolean } } {
+    next(st, me, complain("error reading", st, concat(": ", why)))
+}
+
+fn write_failed(st: { o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)], named: boolean, count: int64, fd: int64, phase: atom, status: int64, left: int64, q: { pieces: List[string, mem(normal)], held: int64, loose: int64, front: List[{ ref: actor_ref, n: int64 }, mem(normal)], back: List[{ ref: actor_ref, n: int64 }, mem(normal)], total: int64, spare: List[{ ref: actor_ref, n: int64 }, mem(normal)], partial: boolean } }, why: string) -> { o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)], named: boolean, count: int64, fd: int64, phase: atom, status: int64, left: int64, q: { pieces: List[string, mem(normal)], held: int64, loose: int64, front: List[{ ref: actor_ref, n: int64 }, mem(normal)], back: List[{ ref: actor_ref, n: int64 }, mem(normal)], total: int64, spare: List[{ ref: actor_ref, n: int64 }, mem(normal)], partial: boolean } } {
+    _: atom <- warn(concat("error writing 'standard output': ", why));
+    finish(st, 1)
+}
+
+fn read_more(st: { o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)], named: boolean, count: int64, fd: int64, phase: atom, status: int64, left: int64, q: { pieces: List[string, mem(normal)], held: int64, loose: int64, front: List[{ ref: actor_ref, n: int64 }, mem(normal)], back: List[{ ref: actor_ref, n: int64 }, mem(normal)], total: int64, spare: List[{ ref: actor_ref, n: int64 }, mem(normal)], partial: boolean } }, me: actor_ref) -> { o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)], named: boolean, count: int64, fd: int64, phase: atom, status: int64, left: int64, q: { pieces: List[string, mem(normal)], held: int64, loose: int64, front: List[{ ref: actor_ref, n: int64 }, mem(normal)], back: List[{ ref: actor_ref, n: int64 }, mem(normal)], total: int64, spare: List[{ ref: actor_ref, n: int64 }, mem(normal)], partial: boolean } } {
+    _: boolean <- ask(:read, me, st.fd, 65536, "");
+    at_phase(st, :read)
+}
+
+fn copy_rest(st: { o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)], named: boolean, count: int64, fd: int64, phase: atom, status: int64, left: int64, q: { pieces: List[string, mem(normal)], held: int64, loose: int64, front: List[{ ref: actor_ref, n: int64 }, mem(normal)], back: List[{ ref: actor_ref, n: int64 }, mem(normal)], total: int64, spare: List[{ ref: actor_ref, n: int64 }, mem(normal)], partial: boolean } }, me: actor_ref) -> { o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)], named: boolean, count: int64, fd: int64, phase: atom, status: int64, left: int64, q: { pieces: List[string, mem(normal)], held: int64, loose: int64, front: List[{ ref: actor_ref, n: int64 }, mem(normal)], back: List[{ ref: actor_ref, n: int64 }, mem(normal)], total: int64, spare: List[{ ref: actor_ref, n: int64 }, mem(normal)], partial: boolean } } {
+    _: boolean <- ask(:copy, me, st.fd, 1, "");
+    at_phase(st, :copy)
+}
+
+// The file is open and its header printed.
+fn begin(st: { o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)], named: boolean, count: int64, fd: int64, phase: atom, status: int64, left: int64, q: { pieces: List[string, mem(normal)], held: int64, loose: int64, front: List[{ ref: actor_ref, n: int64 }, mem(normal)], back: List[{ ref: actor_ref, n: int64 }, mem(normal)], total: int64, spare: List[{ ref: actor_ref, n: int64 }, mem(normal)], partial: boolean } }, me: actor_ref) -> { o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)], named: boolean, count: int64, fd: int64, phase: atom, status: int64, left: int64, q: { pieces: List[string, mem(normal)], held: int64, loose: int64, front: List[{ ref: actor_ref, n: int64 }, mem(normal)], back: List[{ ref: actor_ref, n: int64 }, mem(normal)], total: int64, spare: List[{ ref: actor_ref, n: int64 }, mem(normal)], partial: boolean } } {
+    case st.o.over and st.left == 0 of {
+        true -> copy_rest(st, me);
+        false -> read_more(st, me)
+    }
+}
+
+fn on_open(r: { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string }, st: { o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)], named: boolean, count: int64, fd: int64, phase: atom, status: int64, left: int64, q: { pieces: List[string, mem(normal)], held: int64, loose: int64, front: List[{ ref: actor_ref, n: int64 }, mem(normal)], back: List[{ ref: actor_ref, n: int64 }, mem(normal)], total: int64, spare: List[{ ref: actor_ref, n: int64 }, mem(normal)], partial: boolean } }, me: actor_ref) -> { o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)], named: boolean, count: int64, fd: int64, phase: atom, status: int64, left: int64, q: { pieces: List[string, mem(normal)], held: int64, loose: int64, front: List[{ ref: actor_ref, n: int64 }, mem(normal)], back: List[{ ref: actor_ref, n: int64 }, mem(normal)], total: int64, spare: List[{ ref: actor_ref, n: int64 }, mem(normal)], partial: boolean } } {
+    case r.ok of {
+        true -> {
+            now: { o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)], named: boolean, count: int64, fd: int64, phase: atom, status: int64, left: int64, q: { pieces: List[string, mem(normal)], held: int64, loose: int64, front: List[{ ref: actor_ref, n: int64 }, mem(normal)], back: List[{ ref: actor_ref, n: int64 }, mem(normal)], total: int64, spare: List[{ ref: actor_ref, n: int64 }, mem(normal)], partial: boolean } } <- { o: st.o, files: st.files, named: st.named, count: st.count + 1, fd: r.value, phase: st.phase, status: st.status, left: st.left, q: st.q };
+            case st.named of {
+                true -> write(now, me, :header, concat(tail_text@join3(case st.count of { 0 -> "==> "; _: int64 -> "\n==> " }, title(st), " <=="), "\n"));
+                false -> begin(now, me)
+            }
+        };
+        false -> open(st, me, rest(st.files), complain("cannot open", st, concat(" for reading: ", r.error_text)))
+    }
+}
+
+// Has the next block of what was kept written, or goes on to the next file.
+fn print_kept(st: { o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)], named: boolean, count: int64, fd: int64, phase: atom, status: int64, left: int64, q: { pieces: List[string, mem(normal)], held: int64, loose: int64, front: List[{ ref: actor_ref, n: int64 }, mem(normal)], back: List[{ ref: actor_ref, n: int64 }, mem(normal)], total: int64, spare: List[{ ref: actor_ref, n: int64 }, mem(normal)], partial: boolean } }, me: actor_ref) -> { o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)], named: boolean, count: int64, fd: int64, phase: atom, status: int64, left: int64, q: { pieces: List[string, mem(normal)], held: int64, loose: int64, front: List[{ ref: actor_ref, n: int64 }, mem(normal)], back: List[{ ref: actor_ref, n: int64 }, mem(normal)], total: int64, spare: List[{ ref: actor_ref, n: int64 }, mem(normal)], partial: boolean } } {
+    p: { some: boolean, rest: { pieces: List[string, mem(normal)], held: int64, loose: int64, front: List[{ ref: actor_ref, n: int64 }, mem(normal)], back: List[{ ref: actor_ref, n: int64 }, mem(normal)], total: int64, spare: List[{ ref: actor_ref, n: int64 }, mem(normal)], partial: boolean } } <- tail_keep@write_next(st.q, me);
+    case p.some of {
+        true -> keeping(st, :out, 0, p.rest);
+        false -> next(st, me, st.status)
+    }
+}
+
+// text is the next chunk of a file of which the start is passed over.
+fn pass_over(st: { o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)], named: boolean, count: int64, fd: int64, phase: atom, status: int64, left: int64, q: { pieces: List[string, mem(normal)], held: int64, loose: int64, front: List[{ ref: actor_ref, n: int64 }, mem(normal)], back: List[{ ref: actor_ref, n: int64 }, mem(normal)], total: int64, spare: List[{ ref: actor_ref, n: int64 }, mem(normal)], partial: boolean } }, me: actor_ref, text: string) -> { o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)], named: boolean, count: int64, fd: int64, phase: atom, status: int64, left: int64, q: { pieces: List[string, mem(normal)], held: int64, loose: int64, front: List[{ ref: actor_ref, n: int64 }, mem(normal)], back: List[{ ref: actor_ref, n: int64 }, mem(normal)], total: int64, spare: List[{ ref: actor_ref, n: int64 }, mem(normal)], partial: boolean } } {
+    n: int64 <- tail_keep@units(text, st.o);
+    case n < st.left of {
+        true -> read_more(keeping(st, :read, st.left - n, st.q), me);
+        false -> {
+            more: string <- tail_keep@after(text, st.left, st.o);
+            case more == "" of {
+                true -> copy_rest(st, me);
+                false -> write(st, me, :rest, more)
+            }
+        }
+    }
+}
+
+fn on_read(r: { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string }, st: { o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)], named: boolean, count: int64, fd: int64, phase: atom, status: int64, left: int64, q: { pieces: List[string, mem(normal)], held: int64, loose: int64, front: List[{ ref: actor_ref, n: int64 }, mem(normal)], back: List[{ ref: actor_ref, n: int64 }, mem(normal)], total: int64, spare: List[{ ref: actor_ref, n: int64 }, mem(normal)], partial: boolean } }, me: actor_ref) -> { o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)], named: boolean, count: int64, fd: int64, phase: atom, status: int64, left: int64, q: { pieces: List[string, mem(normal)], held: int64, loose: int64, front: List[{ ref: actor_ref, n: int64 }, mem(normal)], back: List[{ ref: actor_ref, n: int64 }, mem(normal)], total: int64, spare: List[{ ref: actor_ref, n: int64 }, mem(normal)], partial: boolean } } {
+    case r.ok of {
+        false -> read_failed(st, me, r.error_text);
+        true -> case r.value == 0 of {
+            true -> print_kept(keeping(st, :out, 0, tail_keep@ending(st.q, st.o)), me);
+            false -> case st.o.over of {
+                true -> pass_over(st, me, io@text(r.body));
+                false -> read_more(keeping(st, :read, 0, tail_keep@add(st.q, io@text(r.body), st.o)), me)
+            }
+        }
+    }
+}
+
+fn on_copy(r: { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string }, st: { o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)], named: boolean, count: int64, fd: int64, phase: atom, status: int64, left: int64, q: { pieces: List[string, mem(normal)], held: int64, loose: int64, front: List[{ ref: actor_ref, n: int64 }, mem(normal)], back: List[{ ref: actor_ref, n: int64 }, mem(normal)], total: int64, spare: List[{ ref: actor_ref, n: int64 }, mem(normal)], partial: boolean } }, me: actor_ref) -> { o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)], named: boolean, count: int64, fd: int64, phase: atom, status: int64, left: int64, q: { pieces: List[string, mem(normal)], held: int64, loose: int64, front: List[{ ref: actor_ref, n: int64 }, mem(normal)], back: List[{ ref: actor_ref, n: int64 }, mem(normal)], total: int64, spare: List[{ ref: actor_ref, n: int64 }, mem(normal)], partial: boolean } } {
+    case r.ok of {
+        true -> next(st, me, st.status);
+        false -> case r.value == 2 of {
+            true -> write_failed(st, r.error_text);
+            false -> read_failed(st, me, r.error_text)
+        }
+    }
+}
+
+fn on_write(r: { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string }, st: { o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)], named: boolean, count: int64, fd: int64, phase: atom, status: int64, left: int64, q: { pieces: List[string, mem(normal)], held: int64, loose: int64, front: List[{ ref: actor_ref, n: int64 }, mem(normal)], back: List[{ ref: actor_ref, n: int64 }, mem(normal)], total: int64, spare: List[{ ref: actor_ref, n: int64 }, mem(normal)], partial: boolean } }, me: actor_ref) -> { o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)], named: boolean, count: int64, fd: int64, phase: atom, status: int64, left: int64, q: { pieces: List[string, mem(normal)], held: int64, loose: int64, front: List[{ ref: actor_ref, n: int64 }, mem(normal)], back: List[{ ref: actor_ref, n: int64 }, mem(normal)], total: int64, spare: List[{ ref: actor_ref, n: int64 }, mem(normal)], partial: boolean } } {
+    case r.ok of {
+        false -> write_failed(st, r.error_text);
+        true -> case st.phase of {
+            :header -> begin(st, me);
+            :rest -> copy_rest(st, me);
+            _: atom -> print_kept(st, me)
+        }
+    }
+}
+
+// One answer from the worker.
+fn step(r: { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string }, st: { o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)], named: boolean, count: int64, fd: int64, phase: atom, status: int64, left: int64, q: { pieces: List[string, mem(normal)], held: int64, loose: int64, front: List[{ ref: actor_ref, n: int64 }, mem(normal)], back: List[{ ref: actor_ref, n: int64 }, mem(normal)], total: int64, spare: List[{ ref: actor_ref, n: int64 }, mem(normal)], partial: boolean } }, me: actor_ref) -> { o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)], named: boolean, count: int64, fd: int64, phase: atom, status: int64, left: int64, q: { pieces: List[string, mem(normal)], held: int64, loose: int64, front: List[{ ref: actor_ref, n: int64 }, mem(normal)], back: List[{ ref: actor_ref, n: int64 }, mem(normal)], total: int64, spare: List[{ ref: actor_ref, n: int64 }, mem(normal)], partial: boolean } } {
+    case r.op == :close of {
+        true -> st;
+        false -> case st.phase of {
+            :open -> on_open(r, st, me);
+            :read -> on_read(r, st, me);
+            :copy -> on_copy(r, st, me);
+            :done -> st;
+            _: atom -> on_write(r, st, me)
+        }
+    }
+}
+
+// The answer's bytes come from C, so they are external-danger-touched: they are re-created
+// here, in the handler that receives them, before anything reads them.
+fn printer(msg: (:io_reply, string) | (:start, int64), st: { o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)], named: boolean, count: int64, fd: int64, phase: atom, status: int64, left: int64, q: { pieces: List[string, mem(normal)], held: int64, loose: int64, front: List[{ ref: actor_ref, n: int64 }, mem(normal)], back: List[{ ref: actor_ref, n: int64 }, mem(normal)], total: int64, spare: List[{ ref: actor_ref, n: int64 }, mem(normal)], partial: boolean } }) -> (:no_reply, { o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)], named: boolean, count: int64, fd: int64, phase: atom, status: int64, left: int64, q: { pieces: List[string, mem(normal)], held: int64, loose: int64, front: List[{ ref: actor_ref, n: int64 }, mem(normal)], back: List[{ ref: actor_ref, n: int64 }, mem(normal)], total: int64, spare: List[{ ref: actor_ref, n: int64 }, mem(normal)], partial: boolean } }) {
+    case msg of {
+        (:start, _n: int64) -> {
+            sequence proc[concurrency]
+                me: actor_ref <- self();
+                after: { o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)], named: boolean, count: int64, fd: int64, phase: atom, status: int64, left: int64, q: { pieces: List[string, mem(normal)], held: int64, loose: int64, front: List[{ ref: actor_ref, n: int64 }, mem(normal)], back: List[{ ref: actor_ref, n: int64 }, mem(normal)], total: int64, spare: List[{ ref: actor_ref, n: int64 }, mem(normal)], partial: boolean } } <- open(st, me, st.files, 0)
+            produces
+                pure (:no_reply, after)
+            end
+        };
+        (:io_reply, raw: string) -> {
+            sequence proc[transport, concurrency]
+                me: actor_ref <- self();
+                rc: (:ok, string) | (:rejected, atom) <- recreate(raw, { max_bytes: 1049600 });
+                after: { o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)], named: boolean, count: int64, fd: int64, phase: atom, status: int64, left: int64, q: { pieces: List[string, mem(normal)], held: int64, loose: int64, front: List[{ ref: actor_ref, n: int64 }, mem(normal)], back: List[{ ref: actor_ref, n: int64 }, mem(normal)], total: int64, spare: List[{ ref: actor_ref, n: int64 }, mem(normal)], partial: boolean } } <- case rc of {
+                    (:ok, text: string) -> step(io@decode(text), st, me);
+                    (:rejected, _why: atom) -> step(io@decode(""), st, me)
+                }
+            produces
+                pure (:no_reply, after)
+            end
+        }
+    }
+}
+
+// ---- main -----------------------------------------------------------------------------------
+
+// If an actor fails, its report goes to standard error and the program ends with status 1.
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[device_io, concurrency]
+        _w: atom <- println_stderr(report);
+        _e: boolean <- cast_exit(1)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+fn files_or_stdin(files: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case files of {
+        []: List[string, mem(normal)] -> tail_text@push("-", files);
+        [_h: string, _t: List[string, mem(normal)]] -> files
+    }
+}
+
+fn with_headers(o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)]) -> boolean {
+    case o.headers of {
+        0 -> case rest(files) of { []: List[string, mem(normal)] -> false; [_h: string, _t: List[string, mem(normal)]] -> true };
+        1 -> false;
+        _: int64 -> true
+    }
+}
+
+// Starts the worker and the printer; the printer ends the program.
+fn start(o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)]) -> boolean {
+    sequence proc[concurrency]
+        rep: actor_ref <- spawn(0, reporter, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _r: atom <- register_failure_reporter(rep);
+        _w: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_io@worker, :dangerous_io_worker, stack_policy(0, :keep_high_water), state_policy(:keep_state_area));
+        me: actor_ref <- spawn({ o: o, files: files, named: with_headers(o, files), count: 0, fd: 0, phase: :open, status: 0, left: 0, q: tail_keep@nothing() }, printer, stack_policy(0, :keep_high_water), state_policy(:keep_state_area));
+        _s: boolean <- cast(me, (:start, 0) impl ActorMessage {})
+    produces
+        pure true
+    end
+}
+
+// Whether there is anything to do. The last 0 lines of a file need no look at it.
+fn worth_it(p: { opts: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)], act: atom, bad: string }) -> boolean {
+    p.act == :run and (p.opts.over or p.opts.count > 0)
+}
+
+// Waiting in wait_for_exit is safe here though it reads standard input, which is tail's data:
+// using dangerous_io has moved that to another descriptor (its SPEC.md, 1.5).
+fn main() -> int64 {
+    sequence proc[device_io, concurrency]
+        args: List[string, mem(normal)] <- program_args();
+        p: { opts: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }, files: List[string, mem(normal)], act: atom, bad: string } <- tail_options@parse(args);
+        started: boolean <- case worth_it(p) of { true -> start(p.opts, files_or_stdin(p.files)); false -> false };
+        code: int64 <- case started of {
+            true -> wait_for_exit();
+            false -> case p.act of {
+                :run -> 0;
+                :help -> help();
+                :version -> {
+                    _: atom <- say("tail (silica-examples) 1.0");
+                    0
+                };
+                :wrong -> {
+                    _: atom <- warn(p.bad);
+                    1
+                };
+                _: atom -> usage_error(p.bad)
+            }
+        }
+    produces
+        pure code
+    end
+}

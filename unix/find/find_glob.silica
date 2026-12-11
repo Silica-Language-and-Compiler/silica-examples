@@ -1,0 +1,211 @@
+// find_glob: the patterns of -name, -path and their -i forms, as POSIX fnmatch without flags
+// reads them: "*" and "?" fit a "/" and a leading "." like any other character. Pure.
+//
+// A pattern fits the whole of a string. A byte that is not well-formed UTF-8 is a character of
+// its own.
+module find_glob;
+
+use find_text;
+
+export fits/3;
+
+// The length of the character at i, at least 1.
+fn width(s: string, i: int64) -> int64 {
+    n: int64 <- find_text@char_len(s, i, length_bytes(s));
+    case n of { 0 -> 1; _: int64 -> n }
+}
+
+// The character at i. A malformed byte gets a number no character has.
+fn char_of(s: string, i: int64) -> int64 {
+    n: int64 <- find_text@char_len(s, i, length_bytes(s));
+    case n of {
+        0 -> 2000000 + find_text@at(s, i);
+        _: int64 -> find_text@char_at(s, i, n)
+    }
+}
+
+// The byte at i, or -1 at the end.
+fn peek_at(s: string, i: int64) -> int64 {
+    case i < length_bytes(s) of { true -> find_text@at(s, i); false -> 0 - 1 }
+}
+
+fn same(a: int64, b: int64, fold: boolean) -> boolean {
+    a == b or (fold and find_text@other_case(a) == b)
+}
+
+fn between(c: int64, lo: int64, hi: int64) -> boolean {
+    c >= lo and c <= hi
+}
+
+fn within(c: int64, lo: int64, hi: int64, fold: boolean) -> boolean {
+    between(c, lo, hi) or (fold and between(find_text@other_case(c), lo, hi))
+}
+
+// ---- bracket expressions --------------------------------------------------------------------
+
+fn is_alpha(c: int64) -> boolean {
+    between(c, 65, 90) or between(c, 97, 122) or between(c, 192, 1999999)
+}
+
+fn is_digit(c: int64) -> boolean {
+    between(c, 48, 57)
+}
+
+fn is_upper(c: int64) -> boolean {
+    find_text@other_case(c) > c
+}
+
+fn is_lower(c: int64) -> boolean {
+    find_text@other_case(c) < c
+}
+
+fn in_class(name: string, c: int64, fold: boolean) -> boolean {
+    case name of {
+        "alpha" -> is_alpha(c);
+        "digit" -> is_digit(c);
+        "alnum" -> is_alpha(c) or is_digit(c);
+        "upper" -> is_upper(c) or (fold and is_lower(c));
+        "lower" -> is_lower(c) or (fold and is_upper(c));
+        "space" -> c == 32 or between(c, 9, 13);
+        "blank" -> c == 32 or c == 9;
+        "punct" -> between(c, 33, 126) and not is_alpha(c) and not is_digit(c);
+        "print" -> between(c, 32, 126) or between(c, 160, 1999999);
+        "graph" -> between(c, 33, 126) or between(c, 161, 1999999);
+        "cntrl" -> c < 32 or between(c, 127, 159);
+        "xdigit" -> is_digit(c) or between(c, 65, 70) or between(c, 97, 102);
+        _: string -> false
+    }
+}
+
+// Where byte c followed by "]" is, from i on, or -1.
+fn close_of(p: string, i: int64, c: int64) -> int64 {
+    case i + 1 < length_bytes(p) of {
+        false -> 0 - 1;
+        true -> case find_text@at(p, i) == c and find_text@at(p, i + 1) == 93 of {
+            true -> i;
+            false -> close_of(p, i + 1, c)
+        }
+    }
+}
+
+// The one character an element at i stands for ("x", "\x", "[.x.]" or "[=x=]"), and the index
+// after it: -1 when the pattern ends first.
+fn element(p: string, i: int64) -> { c: int64, next: int64 } {
+    b: int64 <- peek_at(p, i);
+    d: int64 <- peek_at(p, i + 1);
+    case b < 0 or (b == 92 and d < 0) of {
+        true -> { c: 0, next: 0 - 1 };
+        false -> case b == 91 and (d == 46 or d == 61) of {
+            true -> {
+                e: int64 <- case i + 2 < length_bytes(p) of { true -> close_of(p, i + 3, d); false -> 0 - 1 };
+                case e < 0 of {
+                    true -> { c: 0, next: 0 - 1 };
+                    false -> { c: char_of(p, i + 2), next: e + 2 }
+                }
+            };
+            false -> {
+                k: int64 <- case b of { 92 -> i + 1; _: int64 -> i };
+                { c: char_of(p, k), next: k + width(p, k) }
+            }
+        }
+    }
+}
+
+// Whether c is one of the elements from i on (or hit already), and the index after the "]": -1
+// when there is none.
+fn elements(p: string, i: int64, c: int64, fold: boolean, first: boolean, hit: boolean) -> { next: int64, hit: boolean } {
+    b: int64 <- peek_at(p, i);
+    case b < 0 of {
+        true -> { next: 0 - 1, hit: false };
+        false -> case b == 93 and not first of {
+            true -> { next: i + 1, hit: hit };
+            false -> {
+                e: int64 <- case b == 91 and peek_at(p, i + 1) == 58 of { true -> close_of(p, i + 2, 58); false -> 0 - 1 };
+                case e < 0 of {
+                    false -> elements(p, e + 2, c, fold, false, hit or in_class(find_text@slice(p, i + 2, e), c, fold));
+                    true -> range(p, i, c, fold, hit)
+                }
+            }
+        }
+    }
+}
+
+fn range(p: string, i: int64, c: int64, fold: boolean, hit: boolean) -> { next: int64, hit: boolean } {
+    lo: { c: int64, next: int64 } <- element(p, i);
+    case lo.next < 0 of {
+        true -> { next: 0 - 1, hit: false };
+        false -> {
+            after: int64 <- peek_at(p, lo.next + 1);
+            case peek_at(p, lo.next) == 45 and after >= 0 and after != 93 of {
+                false -> elements(p, lo.next, c, fold, false, hit or within(c, lo.c, lo.c, fold));
+                true -> {
+                    hi: { c: int64, next: int64 } <- element(p, lo.next + 1);
+                    case hi.next < 0 of {
+                        true -> { next: 0 - 1, hit: false };
+                        false -> elements(p, hi.next, c, fold, false, hit or within(c, lo.c, hi.c, fold))
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- patterns -------------------------------------------------------------------------------
+
+// Whether the pattern's element at i, which is not "*", fits character c, and the index after it.
+fn one(p: string, i: int64, c: int64, fold: boolean) -> { next: int64, hit: boolean } {
+    b: int64 <- find_text@at(p, i);
+    case b of {
+        63 -> { next: i + 1, hit: true };
+        91 -> {
+            d: int64 <- peek_at(p, i + 1);
+            negate: boolean <- d == 33 or d == 94;
+            start: int64 <- case negate of { true -> i + 2; false -> i + 1 };
+            r: { next: int64, hit: boolean } <- elements(p, start, c, fold, true, false);
+            case r.next < 0 of {
+                true -> { next: i + 1, hit: c == 91 };
+                false -> { next: r.next, hit: r.hit != negate }
+            }
+        };
+        92 -> case i + 1 < length_bytes(p) of {
+            true -> { next: i + 1 + width(p, i + 1), hit: same(char_of(p, i + 1), c, fold) };
+            false -> { next: i + 1, hit: false }
+        };
+        _: int64 -> { next: i + width(p, i), hit: same(char_of(p, i), c, fold) }
+    }
+}
+
+// Whether the pattern from i on fits the string from j on. When it does not, the last "*" takes
+// one character more: si is the index after that "*" (-1 when there is none), and sj where what
+// comes after it was tried last.
+fn run(p: string, i: int64, s: string, j: int64, si: int64, sj: int64, fold: boolean) -> boolean {
+    ends: boolean <- i >= length_bytes(p);
+    star: boolean <- case ends of { true -> false; false -> find_text@at(p, i) == 42 };
+    case star of {
+        true -> run(p, i + 1, s, j, i + 1, j, fold);
+        false -> case j >= length_bytes(s) of {
+            true -> ends;
+            false -> {
+                r: { next: int64, hit: boolean } <- case ends of {
+                    true -> { next: i, hit: false };
+                    false -> one(p, i, char_of(s, j), fold)
+                };
+                case r.hit of {
+                    true -> run(p, r.next, s, j + width(s, j), si, sj, fold);
+                    false -> case si < 0 of {
+                        true -> false;
+                        false -> {
+                            k: int64 <- sj + width(s, sj);
+                            run(p, si, s, k, si, k, fold)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Whether the pattern fits the string. fold ignores case.
+fn fits(p: string, s: string, fold: boolean) -> boolean {
+    run(p, 0, s, 0, 0 - 1, 0, fold)
+}

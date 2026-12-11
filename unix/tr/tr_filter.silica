@@ -1,0 +1,159 @@
+// tr_filter: what tr does to the bytes, a chunk at a time, with the tables of tr_table. Pure.
+//
+// Translating goes through a chunk from its end, because a list grows at its front: the list of
+// bytes is then in the right order for bytes_of, with no need to reverse it.
+module tr_filter;
+
+export apply/4;
+
+fn at(s: string, i: int64) -> int64 {
+    sequence proc[transport]
+        b: int64 <- byte_at(s, i)
+    produces
+        pure b
+    end
+}
+
+fn none() -> List[int64, mem(normal)] {
+    sequence proc[mem(normal)]
+        xs: List[int64, mem(normal)] <- empty[int64, mem(normal)]()
+    produces
+        pure xs
+    end
+}
+
+fn push(b: int64, xs: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
+    sequence proc[mem(normal)]
+        more: List[int64, mem(normal)] <- prepend[int64, mem(normal)](b, xs)
+    produces
+        pure more
+    end
+}
+
+fn text_of(xs: List[int64, mem(normal)]) -> string {
+    sequence proc[mem(normal), transport]
+        s: string <- bytes_of(xs)
+    produces
+        pure s
+    end
+}
+
+// Only translates.
+fn mapped(s: string, i: int64, map: string, out: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
+    case i < 0 of {
+        true -> out;
+        false -> mapped(s, i - 1, map, push(at(map, at(s, i)), out))
+    }
+}
+
+// ---- deleting and squeezing -----------------------------------------------------------------
+//
+// What stays is taken in slices, as long as they can be, which are joined at the end.
+
+fn no_pieces() -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        xs: List[string, mem(normal)] <- empty[string, mem(normal)]()
+    produces
+        pure xs
+    end
+}
+
+// out with the bytes of s from start up to i.
+fn with_slice(s: string, start: int64, i: int64, out: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case i > start of {
+        false -> out;
+        true -> {
+            sequence proc[mem(normal), transport]
+                piece: string <- byte_slice(s, start, i);
+                more: List[string, mem(normal)] <- prepend[string, mem(normal)](piece, out)
+            produces
+                pure more
+            end
+        }
+    }
+}
+
+fn joined(pieces: List[string, mem(normal)], acc: List[string, mem(normal)]) -> string {
+    case pieces of {
+        []: List[string, mem(normal)] -> {
+            sequence proc[mem(normal), transport]
+                out: string <- join_bytes(acc)
+            produces
+                pure out
+            end
+        };
+        [h: string, t: List[string, mem(normal)]] -> {
+            sequence proc[mem(normal)]
+                more: List[string, mem(normal)] <- prepend[string, mem(normal)](h, acc)
+            produces
+                pure joined(t, more)
+            end
+        }
+    }
+}
+
+// The index of the first byte from i that is (want 1) or is not (want 0) in the table, or n.
+fn find(s: string, i: int64, n: int64, table: string, want: int64) -> int64 {
+    case i >= n of {
+        true -> i;
+        false -> case at(table, at(s, i)) == want of { true -> i; false -> find(s, i + 1, n, table, want) }
+    }
+}
+
+fn kept(s: string, i: int64, n: int64, drop: string, out: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case i >= n of {
+        true -> out;
+        false -> {
+            stop: int64 <- find(s, i, n, drop, 1);
+            kept(s, find(s, stop, n, drop, 0), n, drop, with_slice(s, i, stop, out))
+        }
+    }
+}
+
+// The index of the first byte from i that only repeats the one before, last before i, or n.
+fn find_repeat(s: string, i: int64, n: int64, squeeze: string, last: int64) -> int64 {
+    case i >= n of {
+        true -> i;
+        false -> {
+            b: int64 <- at(s, i);
+            case b == last and at(squeeze, b) == 1 of { true -> i; false -> find_repeat(s, i + 1, n, squeeze, b) }
+        }
+    }
+}
+
+// The index of the first byte from i that is not b, or n.
+fn find_other(s: string, i: int64, n: int64, b: int64) -> int64 {
+    case i >= n of {
+        true -> i;
+        false -> case at(s, i) == b of { true -> find_other(s, i + 1, n, b); false -> i }
+    }
+}
+
+fn squeezed(s: string, i: int64, n: int64, squeeze: string, last: int64, out: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case i >= n of {
+        true -> out;
+        false -> {
+            stop: int64 <- find_repeat(s, i, n, squeeze, last);
+            more: List[string, mem(normal)] <- with_slice(s, i, stop, out);
+            case stop >= n of {
+                true -> more;
+                false -> {
+                    b: int64 <- at(s, stop);
+                    squeezed(s, find_other(s, stop + 1, n, b), n, squeeze, b, more)
+                }
+            }
+        }
+    }
+}
+
+// ---- a chunk --------------------------------------------------------------------------------
+
+// The chunk s as it comes out, and the last byte so far, which was last before it (-1: none).
+fn apply(s: string, acts: { translate: boolean, delete: boolean, squeeze: boolean }, t: { map: string, drop: string, squeeze: string, bad: string }, last: int64) -> { text: string, last: int64 } {
+    a: string <- case acts.translate of { true -> text_of(mapped(s, length_bytes(s) - 1, t.map, none())); false -> s };
+    b: string <- case acts.delete of { true -> joined(kept(a, 0, length_bytes(a), t.drop, no_pieces()), no_pieces()); false -> a };
+    case acts.squeeze and length_bytes(b) > 0 of {
+        false -> { text: b, last: last };
+        true -> { text: joined(squeezed(b, 0, length_bytes(b), t.squeeze, last, no_pieces()), no_pieces()), last: at(b, length_bytes(b) - 1) }
+    }
+}

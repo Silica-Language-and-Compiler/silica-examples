@@ -1,0 +1,291 @@
+// tr: translate, squeeze or delete bytes, in Silica.
+//
+//   silica run unix/tr -- [-cCdst] set1 [set2]
+//
+// It does what GNU tr does, option for option; see README.md.
+//
+// main turns the command line into three tables of 256 bytes (tr_table). Silica has no built-in
+// for reading standard input as bytes, so the FFI worker of extension-io (ext/io, installed
+// with `silica install io`) does it. The filter actor below casts it one request at a time and
+// goes on when the answer comes back as an (:io_reply, raw) message:
+//
+//   :stdin   which descriptor is standard input?
+//   :read    read a chunk (at most 64 KiB), which tr_filter@apply changes,
+//   :write   and write it, then read the next
+//
+// Exit status: 0 when everything was written, else 1.
+module dangerous_tr;
+
+use io;
+use dangerous_io;
+use tr_options;
+use tr_sets;
+use tr_table;
+use tr_filter;
+
+// ---- output ---------------------------------------------------------------------------------
+
+fn say(s: string) -> atom {
+    sequence proc[device_io]
+        o: atom <- println(s)
+    produces
+        pure o
+    end
+}
+
+fn complain(s: string) -> atom {
+    sequence proc[device_io]
+        o: atom <- println_stderr(s)
+    produces
+        pure o
+    end
+}
+
+fn warn(s: string) -> atom {
+    complain(concat("tr: ", s))
+}
+
+fn usage_error(message: string) -> int64 {
+    _m: atom <- warn(message);
+    _t: atom <- complain("Try 'tr --help' for more information.");
+    1
+}
+
+fn help() -> int64 {
+    _a: atom <- say("Usage: tr [OPTION]... STRING1 [STRING2]");
+    _b: atom <- say("Translate, squeeze, and/or delete characters from standard input,");
+    _c: atom <- say("writing to standard output.  STRING1 and STRING2 specify arrays of");
+    _d: atom <- say("characters ARRAY1 and ARRAY2 that control the action.");
+    _e: atom <- say("");
+    _f: atom <- say("  -c, -C, --complement    use the complement of ARRAY1");
+    _g: atom <- say("  -d, --delete            delete characters in ARRAY1, do not translate");
+    _h: atom <- say("  -s, --squeeze-repeats   replace each sequence of a repeated character");
+    _i: atom <- say("                            that is listed in the last specified ARRAY,");
+    _j: atom <- say("                            with a single occurrence of that character");
+    _k: atom <- say("  -t, --truncate-set1     first truncate ARRAY1 to length of ARRAY2");
+    _l: atom <- say("      --help        display this help and exit");
+    _m: atom <- say("      --version     output version information and exit");
+    _n: atom <- say("");
+    _o: atom <- say("ARRAYs are specified as strings of characters.  Most represent themselves.");
+    _p: atom <- say("Interpreted sequences are:");
+    _q: atom <- say("");
+    sets_help()
+}
+
+fn sets_help() -> int64 {
+    _a: atom <- say("  \\NNN            character with octal value NNN (1 to 3 octal digits)");
+    _b: atom <- say("  \\\\              backslash");
+    _c: atom <- say("  \\a \\b \\f \\n     audible BEL, backspace, form feed, new line");
+    _d: atom <- say("  \\r \\t \\v        return, horizontal tab, vertical tab");
+    _e: atom <- say("  CHAR1-CHAR2     all characters from CHAR1 to CHAR2 in ascending order");
+    _f: atom <- say("  [CHAR*]         in ARRAY2, copies of CHAR until length of ARRAY1");
+    _g: atom <- say("  [CHAR*REPEAT]   REPEAT copies of CHAR, REPEAT octal if starting with 0");
+    _h: atom <- say("  [:CLASS:]       alnum, alpha, blank, cntrl, digit, graph, lower, print,");
+    _i: atom <- say("                    punct, space, upper or xdigit");
+    _j: atom <- say("  [=CHAR=]        all characters which are equivalent to CHAR");
+    _k: atom <- say("");
+    _l: atom <- say("Translation occurs if -d is not given and both STRING1 and STRING2 appear.");
+    _m: atom <- say("-t is only significant when translating.  ARRAY2 is extended to length of");
+    _n: atom <- say("ARRAY1 by repeating its last character as necessary.  Excess characters");
+    _o: atom <- say("of ARRAY2 are ignored.  Character classes expand in unspecified order;");
+    _p: atom <- say("while translating, [:lower:] and [:upper:] may be used in pairs to");
+    _q: atom <- say("specify case conversion.  Squeezing occurs after translation or deletion.");
+    0
+}
+
+// ---- the filter -----------------------------------------------------------------------------
+//
+// Its state:
+//   t       the tables             acts    what to do with them
+//   fd      standard input         last    the last byte before this chunk, or -1
+
+fn ask(op: atom, me: actor_ref, a: int64, b: int64, text: string) -> boolean {
+    io@request(op, me, 0, a, b, text)
+}
+
+fn finish(status: int64) -> boolean {
+    sequence proc[concurrency]
+        done: boolean <- cast_exit(status)
+    produces
+        pure done
+    end
+}
+
+fn failed(what: string, why: string) -> boolean {
+    _: atom <- warn(concat(what, why));
+    finish(1)
+}
+
+fn read_more(st: { t: { map: string, drop: string, squeeze: string, bad: string }, acts: { translate: boolean, delete: boolean, squeeze: boolean }, fd: int64, last: int64 }, me: actor_ref) -> { t: { map: string, drop: string, squeeze: string, bad: string }, acts: { translate: boolean, delete: boolean, squeeze: boolean }, fd: int64, last: int64 } {
+    _: boolean <- ask(:read, me, st.fd, 65536, "");
+    st
+}
+
+fn on_read(r: { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string }, st: { t: { map: string, drop: string, squeeze: string, bad: string }, acts: { translate: boolean, delete: boolean, squeeze: boolean }, fd: int64, last: int64 }, me: actor_ref) -> { t: { map: string, drop: string, squeeze: string, bad: string }, acts: { translate: boolean, delete: boolean, squeeze: boolean }, fd: int64, last: int64 } {
+    case r.value == 0 of {
+        true -> {
+            _: boolean <- finish(0);
+            st
+        };
+        false -> {
+            f: { text: string, last: int64 } <- tr_filter@apply(io@text(r.body), st.acts, st.t, st.last);
+            moved: { t: { map: string, drop: string, squeeze: string, bad: string }, acts: { translate: boolean, delete: boolean, squeeze: boolean }, fd: int64, last: int64 } <- { t: st.t, acts: st.acts, fd: st.fd, last: f.last };
+            case f.text == "" of {
+                true -> read_more(moved, me);
+                false -> {
+                    _: boolean <- ask(:write, me, 1, 0, f.text);
+                    moved
+                }
+            }
+        }
+    }
+}
+
+// One answer from the worker.
+fn step(r: { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string }, st: { t: { map: string, drop: string, squeeze: string, bad: string }, acts: { translate: boolean, delete: boolean, squeeze: boolean }, fd: int64, last: int64 }, me: actor_ref) -> { t: { map: string, drop: string, squeeze: string, bad: string }, acts: { translate: boolean, delete: boolean, squeeze: boolean }, fd: int64, last: int64 } {
+    case r.ok of {
+        false -> {
+            _: boolean <- failed(case r.op == :write of { true -> "write error: "; false -> "read error: " }, r.error_text);
+            st
+        };
+        true -> case r.op of {
+            :stdin -> read_more({ t: st.t, acts: st.acts, fd: r.value, last: st.last }, me);
+            :read -> on_read(r, st, me);
+            _: atom -> read_more(st, me)
+        }
+    }
+}
+
+// The answer's bytes come from C, so they are external-danger-touched: they are re-created
+// here, in the handler that receives them, before anything reads them.
+fn filter(msg: (:io_reply, string) | (:start, int64), st: { t: { map: string, drop: string, squeeze: string, bad: string }, acts: { translate: boolean, delete: boolean, squeeze: boolean }, fd: int64, last: int64 }) -> (:no_reply, { t: { map: string, drop: string, squeeze: string, bad: string }, acts: { translate: boolean, delete: boolean, squeeze: boolean }, fd: int64, last: int64 }) {
+    case msg of {
+        (:start, _n: int64) -> {
+            sequence proc[concurrency]
+                me: actor_ref <- self();
+                _: boolean <- ask(:stdin, me, 0, 0, "")
+            produces
+                pure (:no_reply, st)
+            end
+        };
+        (:io_reply, raw: string) -> {
+            sequence proc[transport, concurrency]
+                me: actor_ref <- self();
+                rc: (:ok, string) | (:rejected, atom) <- recreate(raw, { max_bytes: 1049600 });
+                after: { t: { map: string, drop: string, squeeze: string, bad: string }, acts: { translate: boolean, delete: boolean, squeeze: boolean }, fd: int64, last: int64 } <- case rc of {
+                    (:ok, text: string) -> step(io@decode(text), st, me);
+                    (:rejected, _why: atom) -> step(io@decode(""), st, me)
+                }
+            produces
+                pure (:no_reply, after)
+            end
+        }
+    }
+}
+
+// ---- main -----------------------------------------------------------------------------------
+
+// If an actor fails, its report goes to standard error and the program ends with status 1.
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[device_io, concurrency]
+        _w: atom <- println_stderr(report);
+        _e: boolean <- cast_exit(1)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// Starts the worker and the filter; the filter ends the program.
+fn start(t: { map: string, drop: string, squeeze: string, bad: string }, acts: { translate: boolean, delete: boolean, squeeze: boolean }) -> boolean {
+    sequence proc[concurrency]
+        rep: actor_ref <- spawn(0, reporter, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _r: atom <- register_failure_reporter(rep);
+        _w: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_io@worker, :dangerous_io_worker, stack_policy(0, :keep_high_water), state_policy(:keep_state_area));
+        me: actor_ref <- spawn({ t: t, acts: acts, fd: 0, last: 0 - 1 }, filter, stack_policy(0, :keep_high_water), state_policy(:keep_state_area));
+        _s: boolean <- cast(me, (:start, 0) impl ActorMessage {})
+    produces
+        pure true
+    end
+}
+
+fn nth(xs: List[string, mem(normal)], n: int64) -> string {
+    case xs of {
+        []: List[string, mem(normal)] -> "";
+        [h: string, t: List[string, mem(normal)]] -> case n == 0 of { true -> h; false -> nth(t, n - 1) }
+    }
+}
+
+fn two(xs: List[string, mem(normal)]) -> boolean {
+    case xs of {
+        []: List[string, mem(normal)] -> false;
+        [_h: string, t: List[string, mem(normal)]] -> case t of {
+            []: List[string, mem(normal)] -> false;
+            [_i: string, _t: List[string, mem(normal)]] -> true
+        }
+    }
+}
+
+fn warn_lines(lines: string) -> atom {
+    case lines == "" of { true -> :ok; false -> complain(lines) }
+}
+
+// Whether it has started; if not, it has said why.
+fn run(p: { opts: { complement: boolean, delete: boolean, squeeze: boolean, truncate: boolean }, sets: List[string, mem(normal)], act: atom, bad: string }) -> boolean {
+    a: { elems: List[{ kind: atom, set: string, n: int64 }, mem(normal)], bad: string, warn: string } <- tr_sets@parse(nth(p.sets, 0));
+    _wa: atom <- warn_lines(a.warn);
+    case a.bad == "" of {
+        false -> {
+            _: atom <- warn(a.bad);
+            false
+        };
+        true -> {
+            b: { elems: List[{ kind: atom, set: string, n: int64 }, mem(normal)], bad: string, warn: string } <- tr_sets@parse(nth(p.sets, 1));
+            _wb: atom <- warn_lines(b.warn);
+            case b.bad == "" of {
+                false -> {
+                    _: atom <- warn(b.bad);
+                    false
+                };
+                true -> {
+                    both: boolean <- two(p.sets);
+                    t: { map: string, drop: string, squeeze: string, bad: string } <- tr_table@make({ complement: p.opts.complement, delete: p.opts.delete, squeeze: p.opts.squeeze, truncate: p.opts.truncate, both: both }, a.elems, b.elems);
+                    case t.bad == "" of {
+                        true -> start(t, { translate: both and not p.opts.delete, delete: p.opts.delete, squeeze: p.opts.squeeze });
+                        false -> {
+                            _: atom <- warn(t.bad);
+                            false
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Waiting in wait_for_exit is safe here though it reads standard input, which is tr's data:
+// using dangerous_io has moved that to another descriptor (its SPEC.md, 1.5).
+fn main() -> int64 {
+    sequence proc[device_io, concurrency]
+        args: List[string, mem(normal)] <- program_args();
+        p: { opts: { complement: boolean, delete: boolean, squeeze: boolean, truncate: boolean }, sets: List[string, mem(normal)], act: atom, bad: string } <- tr_options@parse(args);
+        started: boolean <- case p.act == :run of { true -> run(p); false -> false };
+        code: int64 <- case started of {
+            true -> wait_for_exit();
+            false -> case p.act of {
+                :run -> 1;
+                :help -> help();
+                :version -> {
+                    _: atom <- say("tr (silica-examples) 1.0");
+                    0
+                };
+                _: atom -> usage_error(p.bad)
+            }
+        }
+    produces
+        pure code
+    end
+}

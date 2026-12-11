@@ -1,0 +1,564 @@
+// wc: count the lines, words and bytes of files, in Silica.
+//
+//   silica run unix/wc -- [-clLmw] [--files0-from=F] [--total=WHEN] [file ...]
+//
+// It does what GNU wc does, option for option; see README.md.
+//
+// Silica has no built-in for reading a file, so two FFI workers do it: that of extension-io
+// (ext/io) reads and writes, and that of extension-path (ext/path) looks up the sizes of files.
+// The counter actor below casts them one request at a time and goes on when the answer comes
+// back as an (:io_reply, raw) or (:path_reply, raw) message:
+//
+//   :names   with --files0-from, open that file
+//   :list    and read the names in it
+//   :size    look up the size of each file, which decides how wide the columns are
+//   :open    open the next file
+//   :read    read a chunk (at most 64 KiB), which wc_count@add counts, until there is no more
+//   :write   write its line, then go on to the next file
+//   :last    write the line of the totals
+//
+// Exit status: 0 when everything was counted, else 1.
+module dangerous_wc;
+
+use io;
+use dangerous_io;
+use path_fs;
+use dangerous_path_fs;
+use wc_options;
+use wc_count;
+
+// ---- messages -------------------------------------------------------------------------------
+
+fn say(s: string) -> atom {
+    sequence proc[device_io]
+        o: atom <- println(s)
+    produces
+        pure o
+    end
+}
+
+fn warn(s: string) -> atom {
+    sequence proc[device_io]
+        o: atom <- println_stderr(concat("wc: ", s))
+    produces
+        pure o
+    end
+}
+
+fn usage_error(message: string) -> int64 {
+    sequence proc[device_io]
+        _m: atom <- warn(message);
+        _t: atom <- println_stderr("Try 'wc --help' for more information.")
+    produces
+        pure 1
+    end
+}
+
+fn help() -> int64 {
+    _a: atom <- say("Usage: wc [OPTION]... [FILE]...\n  or:  wc [OPTION]... --files0-from=F");
+    _b: atom <- say("Print newline, word, and byte counts for each FILE, and a total line if\nmore than one FILE is specified.  A word is a nonempty sequence of non white\nspace delimited by white space characters or by start or end of input.\n");
+    _c: atom <- say("With no FILE, or when FILE is -, read standard input.\n");
+    _d: atom <- say("The options below may be used to select which counts are printed, always in\nthe following order: newline, word, character, byte, maximum line length.");
+    _e: atom <- say("  -c, --bytes            print the byte counts\n  -m, --chars            print the character counts\n  -l, --lines            print the newline counts");
+    _f: atom <- say("      --files0-from=F    read input from the files specified by\n                           NUL-terminated names in file F;\n                           If F is - then read names from standard input");
+    _g: atom <- say("  -L, --max-line-length  print the maximum display width\n  -w, --words            print the word counts");
+    _h: atom <- say("      --total=WHEN       when to print a line with total counts;\n                           WHEN can be: auto, always, only, never");
+    _i: atom <- say("      --help        display this help and exit\n      --version     output version information and exit");
+    0
+}
+
+// ---- text -----------------------------------------------------------------------------------
+
+fn at(s: string, i: int64) -> int64 {
+    sequence proc[transport]
+        b: int64 <- byte_at(s, i)
+    produces
+        pure b
+    end
+}
+
+fn slice(s: string, start: int64, stop: int64) -> string {
+    sequence proc[mem(normal), transport]
+        out: string <- byte_slice(s, start, stop)
+    produces
+        pure out
+    end
+}
+
+fn no_strings() -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        xs: List[string, mem(normal)] <- empty[string, mem(normal)]()
+    produces
+        pure xs
+    end
+}
+
+fn push(s: string, xs: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        more: List[string, mem(normal)] <- prepend[string, mem(normal)](s, xs)
+    produces
+        pure more
+    end
+}
+
+fn reversed(xs: List[string, mem(normal)], acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case xs of {
+        []: List[string, mem(normal)] -> acc;
+        [h: string, t: List[string, mem(normal)]] -> reversed(t, push(h, acc))
+    }
+}
+
+// The names in s, each ended by a NUL byte (the last may lack it). start is where one starts.
+fn split(s: string, start: int64, i: int64, names: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case i >= length_bytes(s) of {
+        true -> case i > start of {
+            true -> reversed(push(slice(s, start, i), names), no_strings());
+            false -> reversed(names, no_strings())
+        };
+        false -> case at(s, i) == 0 of {
+            true -> split(s, i + 1, i + 1, push(slice(s, start, i), names));
+            false -> split(s, start, i + 1, names)
+        }
+    }
+}
+
+fn digits(n: int64) -> int64 {
+    case n < 10 of { true -> 1; false -> 1 + digits(n / 10) }
+}
+
+fn number(n: int64) -> string {
+    d: string <- slice("0123456789", n % 10, n % 10 + 1);
+    case n < 10 of { true -> d; false -> concat(number(n / 10), d) }
+}
+
+fn padded(s: string, width: int64) -> string {
+    case length_bytes(s) >= width of { true -> s; false -> padded(concat(" ", s), width) }
+}
+
+// line with the count n, when it is wanted, after it.
+fn column(line: string, wanted: boolean, n: int64, width: int64) -> string {
+    case wanted of {
+        false -> line;
+        true -> concat(case line == "" of { true -> ""; false -> concat(line, " ") }, padded(number(n), width))
+    }
+}
+
+// The line of the counts c, with name at its end unless that is "".
+fn counts_line(o: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, c: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, width: int64, name: string) -> string {
+    l1: string <- column("", o.lines, c.lines, width);
+    l2: string <- column(l1, o.words, c.words, width);
+    l3: string <- column(l2, o.chars, c.chars, width);
+    l4: string <- column(l3, o.octets, c.octets, width);
+    l5: string <- column(l4, o.longest, c.longest, width);
+    case name == "" of {
+        true -> concat(l5, "\n");
+        false -> concat(concat(concat(l5, " "), name), "\n")
+    }
+}
+
+// ---- counts ---------------------------------------------------------------------------------
+
+fn no_counts() -> { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 } {
+    { lines: 0, words: 0, chars: 0, octets: 0, longest: 0 }
+}
+
+fn plus(a: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, b: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }) -> { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 } {
+    { lines: a.lines + b.lines, words: a.words + b.words, chars: a.chars + b.chars, octets: a.octets + b.octets, longest: case a.longest > b.longest of { true -> a.longest; false -> b.longest } }
+}
+
+fn one(wanted: boolean) -> int64 {
+    case wanted of { true -> 1; false -> 0 }
+}
+
+// How many counts a line has.
+fn columns(o: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }) -> int64 {
+    one(o.lines) + one(o.words) + one(o.chars) + one(o.octets) + one(o.longest)
+}
+
+// ---- the counter ----------------------------------------------------------------------------
+//
+// Its state:
+//   o       the options          files   the files left, the one being counted first
+//   bare    no file was named: count standard input, and print no name
+//   number  how many files it has come to
+//   width   of a column          fd      the descriptor being read
+//   phase   the request it waits for
+//   status  the exit status so far
+//   sum     the totals           now     the counts of this file
+//   place   where the counting is (wc_count)
+//   sizes   the files whose size is still to look up, the total so far, and the least width
+//   text    what has been read of the file that --files0-from names
+
+fn ask(op: atom, me: actor_ref, a: int64, b: int64, text: string) -> boolean {
+    io@request(op, me, 0, a, b, text)
+}
+
+fn finish(st: { o: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)], bare: boolean, number: int64, width: int64, fd: int64, phase: atom, status: int64, sum: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, now: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, place: { inword: int64, column: int64, carry: string }, sizes: { todo: List[string, mem(normal)], total: int64, least: int64 }, text: string }, status: int64) -> { o: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)], bare: boolean, number: int64, width: int64, fd: int64, phase: atom, status: int64, sum: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, now: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, place: { inword: int64, column: int64, carry: string }, sizes: { todo: List[string, mem(normal)], total: int64, least: int64 }, text: string } {
+    sequence proc[concurrency]
+        _: boolean <- cast_exit(status)
+    produces
+        pure { o: st.o, files: st.files, bare: st.bare, number: st.number, width: st.width, fd: st.fd, phase: :done, status: status, sum: st.sum, now: st.now, place: st.place, sizes: st.sizes, text: st.text }
+    end
+}
+
+fn fatal(st: { o: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)], bare: boolean, number: int64, width: int64, fd: int64, phase: atom, status: int64, sum: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, now: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, place: { inword: int64, column: int64, carry: string }, sizes: { todo: List[string, mem(normal)], total: int64, least: int64 }, text: string }, why: string) -> { o: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)], bare: boolean, number: int64, width: int64, fd: int64, phase: atom, status: int64, sum: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, now: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, place: { inword: int64, column: int64, carry: string }, sizes: { todo: List[string, mem(normal)], total: int64, least: int64 }, text: string } {
+    _: atom <- warn(why);
+    finish(st, 1)
+}
+
+fn first(files: List[string, mem(normal)]) -> string {
+    case files of {
+        []: List[string, mem(normal)] -> "";
+        [h: string, _t: List[string, mem(normal)]] -> h
+    }
+}
+
+fn rest(files: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case files of {
+        []: List[string, mem(normal)] -> files;
+        [_h: string, t: List[string, mem(normal)]] -> t
+    }
+}
+
+fn count(files: List[string, mem(normal)], n: int64) -> int64 {
+    case files of {
+        []: List[string, mem(normal)] -> n;
+        [_h: string, t: List[string, mem(normal)]] -> count(t, n + 1)
+    }
+}
+
+// ---- which files ----
+
+fn begin(st: { o: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)], bare: boolean, number: int64, width: int64, fd: int64, phase: atom, status: int64, sum: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, now: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, place: { inword: int64, column: int64, carry: string }, sizes: { todo: List[string, mem(normal)], total: int64, least: int64 }, text: string }, me: actor_ref) -> { o: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)], bare: boolean, number: int64, width: int64, fd: int64, phase: atom, status: int64, sum: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, now: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, place: { inword: int64, column: int64, carry: string }, sizes: { todo: List[string, mem(normal)], total: int64, least: int64 }, text: string } {
+    case st.o.given of {
+        false -> plan(st, me);
+        true -> {
+            _: boolean <- case st.o.names == "-" of {
+                true -> ask(:stdin, me, 0, 0, "");
+                false -> ask(:open, me, 0, 0, st.o.names)
+            };
+            { o: st.o, files: st.files, bare: st.bare, number: st.number, width: st.width, fd: st.fd, phase: :names, status: st.status, sum: st.sum, now: st.now, place: st.place, sizes: st.sizes, text: st.text }
+        }
+    }
+}
+
+// The width of the columns depends on the sizes of the files, when there is something to line up.
+// GNU wc looks up no sizes when it does not know all the names in advance, as from a pipe.
+fn plan(st: { o: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)], bare: boolean, number: int64, width: int64, fd: int64, phase: atom, status: int64, sum: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, now: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, place: { inword: int64, column: int64, carry: string }, sizes: { todo: List[string, mem(normal)], total: int64, least: int64 }, text: string }, me: actor_ref) -> { o: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)], bare: boolean, number: int64, width: int64, fd: int64, phase: atom, status: int64, sum: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, now: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, place: { inword: int64, column: int64, carry: string }, sizes: { todo: List[string, mem(normal)], total: int64, least: int64 }, text: string } {
+    alone: boolean <- count(st.files, 0) == 1 and columns(st.o) == 1;
+    case st.o.total == :only or alone or st.sizes.least < 0 of {
+        true -> next({ o: st.o, files: st.files, bare: st.bare, number: st.number, width: 1, fd: st.fd, phase: st.phase, status: st.status, sum: st.sum, now: st.now, place: st.place, sizes: st.sizes, text: st.text }, me);
+        false -> size(st, me, st.files, 0, 1)
+    }
+}
+
+fn size(st: { o: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)], bare: boolean, number: int64, width: int64, fd: int64, phase: atom, status: int64, sum: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, now: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, place: { inword: int64, column: int64, carry: string }, sizes: { todo: List[string, mem(normal)], total: int64, least: int64 }, text: string }, me: actor_ref, todo: List[string, mem(normal)], total: int64, least: int64) -> { o: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)], bare: boolean, number: int64, width: int64, fd: int64, phase: atom, status: int64, sum: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, now: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, place: { inword: int64, column: int64, carry: string }, sizes: { todo: List[string, mem(normal)], total: int64, least: int64 }, text: string } {
+    case todo of {
+        []: List[string, mem(normal)] -> next({ o: st.o, files: st.files, bare: st.bare, number: st.number, width: case digits(total) < least of { true -> least; false -> digits(total) }, fd: st.fd, phase: st.phase, status: st.status, sum: st.sum, now: st.now, place: st.place, sizes: st.sizes, text: st.text }, me);
+        [h: string, _t: List[string, mem(normal)]] -> {
+            _: boolean <- case h == "-" or io@is_stdin_name(h) of {
+                true -> ask(:stdin, me, 0, 0, "");
+                false -> path_fs@request(:stat_follow, me, 0, h)
+            };
+            { o: st.o, files: st.files, bare: st.bare, number: st.number, width: st.width, fd: st.fd, phase: :size, status: st.status, sum: st.sum, now: st.now, place: st.place, sizes: { todo: todo, total: total, least: least }, text: st.text }
+        }
+    }
+}
+
+// The size of the first of the files to look up, if ok.
+fn on_size(st: { o: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)], bare: boolean, number: int64, width: int64, fd: int64, phase: atom, status: int64, sum: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, now: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, place: { inword: int64, column: int64, carry: string }, sizes: { todo: List[string, mem(normal)], total: int64, least: int64 }, text: string }, me: actor_ref, ok: boolean, kind: atom, octets: int64) -> { o: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)], bare: boolean, number: int64, width: int64, fd: int64, phase: atom, status: int64, sum: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, now: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, place: { inword: int64, column: int64, carry: string }, sizes: { todo: List[string, mem(normal)], total: int64, least: int64 }, text: string } {
+    todo: List[string, mem(normal)] <- rest(st.sizes.todo);
+    case ok of {
+        false -> size(st, me, todo, st.sizes.total, st.sizes.least);
+        true -> case kind == :file of {
+            true -> size(st, me, todo, st.sizes.total + octets, st.sizes.least);
+            false -> size(st, me, todo, st.sizes.total, 7)
+        }
+    }
+}
+
+fn on_names(r: { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string }, st: { o: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)], bare: boolean, number: int64, width: int64, fd: int64, phase: atom, status: int64, sum: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, now: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, place: { inword: int64, column: int64, carry: string }, sizes: { todo: List[string, mem(normal)], total: int64, least: int64 }, text: string }, me: actor_ref) -> { o: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)], bare: boolean, number: int64, width: int64, fd: int64, phase: atom, status: int64, sum: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, now: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, place: { inword: int64, column: int64, carry: string }, sizes: { todo: List[string, mem(normal)], total: int64, least: int64 }, text: string } {
+    case r.ok of {
+        false -> fatal(st, concat(concat(concat("cannot open '", st.o.names), "' for reading: "), r.error_text));
+        true -> {
+            _: boolean <- ask(:read, me, r.value, 65536, "");
+            least: int64 <- case io@description(r.body).kind == :file of { true -> 1; false -> 0 - 1 };
+            { o: st.o, files: st.files, bare: st.bare, number: st.number, width: st.width, fd: r.value, phase: :list, status: st.status, sum: st.sum, now: st.now, place: st.place, sizes: { todo: st.sizes.todo, total: 0, least: least }, text: st.text }
+        }
+    }
+}
+
+fn on_list(r: { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string }, st: { o: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)], bare: boolean, number: int64, width: int64, fd: int64, phase: atom, status: int64, sum: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, now: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, place: { inword: int64, column: int64, carry: string }, sizes: { todo: List[string, mem(normal)], total: int64, least: int64 }, text: string }, me: actor_ref) -> { o: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)], bare: boolean, number: int64, width: int64, fd: int64, phase: atom, status: int64, sum: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, now: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, place: { inword: int64, column: int64, carry: string }, sizes: { todo: List[string, mem(normal)], total: int64, least: int64 }, text: string } {
+    case r.ok of {
+        false -> {
+            _: atom <- warn(concat(concat(st.o.names, ": read error: "), r.error_text));
+            plan({ o: st.o, files: split(st.text, 0, 0, no_strings()), bare: st.bare, number: st.number, width: st.width, fd: st.fd, phase: st.phase, status: 1, sum: st.sum, now: st.now, place: st.place, sizes: st.sizes, text: "" }, me)
+        };
+        true -> case r.value == 0 of {
+            true -> plan({ o: st.o, files: split(st.text, 0, 0, no_strings()), bare: st.bare, number: st.number, width: st.width, fd: st.fd, phase: st.phase, status: st.status, sum: st.sum, now: st.now, place: st.place, sizes: st.sizes, text: "" }, me);
+            false -> {
+                _: boolean <- ask(:read, me, st.fd, 65536, "");
+                { o: st.o, files: st.files, bare: st.bare, number: st.number, width: st.width, fd: st.fd, phase: st.phase, status: st.status, sum: st.sum, now: st.now, place: st.place, sizes: st.sizes, text: concat(st.text, io@text(r.body)) }
+            }
+        }
+    }
+}
+
+// ---- one file after the other ----
+
+// Goes on to the first of the files left, or ends when there are none.
+fn next(st: { o: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)], bare: boolean, number: int64, width: int64, fd: int64, phase: atom, status: int64, sum: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, now: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, place: { inword: int64, column: int64, carry: string }, sizes: { todo: List[string, mem(normal)], total: int64, least: int64 }, text: string }, me: actor_ref) -> { o: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)], bare: boolean, number: int64, width: int64, fd: int64, phase: atom, status: int64, sum: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, now: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, place: { inword: int64, column: int64, carry: string }, sizes: { todo: List[string, mem(normal)], total: int64, least: int64 }, text: string } {
+    case st.files of {
+        []: List[string, mem(normal)] -> totals(st, me);
+        [h: string, _t: List[string, mem(normal)]] -> {
+            n: int64 <- st.number + 1;
+            case h == "" of {
+                true -> skip(st, me, case st.o.given of {
+                    true -> concat(concat(concat(st.o.names, ":"), number(n)), ": invalid zero-length file name");
+                    false -> "invalid zero-length file name"
+                });
+                false -> case h == "-" and st.o.given and st.o.names == "-" of {
+                    true -> skip(st, me, "when reading file names from standard input, no file name of '-' allowed");
+                    false -> {
+                        _: boolean <- case h == "-" of {
+                            true -> ask(:stdin, me, 0, 0, "");
+                            false -> ask(:open, me, 0, 0, h)
+                        };
+                        { o: st.o, files: st.files, bare: st.bare, number: n, width: st.width, fd: st.fd, phase: :open, status: st.status, sum: st.sum, now: no_counts(), place: { inword: 0, column: 0, carry: "" }, sizes: st.sizes, text: st.text }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Passes over a file that cannot be one.
+fn skip(st: { o: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)], bare: boolean, number: int64, width: int64, fd: int64, phase: atom, status: int64, sum: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, now: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, place: { inword: int64, column: int64, carry: string }, sizes: { todo: List[string, mem(normal)], total: int64, least: int64 }, text: string }, me: actor_ref, why: string) -> { o: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)], bare: boolean, number: int64, width: int64, fd: int64, phase: atom, status: int64, sum: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, now: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, place: { inword: int64, column: int64, carry: string }, sizes: { todo: List[string, mem(normal)], total: int64, least: int64 }, text: string } {
+    _: atom <- warn(why);
+    next({ o: st.o, files: rest(st.files), bare: st.bare, number: st.number + 1, width: st.width, fd: st.fd, phase: st.phase, status: 1, sum: st.sum, now: st.now, place: st.place, sizes: st.sizes, text: st.text }, me)
+}
+
+// Something is wrong with this file: says so.
+fn complain(st: { o: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)], bare: boolean, number: int64, width: int64, fd: int64, phase: atom, status: int64, sum: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, now: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, place: { inword: int64, column: int64, carry: string }, sizes: { todo: List[string, mem(normal)], total: int64, least: int64 }, text: string }, why: string) -> atom {
+    warn(concat(concat(case st.bare of { true -> "'standard input'"; false -> first(st.files) }, ": "), why))
+}
+
+fn read_more(st: { o: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)], bare: boolean, number: int64, width: int64, fd: int64, phase: atom, status: int64, sum: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, now: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, place: { inword: int64, column: int64, carry: string }, sizes: { todo: List[string, mem(normal)], total: int64, least: int64 }, text: string }, me: actor_ref) -> { o: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)], bare: boolean, number: int64, width: int64, fd: int64, phase: atom, status: int64, sum: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, now: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, place: { inword: int64, column: int64, carry: string }, sizes: { todo: List[string, mem(normal)], total: int64, least: int64 }, text: string } {
+    _: boolean <- ask(:read, me, st.fd, 65536, "");
+    { o: st.o, files: st.files, bare: st.bare, number: st.number, width: st.width, fd: st.fd, phase: :read, status: st.status, sum: st.sum, now: st.now, place: st.place, sizes: st.sizes, text: st.text }
+}
+
+// -c alone takes the size of a file for its bytes. A small size that is a round number may be
+// made up (by the system, for files in /proc and /sys), so that file is read.
+fn size_will_do(o: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, size: int64) -> boolean {
+    o.octets and columns(o) == 1 and size > 0 and (size % 4096 > 0 or size > 1048576)
+}
+
+fn on_open(r: { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string }, st: { o: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)], bare: boolean, number: int64, width: int64, fd: int64, phase: atom, status: int64, sum: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, now: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, place: { inword: int64, column: int64, carry: string }, sizes: { todo: List[string, mem(normal)], total: int64, least: int64 }, text: string }, me: actor_ref) -> { o: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)], bare: boolean, number: int64, width: int64, fd: int64, phase: atom, status: int64, sum: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, now: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, place: { inword: int64, column: int64, carry: string }, sizes: { todo: List[string, mem(normal)], total: int64, least: int64 }, text: string } {
+    case r.ok of {
+        false -> {
+            _: atom <- complain(st, r.error_text);
+            next({ o: st.o, files: rest(st.files), bare: st.bare, number: st.number, width: st.width, fd: st.fd, phase: st.phase, status: 1, sum: st.sum, now: st.now, place: st.place, sizes: st.sizes, text: st.text }, me)
+        };
+        true -> {
+            d: { kind: atom, dev: int64, inode: int64, size: int64, position: int64, append: boolean, terminal: boolean } <- io@description(r.body);
+            opened: { o: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)], bare: boolean, number: int64, width: int64, fd: int64, phase: atom, status: int64, sum: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, now: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, place: { inword: int64, column: int64, carry: string }, sizes: { todo: List[string, mem(normal)], total: int64, least: int64 }, text: string } <- { o: st.o, files: st.files, bare: st.bare, number: st.number, width: st.width, fd: r.value, phase: st.phase, status: st.status, sum: st.sum, now: st.now, place: st.place, sizes: st.sizes, text: st.text };
+            case d.kind == :file and size_will_do(st.o, d.size) of {
+                false -> read_more(opened, me);
+                true -> {
+                    left: int64 <- case d.size > d.position of { true -> d.size - d.position; false -> 0 };
+                    report({ o: opened.o, files: opened.files, bare: opened.bare, number: opened.number, width: opened.width, fd: opened.fd, phase: opened.phase, status: opened.status, sum: opened.sum, now: { lines: 0, words: 0, chars: 0, octets: left, longest: 0 }, place: opened.place, sizes: opened.sizes, text: opened.text }, me)
+                }
+            }
+        }
+    }
+}
+
+fn on_read(r: { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string }, st: { o: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)], bare: boolean, number: int64, width: int64, fd: int64, phase: atom, status: int64, sum: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, now: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, place: { inword: int64, column: int64, carry: string }, sizes: { todo: List[string, mem(normal)], total: int64, least: int64 }, text: string }, me: actor_ref) -> { o: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)], bare: boolean, number: int64, width: int64, fd: int64, phase: atom, status: int64, sum: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, now: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, place: { inword: int64, column: int64, carry: string }, sizes: { todo: List[string, mem(normal)], total: int64, least: int64 }, text: string } {
+    case r.ok and r.value > 0 of {
+        true -> {
+            c: { now: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, place: { inword: int64, column: int64, carry: string } } <- wc_count@add(io@text(r.body), st.o, st.now, st.place, false);
+            read_more({ o: st.o, files: st.files, bare: st.bare, number: st.number, width: st.width, fd: st.fd, phase: st.phase, status: st.status, sum: st.sum, now: c.now, place: c.place, sizes: st.sizes, text: st.text }, me)
+        };
+        false -> {
+            c: { now: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, place: { inword: int64, column: int64, carry: string } } <- wc_count@add("", st.o, st.now, st.place, true);
+            status: int64 <- case r.ok of {
+                true -> st.status;
+                false -> {
+                    _: atom <- complain(st, r.error_text);
+                    1
+                }
+            };
+            report({ o: st.o, files: st.files, bare: st.bare, number: st.number, width: st.width, fd: st.fd, phase: st.phase, status: status, sum: st.sum, now: c.now, place: st.place, sizes: st.sizes, text: st.text }, me)
+        }
+    }
+}
+
+// This file is counted. The answer to :close is not waited for: the next request's follows it,
+// and step passes it over. Standard input stays open.
+fn report(st: { o: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)], bare: boolean, number: int64, width: int64, fd: int64, phase: atom, status: int64, sum: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, now: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, place: { inword: int64, column: int64, carry: string }, sizes: { todo: List[string, mem(normal)], total: int64, least: int64 }, text: string }, me: actor_ref) -> { o: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)], bare: boolean, number: int64, width: int64, fd: int64, phase: atom, status: int64, sum: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, now: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, place: { inword: int64, column: int64, carry: string }, sizes: { todo: List[string, mem(normal)], total: int64, least: int64 }, text: string } {
+    name: string <- first(st.files);
+    _c: boolean <- case name == "-" of { true -> true; false -> ask(:close, me, st.fd, 0, "") };
+    after: { o: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)], bare: boolean, number: int64, width: int64, fd: int64, phase: atom, status: int64, sum: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, now: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, place: { inword: int64, column: int64, carry: string }, sizes: { todo: List[string, mem(normal)], total: int64, least: int64 }, text: string } <- { o: st.o, files: rest(st.files), bare: st.bare, number: st.number, width: st.width, fd: st.fd, phase: :write, status: st.status, sum: plus(st.sum, st.now), now: st.now, place: st.place, sizes: st.sizes, text: st.text };
+    case st.o.total == :only of {
+        true -> next(after, me);
+        false -> {
+            _w: boolean <- ask(:write, me, 1, 0, counts_line(st.o, st.now, st.width, case st.bare of { true -> ""; false -> name }));
+            after
+        }
+    }
+}
+
+fn totals(st: { o: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)], bare: boolean, number: int64, width: int64, fd: int64, phase: atom, status: int64, sum: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, now: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, place: { inword: int64, column: int64, carry: string }, sizes: { todo: List[string, mem(normal)], total: int64, least: int64 }, text: string }, me: actor_ref) -> { o: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)], bare: boolean, number: int64, width: int64, fd: int64, phase: atom, status: int64, sum: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, now: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, place: { inword: int64, column: int64, carry: string }, sizes: { todo: List[string, mem(normal)], total: int64, least: int64 }, text: string } {
+    wanted: boolean <- case st.o.total of {
+        :auto -> st.number > 1;
+        :never -> false;
+        _: atom -> true
+    };
+    case wanted of {
+        false -> finish(st, st.status);
+        true -> {
+            _: boolean <- ask(:write, me, 1, 0, counts_line(st.o, st.sum, st.width, case st.o.total == :only of { true -> ""; false -> "total" }));
+            { o: st.o, files: st.files, bare: st.bare, number: st.number, width: st.width, fd: st.fd, phase: :last, status: st.status, sum: st.sum, now: st.now, place: st.place, sizes: st.sizes, text: st.text }
+        }
+    }
+}
+
+fn on_write(r: { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string }, st: { o: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)], bare: boolean, number: int64, width: int64, fd: int64, phase: atom, status: int64, sum: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, now: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, place: { inword: int64, column: int64, carry: string }, sizes: { todo: List[string, mem(normal)], total: int64, least: int64 }, text: string }, me: actor_ref) -> { o: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)], bare: boolean, number: int64, width: int64, fd: int64, phase: atom, status: int64, sum: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, now: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, place: { inword: int64, column: int64, carry: string }, sizes: { todo: List[string, mem(normal)], total: int64, least: int64 }, text: string } {
+    case r.ok of {
+        false -> fatal(st, concat("write error: ", r.error_text));
+        true -> case st.phase == :last of {
+            true -> finish(st, st.status);
+            false -> next(st, me)
+        }
+    }
+}
+
+// One answer from the io worker.
+fn step(r: { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string }, st: { o: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)], bare: boolean, number: int64, width: int64, fd: int64, phase: atom, status: int64, sum: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, now: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, place: { inword: int64, column: int64, carry: string }, sizes: { todo: List[string, mem(normal)], total: int64, least: int64 }, text: string }, me: actor_ref) -> { o: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)], bare: boolean, number: int64, width: int64, fd: int64, phase: atom, status: int64, sum: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, now: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, place: { inword: int64, column: int64, carry: string }, sizes: { todo: List[string, mem(normal)], total: int64, least: int64 }, text: string } {
+    case r.op == :close of {
+        true -> st;
+        false -> case st.phase of {
+            :names -> on_names(r, st, me);
+            :list -> on_list(r, st, me);
+            :size -> {
+                d: { kind: atom, dev: int64, inode: int64, size: int64, position: int64, append: boolean, terminal: boolean } <- io@description(r.body);
+                on_size(st, me, r.ok, d.kind, d.size)
+            };
+            :open -> on_open(r, st, me);
+            :read -> on_read(r, st, me);
+            :write -> on_write(r, st, me);
+            :last -> on_write(r, st, me);
+            _: atom -> st
+        }
+    }
+}
+
+// One answer from the path worker: the size of a file.
+fn looked_up(text: string, st: { o: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)], bare: boolean, number: int64, width: int64, fd: int64, phase: atom, status: int64, sum: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, now: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, place: { inword: int64, column: int64, carry: string }, sizes: { todo: List[string, mem(normal)], total: int64, least: int64 }, text: string }, me: actor_ref) -> { o: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)], bare: boolean, number: int64, width: int64, fd: int64, phase: atom, status: int64, sum: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, now: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, place: { inword: int64, column: int64, carry: string }, sizes: { todo: List[string, mem(normal)], total: int64, least: int64 }, text: string } {
+    r: { id: int64, op: atom, ok: boolean, error_code: int64, error_text: string, value: int64, body: string } <- path_fs@decode(text);
+    case r.ok of {
+        false -> on_size(st, me, false, :unknown, 0);
+        true -> {
+            d: { name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, dev: int64, ino: int64, identity: string, rdev: int64, modified_ns: int64, accessed_ns: int64, changed_ns: int64, blocks: int64, error: string } <- path_fs@stat(r.body);
+            on_size(st, me, true, d.kind, d.size)
+        }
+    }
+}
+
+// The answers' bytes come from C, so they are external-danger-touched: they are re-created
+// here, in the handler that receives them, before anything reads them.
+fn counter(msg: (:io_reply, string) | (:path_reply, string) | (:start, int64), st: { o: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)], bare: boolean, number: int64, width: int64, fd: int64, phase: atom, status: int64, sum: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, now: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, place: { inword: int64, column: int64, carry: string }, sizes: { todo: List[string, mem(normal)], total: int64, least: int64 }, text: string }) -> (:no_reply, { o: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)], bare: boolean, number: int64, width: int64, fd: int64, phase: atom, status: int64, sum: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, now: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, place: { inword: int64, column: int64, carry: string }, sizes: { todo: List[string, mem(normal)], total: int64, least: int64 }, text: string }) {
+    case msg of {
+        (:start, _n: int64) -> {
+            sequence proc[concurrency]
+                me: actor_ref <- self();
+                after: { o: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)], bare: boolean, number: int64, width: int64, fd: int64, phase: atom, status: int64, sum: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, now: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, place: { inword: int64, column: int64, carry: string }, sizes: { todo: List[string, mem(normal)], total: int64, least: int64 }, text: string } <- begin(st, me)
+            produces
+                pure (:no_reply, after)
+            end
+        };
+        (:io_reply, raw: string) -> {
+            sequence proc[transport, concurrency]
+                me: actor_ref <- self();
+                rc: (:ok, string) | (:rejected, atom) <- recreate(raw, { max_bytes: 1049600 });
+                after: { o: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)], bare: boolean, number: int64, width: int64, fd: int64, phase: atom, status: int64, sum: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, now: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, place: { inword: int64, column: int64, carry: string }, sizes: { todo: List[string, mem(normal)], total: int64, least: int64 }, text: string } <- case rc of {
+                    (:ok, text: string) -> step(io@decode(text), st, me);
+                    (:rejected, _why: atom) -> step(io@decode(""), st, me)
+                }
+            produces
+                pure (:no_reply, after)
+            end
+        };
+        (:path_reply, raw: string) -> {
+            sequence proc[transport, concurrency]
+                me: actor_ref <- self();
+                rc: (:ok, string) | (:rejected, atom) <- recreate(raw, { max_bytes: 1049600 });
+                after: { o: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)], bare: boolean, number: int64, width: int64, fd: int64, phase: atom, status: int64, sum: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, now: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, place: { inword: int64, column: int64, carry: string }, sizes: { todo: List[string, mem(normal)], total: int64, least: int64 }, text: string } <- case rc of {
+                    (:ok, text: string) -> looked_up(text, st, me);
+                    (:rejected, _why: atom) -> looked_up("", st, me)
+                }
+            produces
+                pure (:no_reply, after)
+            end
+        }
+    }
+}
+
+// ---- main -----------------------------------------------------------------------------------
+
+// If an actor fails, its report goes to standard error and the program ends with status 1.
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[device_io, concurrency]
+        _w: atom <- println_stderr(report);
+        _e: boolean <- cast_exit(1)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+fn first_state(o: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)]) -> { o: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)], bare: boolean, number: int64, width: int64, fd: int64, phase: atom, status: int64, sum: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, now: { lines: int64, words: int64, chars: int64, octets: int64, longest: int64 }, place: { inword: int64, column: int64, carry: string }, sizes: { todo: List[string, mem(normal)], total: int64, least: int64 }, text: string } {
+    bare: boolean <- count(files, 0) == 0 and not o.given;
+    { o: o, files: case bare of { true -> push("-", files); false -> files }, bare: bare, number: 0, width: 1, fd: 0, phase: :start, status: 0, sum: no_counts(), now: no_counts(), place: { inword: 0, column: 0, carry: "" }, sizes: { todo: no_strings(), total: 0, least: 1 }, text: "" }
+}
+
+// Starts the workers and the counter; the counter ends the program.
+fn start(o: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)]) -> boolean {
+    sequence proc[concurrency]
+        rep: actor_ref <- spawn(0, reporter, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _r: atom <- register_failure_reporter(rep);
+        _w: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_io@worker, :dangerous_io_worker, stack_policy(0, :keep_high_water), state_policy(:keep_state_area));
+        _p: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_path_fs@worker, :dangerous_path_worker, stack_policy(0, :keep_high_water), state_policy(:keep_state_area));
+        me: actor_ref <- spawn(first_state(o, files), counter, stack_policy(0, :keep_high_water), state_policy(:keep_state_area));
+        _s: boolean <- cast(me, (:start, 0) impl ActorMessage {})
+    produces
+        pure true
+    end
+}
+
+// Waiting in wait_for_exit is safe here though it reads standard input, which is wc's data:
+// using dangerous_io has moved that to another descriptor (its SPEC.md, 1.5).
+fn main() -> int64 {
+    sequence proc[device_io, concurrency]
+        args: List[string, mem(normal)] <- program_args();
+        p: { opts: { lines: boolean, words: boolean, chars: boolean, octets: boolean, longest: boolean, total: atom, given: boolean, names: string }, files: List[string, mem(normal)], act: atom, bad: string } <- wc_options@parse(args);
+        started: boolean <- case p.act == :run of { true -> start(p.opts, p.files); false -> false };
+        code: int64 <- case started of {
+            true -> wait_for_exit();
+            false -> case p.act of {
+                :help -> help();
+                :version -> {
+                    _: atom <- say("wc (silica-examples) 1.0");
+                    0
+                };
+                _: atom -> usage_error(p.bad)
+            }
+        }
+    produces
+        pure code
+    end
+}

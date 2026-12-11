@@ -1,0 +1,140 @@
+// find_text: bytes and UTF-8 characters, as in unix/grep. Pure.
+module find_text;
+
+export at/2;
+export slice/3;
+export char_len/3;
+export char_at/3;
+export other_case/1;
+export byte_string/1;
+export join/2;
+
+fn at(s: string, i: int64) -> int64 {
+    sequence proc[transport]
+        b: int64 <- byte_at(s, i)
+    produces
+        pure b
+    end
+}
+
+fn slice(s: string, start: int64, stop: int64) -> string {
+    sequence proc[mem(normal), transport]
+        out: string <- byte_slice(s, start, stop)
+    produces
+        pure out
+    end
+}
+
+fn continues(s: string, i: int64, n: int64) -> boolean {
+    case i < n of {
+        true -> at(s, i) / 64 == 2;
+        false -> false
+    }
+}
+
+// The length of the well-formed UTF-8 character at i, or 0 when there is none there.
+fn char_len(s: string, i: int64, n: int64) -> int64 {
+    c: int64 <- at(s, i);
+    case c < 128 of {
+        true -> 1;
+        false -> case c < 194 or c > 244 or not continues(s, i + 1, n) of {
+            true -> 0;
+            false -> case c < 224 of {
+                true -> 2;
+                false -> char_len_long(s, i, n, c, at(s, i + 1))
+            }
+        }
+    }
+}
+
+fn char_len_long(s: string, i: int64, n: int64, c: int64, d: int64) -> int64 {
+    bad: boolean <- (c == 224 and d < 160) or (c == 237 and d >= 160) or (c == 240 and d < 144) or (c == 244 and d >= 144);
+    case bad or not continues(s, i + 2, n) of {
+        true -> 0;
+        false -> case c < 240 of {
+            true -> 3;
+            false -> case continues(s, i + 3, n) of { true -> 4; false -> 0 }
+        }
+    }
+}
+
+fn char_rest(s: string, i: int64, stop: int64, acc: int64) -> int64 {
+    case i >= stop of {
+        true -> acc;
+        false -> char_rest(s, i + 1, stop, acc * 64 + at(s, i) % 64)
+    }
+}
+
+// The code point of the character of len bytes at i. A malformed byte (len 0) gives U+FFFD.
+fn char_at(s: string, i: int64, len: int64) -> int64 {
+    case len of {
+        0 -> 65533;
+        1 -> at(s, i);
+        2 -> char_rest(s, i + 1, i + 2, at(s, i) % 32);
+        3 -> char_rest(s, i + 1, i + 3, at(s, i) % 16);
+        _: int64 -> char_rest(s, i + 1, i + 4, at(s, i) % 8)
+    }
+}
+
+fn pair_even(c: int64) -> int64 {
+    case c % 2 of { 0 -> c + 1; _: int64 -> c - 1 }
+}
+
+fn pair_odd(c: int64) -> int64 {
+    case c % 2 of { 0 -> c - 1; _: int64 -> c + 1 }
+}
+
+fn within(c: int64, lo: int64, hi: int64) -> boolean {
+    c >= lo and c <= hi
+}
+
+// The other case of a letter (Latin, Greek and Cyrillic), or c itself.
+fn other_case(c: int64) -> int64 {
+    case c < 192 of {
+        true -> case within(c, 65, 90) of {
+            true -> c + 32;
+            false -> case within(c, 97, 122) of { true -> c - 32; false -> c }
+        };
+        false -> case c > 1215 or c == 215 or c == 247 or c == 304 or c == 305 or c == 930 or c == 962 of {
+            true -> c;
+            false -> other_case_wide(c)
+        }
+    }
+}
+
+fn other_case_wide(c: int64) -> int64 {
+    case within(c, 192, 222) or within(c, 913, 939) or within(c, 1040, 1071) of {
+        true -> c + 32;
+        false -> case within(c, 224, 254) or within(c, 945, 971) or within(c, 1072, 1103) of {
+            true -> c - 32;
+            false -> case within(c, 256, 311) or within(c, 330, 375) or within(c, 1120, 1153) or within(c, 1162, 1215) of {
+                true -> pair_even(c);
+                false -> case within(c, 313, 328) or within(c, 377, 382) of {
+                    true -> pair_odd(c);
+                    false -> case within(c, 1024, 1039) of {
+                        true -> c + 80;
+                        false -> case within(c, 1104, 1119) of { true -> c - 80; false -> c }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The string of one byte.
+fn byte_string(c: int64) -> string {
+    sequence proc[mem(normal), transport]
+        xs: List[int64, mem(normal)] <- [c];
+        out: string <- bytes_of(xs)
+    produces
+        pure out
+    end
+}
+
+// a file name under a folder; an empty folder adds nothing.
+fn join(dir: string, name: string) -> string {
+    case dir == "" or ends_with(dir, "/") of {
+        true -> concat(dir, name);
+        false -> concat(concat(dir, "/"), name)
+    }
+}

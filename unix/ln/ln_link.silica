@@ -1,0 +1,505 @@
+// ln_link: what ln does with its operands. It tries to make each link, and when there is
+// something in the way decides whether that may be replaced.
+module ln_link;
+
+use ln_text;
+use ln_sys;
+use ln_options;
+use ln_relative;
+
+export run/2;
+
+fn say(s: string) -> atom {
+    sequence proc[device_io]
+        o: atom <- println(s)
+    produces
+        pure o
+    end
+}
+
+fn warn(s: string) -> atom {
+    sequence proc[device_io]
+        o: atom <- println_stderr(concat("ln: ", s))
+    produces
+        pure o
+    end
+}
+
+fn usage_error(message: string) -> int64 {
+    _m: atom <- warn(message);
+    sequence proc[device_io]
+        _t: atom <- println_stderr("Try 'ln --help' for more information.")
+    produces
+        pure 1
+    end
+}
+
+fn cat3(a: string, b: string, c: string) -> string {
+    concat(concat(a, b), c)
+}
+
+// "<what>'<a>'<between>'<b>'"
+fn about(what: string, a: string, between: string, b: string) -> string {
+    concat(cat3(what, ln_text@quoted(a), between), ln_text@quoted(b))
+}
+
+// "<what>'<path>': <why>"
+fn because(what: string, path: string, why: string) -> string {
+    concat(cat3(what, ln_text@quoted(path), ": "), why)
+}
+
+// ---- the run so far -------------------------------------------------------------------------
+//
+// status is the exit status so far. With track, seen has the id and name of each link made, so
+// that the next operand does not replace it.
+
+fn refuse(run: { status: int64, seen: List[string, mem(normal)], track: boolean }, message: string) -> { status: int64, seen: List[string, mem(normal)], track: boolean } {
+    _: atom <- warn(message);
+    { status: 1, seen: run.seen, track: run.track }
+}
+
+fn key(id: string, dst: string) -> string {
+    cat3(id, " ", dst)
+}
+
+// ---- the same file --------------------------------------------------------------------------
+
+fn parent_id(path: string) -> string {
+    i: { ok: boolean, err: string, why: string, kind: string, mode: int64, nlink: int64, mtime: int64, mnsec: int64, id: string } <- ln_sys@stat(ln_text@parent(path));
+    i.id
+}
+
+fn same_name(a: string, b: string) -> boolean {
+    ln_text@base(a) == ln_text@base(b) and parent_id(a) == parent_id(b)
+}
+
+// Whether path's name is in its folder in just this spelling. On a file system that ignores
+// case, "README" leads to a file that is listed as "readme".
+fn spelled(path: string) -> boolean {
+    r: { ok: boolean, err: string, why: string, body: string } <- ln_sys@names(ln_text@parent(path));
+    ln_text@has(ln_text@split(r.body, 47), ln_text@base(path))
+}
+
+// Whether a and b, which are one file, are also one name. On a file system that ignores case,
+// "README" may be the name "readme".
+fn one_name(a: string, b: string) -> boolean {
+    same_name(a, b) or not spelled(a) or not spelled(b)
+}
+
+// Whether replacing dst (di) by a link to src would destroy what src leads to.
+fn same_file(o: { symbolic: boolean, ask: atom, verbose: boolean, exact: boolean, nofollow: boolean, relative: boolean, logical: boolean, dirs: boolean, targeted: boolean, target: string, backup: atom, control: string, suffix: string }, src: string, dst: string, di: { ok: boolean, err: string, why: string, kind: string, mode: int64, nlink: int64, mtime: int64, mnsec: int64, id: string }) -> boolean {
+    case o.symbolic and o.backup != :none of {
+        true -> false;
+        false -> {
+            named: { ok: boolean, err: string, why: string, kind: string, mode: int64, nlink: int64, mtime: int64, mnsec: int64, id: string } <- ln_sys@lstat(src);
+            led: { ok: boolean, err: string, why: string, kind: string, mode: int64, nlink: int64, mtime: int64, mnsec: int64, id: string } <- ln_sys@stat(src);
+            // A link to dst that is put in dst's place would lead to itself.
+            case named.ok and named.kind == "l" and led.id == di.id and not (o.logical and not o.symbolic) of {
+                true -> o.backup == :none;
+                false -> {
+                    si: { ok: boolean, err: string, why: string, kind: string, mode: int64, nlink: int64, mtime: int64, mnsec: int64, id: string } <- case o.symbolic or o.logical of { true -> led; false -> named };
+                    case si.ok and si.id == di.id of {
+                        false -> false;
+                        true -> case si.nlink == 1 of { true -> true; false -> one_name(src, dst) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- making a link --------------------------------------------------------------------------
+
+fn make(o: { symbolic: boolean, ask: atom, verbose: boolean, exact: boolean, nofollow: boolean, relative: boolean, logical: boolean, dirs: boolean, targeted: boolean, target: string, backup: atom, control: string, suffix: string }, text: string, dst: string) -> { ok: boolean, err: string, why: string, body: string } {
+    case o.symbolic of {
+        true -> ln_sys@symlink(text, dst);
+        false -> ln_sys@hard_link(text, dst, o.logical)
+    }
+}
+
+fn clean(r: { ok: boolean, err: string, why: string, body: string }, spare: string) -> { ok: boolean, err: string, why: string, body: string } {
+    _: { ok: boolean, err: string, why: string, body: string } <- ln_sys@unlink(spare);
+    r
+}
+
+// Makes the link under a spare name and renames it to dst, so that there is a dst at all times.
+// twin says that dst is the same file already: then the rename does nothing, and leaves the
+// spare name.
+fn swap(o: { symbolic: boolean, ask: atom, verbose: boolean, exact: boolean, nofollow: boolean, relative: boolean, logical: boolean, dirs: boolean, targeted: boolean, target: string, backup: atom, control: string, suffix: string }, text: string, dst: string, twin: boolean, start: string, n: int64) -> { ok: boolean, err: string, why: string, body: string } {
+    spare: string <- cat3(start, ln_text@decimal(n), ".tmp");
+    made: { ok: boolean, err: string, why: string, body: string } <- make(o, text, spare);
+    case made.ok of {
+        false -> case made.err == "EEXIST" and n < 1000 of {
+            true -> swap(o, text, dst, twin, start, n + 1);
+            false -> made
+        };
+        true -> {
+            moved: { ok: boolean, err: string, why: string, body: string } <- ln_sys@move_over(spare, dst);
+            case moved.ok and not twin of { true -> moved; false -> clean(moved, spare) }
+        }
+    }
+}
+
+fn swap_in(o: { symbolic: boolean, ask: atom, verbose: boolean, exact: boolean, nofollow: boolean, relative: boolean, logical: boolean, dirs: boolean, targeted: boolean, target: string, backup: atom, control: string, suffix: string }, text: string, dst: string, twin: boolean) -> { ok: boolean, err: string, why: string, body: string } {
+    start: string <- cat3(".ln-", ln_text@decimal(ln_sys@pid()), "-");
+    swap(o, text, dst, twin, ln_text@join(ln_text@parent(dst), start), 0)
+}
+
+// Why a link was not made.
+fn failure(o: { symbolic: boolean, ask: atom, verbose: boolean, exact: boolean, nofollow: boolean, relative: boolean, logical: boolean, dirs: boolean, targeted: boolean, target: string, backup: atom, control: string, suffix: string }, r: { ok: boolean, err: string, why: string, body: string }, text: string, dst: string) -> string {
+    case o.symbolic of {
+        true -> case r.err == "ENAMETOOLONG" or text == "" of {
+            true -> because(cat3("failed to create symbolic link ", ln_text@quoted(dst), " -> "), text, r.why);
+            false -> because("failed to create symbolic link ", dst, r.why)
+        };
+        false -> case r.err of {
+            "EMLINK" -> because("failed to create hard link to ", text, r.why);
+            _: string -> case ln_text@has(ln_text@split("EDQUOT EEXIST ENOSPC EROFS", 32), r.err) of {
+                true -> because("failed to create hard link ", dst, r.why);
+                false -> because(cat3("failed to create hard link ", ln_text@quoted(dst), " => "), text, r.why)
+            }
+        }
+    }
+}
+
+// Reports the link dst that was made. backup is the name that the old dst has now, or "".
+fn done(o: { symbolic: boolean, ask: atom, verbose: boolean, exact: boolean, nofollow: boolean, relative: boolean, logical: boolean, dirs: boolean, targeted: boolean, target: string, backup: atom, control: string, suffix: string }, text: string, dst: string, backup: string, run: { status: int64, seen: List[string, mem(normal)], track: boolean }) -> { status: int64, seen: List[string, mem(normal)], track: boolean } {
+    _: atom <- case o.verbose of {
+        false -> :ok;
+        true -> say(cat3(case backup == "" of { true -> ""; false -> concat(ln_text@quoted(backup), " ~ ") }, ln_text@quoted(dst), concat(case o.symbolic of { true -> " -> "; false -> " => " }, ln_text@quoted(text))))
+    };
+    case run.track of {
+        false -> run;
+        true -> {
+            i: { ok: boolean, err: string, why: string, kind: string, mode: int64, nlink: int64, mtime: int64, mnsec: int64, id: string } <- ln_sys@lstat(dst);
+            { status: run.status, seen: ln_text@push(key(i.id, dst), run.seen), track: true }
+        }
+    }
+}
+
+// ---- backups --------------------------------------------------------------------------------
+
+fn all_digits(s: string, i: int64) -> boolean {
+    case i >= length_bytes(s) of {
+        true -> true;
+        false -> case ln_text@at(s, i) >= 48 and ln_text@at(s, i) <= 57 of { true -> all_digits(s, i + 1); false -> false }
+    }
+}
+
+// The number of name as a numbered backup of base ("base.~N~"), 0 when it is not one.
+fn backup_number(name: string, base: string) -> int64 {
+    start: string <- concat(base, ".~");
+    a: int64 <- length_bytes(start);
+    n: int64 <- length_bytes(name);
+    case starts_with(name, start) and ends_with(name, "~") and n > a + 1 and n < a + 19 of {
+        false -> 0;
+        true -> {
+            digits: string <- ln_text@slice(name, a, n - 1);
+            case all_digits(digits, 0) of { true -> ln_text@number(digits); false -> 0 }
+        }
+    }
+}
+
+fn last_number(names: List[string, mem(normal)], base: string, most: int64) -> int64 {
+    case names of {
+        []: List[string, mem(normal)] -> most;
+        [h: string, t: List[string, mem(normal)]] -> {
+            n: int64 <- backup_number(h, base);
+            last_number(t, base, case n > most of { true -> n; false -> most })
+        }
+    }
+}
+
+fn backup_name(o: { symbolic: boolean, ask: atom, verbose: boolean, exact: boolean, nofollow: boolean, relative: boolean, logical: boolean, dirs: boolean, targeted: boolean, target: string, backup: atom, control: string, suffix: string }, path: string) -> string {
+    dst: string <- ln_text@stripped(path);
+    last: int64 <- case o.backup == :simple of {
+        true -> 0;
+        false -> {
+            r: { ok: boolean, err: string, why: string, body: string } <- ln_sys@names(ln_text@parent(dst));
+            last_number(ln_text@split(r.body, 47), ln_text@base(dst), 0)
+        }
+    };
+    case o.backup == :numbered or last > 0 of {
+        true -> concat(cat3(dst, ".~", ln_text@decimal(last + 1)), "~");
+        false -> concat(dst, o.suffix)
+    }
+}
+
+fn un_backup(dst: string, backup: string, run: { status: int64, seen: List[string, mem(normal)], track: boolean }) -> { status: int64, seen: List[string, mem(normal)], track: boolean } {
+    r: { ok: boolean, err: string, why: string, body: string } <- ln_sys@move_new(backup, dst);
+    case r.ok of {
+        true -> run;
+        false -> refuse(run, because("cannot un-backup ", dst, r.why))
+    }
+}
+
+// ---- replacing ------------------------------------------------------------------------------
+
+fn yes(prompt: string) -> boolean {
+    line: string <- ln_sys@answer(prompt);
+    starts_with(line, "y") or starts_with(line, "Y")
+}
+
+fn with_backup(o: { symbolic: boolean, ask: atom, verbose: boolean, exact: boolean, nofollow: boolean, relative: boolean, logical: boolean, dirs: boolean, targeted: boolean, target: string, backup: atom, control: string, suffix: string }, src: string, text: string, dst: string, twin: boolean, run: { status: int64, seen: List[string, mem(normal)], track: boolean }) -> { status: int64, seen: List[string, mem(normal)], track: boolean } {
+    backup: string <- backup_name(o, dst);
+    old: { ok: boolean, err: string, why: string, kind: string, mode: int64, nlink: int64, mtime: int64, mnsec: int64, id: string } <- ln_sys@lstat(backup);
+    led: { ok: boolean, err: string, why: string, kind: string, mode: int64, nlink: int64, mtime: int64, mnsec: int64, id: string } <- ln_sys@stat(src);
+    named: { ok: boolean, err: string, why: string, kind: string, mode: int64, nlink: int64, mtime: int64, mnsec: int64, id: string } <- ln_sys@lstat(src);
+    case old.ok and not twin and (old.id == led.id or old.id == named.id) of {
+        true -> refuse(run, concat(cat3("backing up ", ln_text@quoted(dst), " might destroy source;  "), concat(ln_text@quoted(src), " not linked")));
+        false -> {
+            moved: { ok: boolean, err: string, why: string, body: string } <- ln_sys@move_over(dst, backup);
+            case moved.ok of {
+                false -> refuse(run, because("cannot backup ", dst, moved.why));
+                true -> {
+                    first: { ok: boolean, err: string, why: string, body: string } <- make(o, text, dst);
+                    // dst is still there when it and the old backup are one file.
+                    r: { ok: boolean, err: string, why: string, body: string } <- case not first.ok and first.err == "EEXIST" of { true -> swap_in(o, text, dst, twin); false -> first };
+                    case r.ok of {
+                        true -> done(o, text, dst, backup, run);
+                        false -> un_backup(dst, backup, refuse(run, failure(o, r, text, dst)))
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Puts the link in the place of dst.
+fn replace(o: { symbolic: boolean, ask: atom, verbose: boolean, exact: boolean, nofollow: boolean, relative: boolean, logical: boolean, dirs: boolean, targeted: boolean, target: string, backup: atom, control: string, suffix: string }, src: string, text: string, dst: string, di: { ok: boolean, err: string, why: string, kind: string, mode: int64, nlink: int64, mtime: int64, mnsec: int64, id: string }, run: { status: int64, seen: List[string, mem(normal)], track: boolean }) -> { status: int64, seen: List[string, mem(normal)], track: boolean } {
+    si: { ok: boolean, err: string, why: string, kind: string, mode: int64, nlink: int64, mtime: int64, mnsec: int64, id: string } <- case o.logical of { true -> ln_sys@stat(src); false -> ln_sys@lstat(src) };
+    twin: boolean <- not o.symbolic and si.id == di.id;
+    case o.backup == :none of {
+        false -> with_backup(o, src, text, dst, twin, run);
+        true -> {
+            r: { ok: boolean, err: string, why: string, body: string } <- swap_in(o, text, dst, twin);
+            case r.ok of {
+                true -> done(o, text, dst, "", run);
+                false -> refuse(run, failure(o, r, text, dst))
+            }
+        }
+    }
+}
+
+// dst is there. made is how the first try to make the link failed.
+fn onto(o: { symbolic: boolean, ask: atom, verbose: boolean, exact: boolean, nofollow: boolean, relative: boolean, logical: boolean, dirs: boolean, targeted: boolean, target: string, backup: atom, control: string, suffix: string }, src: string, text: string, dst: string, di: { ok: boolean, err: string, why: string, kind: string, mode: int64, nlink: int64, mtime: int64, mnsec: int64, id: string }, made: { ok: boolean, err: string, why: string, body: string }, run: { status: int64, seen: List[string, mem(normal)], track: boolean }) -> { status: int64, seen: List[string, mem(normal)], track: boolean } {
+    case di.kind == "d" of {
+        true -> refuse(run, concat(dst, ": cannot overwrite directory"));
+        false -> case run.track and ln_text@has(run.seen, key(di.id, dst)) of {
+            true -> refuse(run, concat(cat3("will not overwrite just-created ", ln_text@quoted(dst), " with "), ln_text@quoted(src)));
+            false -> case same_file(o, src, dst, di) of {
+                true -> refuse(run, concat(cat3(ln_text@quoted(src), " and ", ln_text@quoted(dst)), " are the same file"));
+                false -> case made.err == "EEXIST" of {
+                    false -> refuse(run, failure(o, made, text, dst));
+                    true -> case o.ask == :ask of {
+                        false -> replace(o, src, text, dst, di, run);
+                        true -> case yes(cat3("ln: replace ", ln_text@quoted(dst), "? ")) of {
+                            true -> replace(o, src, text, dst, di, run);
+                            false -> run
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn blocked(o: { symbolic: boolean, ask: atom, verbose: boolean, exact: boolean, nofollow: boolean, relative: boolean, logical: boolean, dirs: boolean, targeted: boolean, target: string, backup: atom, control: string, suffix: string }, src: string, text: string, dst: string, made: { ok: boolean, err: string, why: string, body: string }, run: { status: int64, seen: List[string, mem(normal)], track: boolean }) -> { status: int64, seen: List[string, mem(normal)], track: boolean } {
+    case o.ask == :no and o.backup == :none of {
+        true -> refuse(run, failure(o, made, text, dst));
+        false -> {
+            di: { ok: boolean, err: string, why: string, kind: string, mode: int64, nlink: int64, mtime: int64, mnsec: int64, id: string } <- ln_sys@lstat(dst);
+            case di.ok of {
+                true -> onto(o, src, text, dst, di, made, run);
+                false -> case di.err == "ENOENT" of {
+                    true -> refuse(run, failure(o, made, text, dst));
+                    false -> refuse(run, because("failed to access ", dst, di.why))
+                }
+            }
+        }
+    }
+}
+
+// What is wrong with src for a hard link, "" for nothing.
+fn bad_source(o: { symbolic: boolean, ask: atom, verbose: boolean, exact: boolean, nofollow: boolean, relative: boolean, logical: boolean, dirs: boolean, targeted: boolean, target: string, backup: atom, control: string, suffix: string }, src: string) -> string {
+    case o.symbolic of {
+        true -> "";
+        false -> {
+            si: { ok: boolean, err: string, why: string, kind: string, mode: int64, nlink: int64, mtime: int64, mnsec: int64, id: string } <- case o.logical of { true -> ln_sys@stat(src); false -> ln_sys@lstat(src) };
+            case si.ok of {
+                false -> because("failed to access ", src, si.why);
+                true -> case si.kind == "d" and not o.dirs of {
+                    true -> concat(src, ": hard link not allowed for directory");
+                    false -> ""
+                }
+            }
+        }
+    }
+}
+
+// Makes dst a link to src.
+fn link_one(o: { symbolic: boolean, ask: atom, verbose: boolean, exact: boolean, nofollow: boolean, relative: boolean, logical: boolean, dirs: boolean, targeted: boolean, target: string, backup: atom, control: string, suffix: string }, src: string, dst: string, run: { status: int64, seen: List[string, mem(normal)], track: boolean }) -> { status: int64, seen: List[string, mem(normal)], track: boolean } {
+    text: string <- case o.relative of { true -> ln_relative@from_link(src, dst); false -> src };
+    wrong: string <- bad_source(o, src);
+    case wrong == "" of {
+        false -> refuse(run, wrong);
+        true -> {
+            made: { ok: boolean, err: string, why: string, body: string } <- make(o, text, dst);
+            case made.ok of {
+                true -> done(o, text, dst, "", run);
+                false -> blocked(o, src, text, dst, made, run)
+            }
+        }
+    }
+}
+
+// ---- the operands ---------------------------------------------------------------------------
+
+// Links each of files into the folder dir.
+fn each(o: { symbolic: boolean, ask: atom, verbose: boolean, exact: boolean, nofollow: boolean, relative: boolean, logical: boolean, dirs: boolean, targeted: boolean, target: string, backup: atom, control: string, suffix: string }, files: List[string, mem(normal)], dir: string, run: { status: int64, seen: List[string, mem(normal)], track: boolean }) -> int64 {
+    case files of {
+        []: List[string, mem(normal)] -> run.status;
+        [h: string, t: List[string, mem(normal)]] -> each(o, t, dir, link_one(o, h, ln_text@join(dir, ln_text@base(h)), run))
+    }
+}
+
+fn into(o: { symbolic: boolean, ask: atom, verbose: boolean, exact: boolean, nofollow: boolean, relative: boolean, logical: boolean, dirs: boolean, targeted: boolean, target: string, backup: atom, control: string, suffix: string }, files: List[string, mem(normal)], dir: string) -> int64 {
+    track: boolean <- ln_text@count(files) > 1 and o.ask == :force and not o.symbolic and o.backup != :numbered;
+    each(o, files, dir, { status: 0, seen: ln_text@no_strings(), track: track })
+}
+
+fn single(o: { symbolic: boolean, ask: atom, verbose: boolean, exact: boolean, nofollow: boolean, relative: boolean, logical: boolean, dirs: boolean, targeted: boolean, target: string, backup: atom, control: string, suffix: string }, src: string, dst: string) -> int64 {
+    r: { status: int64, seen: List[string, mem(normal)], track: boolean } <- link_one(o, src, dst, { status: 0, seen: ln_text@no_strings(), track: false });
+    r.status
+}
+
+fn fatal(message: string) -> int64 {
+    _: atom <- warn(message);
+    1
+}
+
+// Why path is not a folder, "" when it is. With -n a symbolic link to one is not.
+fn not_a_dir(o: { symbolic: boolean, ask: atom, verbose: boolean, exact: boolean, nofollow: boolean, relative: boolean, logical: boolean, dirs: boolean, targeted: boolean, target: string, backup: atom, control: string, suffix: string }, path: string) -> string {
+    i: { ok: boolean, err: string, why: string, kind: string, mode: int64, nlink: int64, mtime: int64, mnsec: int64, id: string } <- case o.nofollow and not ends_with(path, "/") of { true -> ln_sys@lstat(path); false -> ln_sys@stat(path) };
+    case i.ok of {
+        false -> i.why;
+        true -> case i.kind == "d" of { true -> ""; false -> "Not a directory" }
+    }
+}
+
+// files is the operands, the last first.
+fn with_last(o: { symbolic: boolean, ask: atom, verbose: boolean, exact: boolean, nofollow: boolean, relative: boolean, logical: boolean, dirs: boolean, targeted: boolean, target: string, backup: atom, control: string, suffix: string }, files: List[string, mem(normal)], n: int64) -> int64 {
+    last: string <- ln_text@first(files);
+    sources: List[string, mem(normal)] <- ln_text@reverse(ln_text@rest(files));
+    why: string <- not_a_dir(o, last);
+    case why == "" of {
+        true -> into(o, sources, last);
+        false -> case n == 2 of {
+            true -> single(o, ln_text@first(sources), last);
+            false -> fatal(because("target ", last, why))
+        }
+    }
+}
+
+// With -T.
+fn exactly(o: { symbolic: boolean, ask: atom, verbose: boolean, exact: boolean, nofollow: boolean, relative: boolean, logical: boolean, dirs: boolean, targeted: boolean, target: string, backup: atom, control: string, suffix: string }, files: List[string, mem(normal)], n: int64) -> int64 {
+    case n == 2 of {
+        true -> single(o, ln_text@first(files), ln_text@field(files, 1));
+        false -> case n < 2 of {
+            true -> usage_error(concat("missing destination file operand after ", ln_text@quoted(ln_text@first(files))));
+            false -> usage_error(concat("extra operand ", ln_text@quoted(ln_text@field(files, 2))))
+        }
+    }
+}
+
+fn operands(o: { symbolic: boolean, ask: atom, verbose: boolean, exact: boolean, nofollow: boolean, relative: boolean, logical: boolean, dirs: boolean, targeted: boolean, target: string, backup: atom, control: string, suffix: string }, files: List[string, mem(normal)]) -> int64 {
+    n: int64 <- ln_text@count(files);
+    case o.exact of {
+        true -> exactly(o, files, n);
+        false -> case o.targeted of {
+            true -> {
+                why: string <- not_a_dir(o, o.target);
+                case why == "" of {
+                    true -> into(o, files, o.target);
+                    false -> fatal(because("target ", o.target, why))
+                }
+            };
+            false -> case n == 1 of {
+                true -> into(o, files, ".");
+                false -> with_last(o, ln_text@reverse(files), n)
+            }
+        }
+    }
+}
+
+// ---- the options ----------------------------------------------------------------------------
+
+fn control_key(word: string) -> atom {
+    case word of {
+        "none" -> :no_backup;
+        "off" -> :no_backup;
+        "simple" -> :simple;
+        "never" -> :simple;
+        "numbered" -> :numbered;
+        "t" -> :numbered;
+        "existing" -> :existing;
+        "nil" -> :existing;
+        _: string -> :unknown
+    }
+}
+
+fn usable_suffix(s: string) -> boolean {
+    not (s == "" or contains(s, "/"))
+}
+
+// Settles which backups to make, from --backup's argument or else $VERSION_CONTROL, and their
+// suffix, from -S or else $SIMPLE_BACKUP_SUFFIX; then goes on to the operands.
+fn with_backups(o: { symbolic: boolean, ask: atom, verbose: boolean, exact: boolean, nofollow: boolean, relative: boolean, logical: boolean, dirs: boolean, targeted: boolean, target: string, backup: atom, control: string, suffix: string }, files: List[string, mem(normal)]) -> int64 {
+    from_env: boolean <- o.control == "";
+    word: string <- case from_env of { true -> ln_sys@env("VERSION_CONTROL"); false -> o.control };
+    key: atom <- case word == "" of {
+        true -> :existing;
+        false -> control_key(ln_options@one_of(word, "none off simple never existing nil numbered t"))
+    };
+    given: string <- case usable_suffix(o.suffix) of { true -> o.suffix; false -> ln_sys@env("SIMPLE_BACKUP_SUFFIX") };
+    suffix: string <- case usable_suffix(given) of { true -> given; false -> "~" };
+    case key == :unknown of {
+        true -> usage_error(concat(about("invalid argument ", word, " for ", case from_env of { true -> "$VERSION_CONTROL"; false -> "backup type" }), "\nValid arguments are:\n  - 'none', 'off'\n  - 'simple', 'never'\n  - 'existing', 'nil'\n  - 'numbered', 't'"));
+        false -> operands(ln_options@set(ln_options@set(o, key, ""), :default_suffix, suffix), files)
+    }
+}
+
+// What is wrong with -t's folder, "" for nothing.
+fn bad_target(o: { symbolic: boolean, ask: atom, verbose: boolean, exact: boolean, nofollow: boolean, relative: boolean, logical: boolean, dirs: boolean, targeted: boolean, target: string, backup: atom, control: string, suffix: string }) -> string {
+    case o.targeted of {
+        false -> "";
+        true -> {
+            i: { ok: boolean, err: string, why: string, kind: string, mode: int64, nlink: int64, mtime: int64, mnsec: int64, id: string } <- ln_sys@stat(o.target);
+            case i.ok of {
+                false -> because("failed to access ", o.target, i.why);
+                true -> case i.kind == "d" of { true -> ""; false -> cat3("target ", ln_text@quoted(o.target), " is not a directory") }
+            }
+        }
+    }
+}
+
+// Does what the command line asks, and gives the exit status.
+fn run(o: { symbolic: boolean, ask: atom, verbose: boolean, exact: boolean, nofollow: boolean, relative: boolean, logical: boolean, dirs: boolean, targeted: boolean, target: string, backup: atom, control: string, suffix: string }, files: List[string, mem(normal)]) -> int64 {
+    wrong: string <- bad_target(o);
+    case wrong == "" of {
+        false -> fatal(wrong);
+        true -> case ln_text@count(files) == 0 of {
+            true -> usage_error("missing file operand");
+            false -> case o.relative and not o.symbolic of {
+                true -> fatal("cannot do --relative without --symbolic");
+                false -> case o.exact and o.targeted of {
+                    true -> fatal("cannot combine --target-directory and --no-target-directory");
+                    false -> case o.backup == :wanted of {
+                        true -> with_backups(o, files);
+                        false -> operands(o, files)
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,195 @@
+// ln: make links between files, in Silica.
+//
+//   silica run unix/ln -- [option ...] target [link]
+//   silica run unix/ln -- [option ...] target ... folder
+//
+// It does what GNU ln does; see README.md. ln_link has the program proper; this module has
+// main and the actors.
+//
+// Silica has no built-ins for files, so the FFI workers of four extensions (in ext/) make the
+// system calls. A worker can only be cast to, and it answers with a cast, so three actors turn
+// that into something ln_sys can simply wait for:
+//
+//   postbox   gets a worker's answer, re-creates it, and puts it in the box
+//   box       holds it until ln_sys takes it
+//   address   tells ln_sys where the postbox is
+//
+// Exit status: 0 when every link was made (or rightly skipped), else 1.
+module dangerous_ln;
+
+use dangerous_path_fs;
+use dangerous_fs;
+use dangerous_io;
+use dangerous_process;
+use ln_options;
+use ln_link;
+
+fn say(s: string) -> atom {
+    sequence proc[device_io]
+        o: atom <- println(s)
+    produces
+        pure o
+    end
+}
+
+fn help() -> int64 {
+    _a: atom <- say("Usage: ln [OPTION]... [-T] TARGET LINK_NAME\n  or:  ln [OPTION]... TARGET\n  or:  ln [OPTION]... TARGET... DIRECTORY\n  or:  ln [OPTION]... -t DIRECTORY TARGET...\nIn the 1st form, create a link to TARGET with the name LINK_NAME.\nIn the 2nd form, create a link to TARGET in the current directory.\nIn the 3rd and 4th forms, create links to each TARGET in DIRECTORY.\nCreate hard links by default, symbolic links with --symbolic.\nBy default, each destination (name of new link) should not already exist.\nWhen creating hard links, each TARGET must exist.  Symbolic links\ncan hold arbitrary text; if later resolved, a relative link is\ninterpreted in relation to its parent directory.\n");
+    _b: atom <- say("      --backup[=CONTROL]      make a backup of each existing destination file\n  -b                          like --backup but does not accept an argument\n  -d, -F, --directory         try to hard link directories (the system\n                                will most likely refuse)\n  -f, --force                 remove existing destination files\n  -i, --interactive           prompt whether to remove destinations\n  -L, --logical               dereference TARGETs that are symbolic links");
+    _c: atom <- say("  -n, --no-dereference        treat LINK_NAME as a normal file if\n                                it is a symbolic link to a directory\n  -P, --physical              make hard links directly to symbolic links\n  -r, --relative              with -s, create links relative to link location\n  -s, --symbolic              make symbolic links instead of hard links\n  -S, --suffix=SUFFIX         override the usual backup suffix\n  -t, --target-directory=DIRECTORY  specify the DIRECTORY in which to create\n                                the links");
+    _d: atom <- say("  -T, --no-target-directory   treat LINK_NAME as a normal file always\n  -v, --verbose               print name of each linked file\n      --help        display this help and exit\n      --version     output version information and exit\n");
+    _e: atom <- say("The backup suffix is '~', unless set with --suffix or SIMPLE_BACKUP_SUFFIX.\nCONTROL, or else $VERSION_CONTROL, is one of:\n  none, off       never make backups (even if --backup is given)\n  numbered, t     make numbered backups\n  existing, nil   numbered if numbered backups exist, simple otherwise\n  simple, never   always make simple backups\n\nUsing -s ignores -L and -P.  Otherwise, the last option specified controls\nbehavior when a TARGET is a symbolic link, defaulting to -P.");
+    0
+}
+
+// ---- the actors -----------------------------------------------------------------------------
+
+// Called with an answer it keeps it; called with "" it hands over the one it has, "" when it
+// has none.
+fn box(msg: string, held: string) -> (:reply, string, string) {
+    case msg == "" of {
+        true -> (:reply, held, "");
+        false -> (:reply, "", msg)
+    }
+}
+
+fn deposit(text: string) -> string {
+    sequence proc[concurrency]
+        r: string <- call_registered(:ln_box, text impl ActorMessage {})
+    produces
+        pure r
+    end
+}
+
+// The answer's bytes come from C, so they are external-danger-touched: they are re-created
+// here, in the handler that receives them, before anything reads them. "?" stands for one that
+// is missing or too large; ln_sys finds it malformed, which is a failure.
+fn postbox(msg: (:path_reply, string) | (:fs_reply, string) | (:io_reply, string) | (:process_reply, string), state: int64) -> (:no_reply, int64) {
+    sequence proc[transport]
+        raw: string <- case msg of {
+            (:path_reply, p: string) -> p;
+            (:fs_reply, f: string) -> f;
+            (:io_reply, i: string) -> i;
+            (:process_reply, e: string) -> e
+        };
+        rc: (:ok, string) | (:rejected, atom) <- recreate(raw, { max_bytes: 67108864 });
+        _: string <- case rc of {
+            (:ok, text: string) -> deposit(case text == "" of { true -> "?"; false -> text });
+            (:rejected, _why: atom) -> deposit("?")
+        }
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn address(_msg: int64, post: actor_ref) -> (:reply, actor_ref, actor_ref) {
+    (:reply, post, post)
+}
+
+// Silica has no sleep, so a nap is a call that nobody answers in time: the napper (called with
+// the milliseconds) calls the clock, and the clock calls the napper (with 0), which is busy
+// waiting for the clock, so that the clock's call times out. The napper answers it afterwards,
+// to no one.
+fn clock(msg: (actor_ref, int64), state: int64) -> (:reply, int64, int64) {
+    (napper_ref: actor_ref, ms: int64) <- msg;
+    sequence proc[concurrency]
+        _: (:reply, int64) | :timeout <- call_with_timeout(napper_ref, 0 impl ActorMessage {}, to_uint64(ms))
+    produces
+        pure (:reply, 0, state)
+    end
+}
+
+fn tick(clock_ref: actor_ref, ms: int64) -> int64 {
+    sequence proc[concurrency]
+        me: actor_ref <- self();
+        r: int64 <- call(clock_ref, (me, ms) impl ActorMessage {})
+    produces
+        pure r
+    end
+}
+
+fn napper(ms: int64, clock_ref: actor_ref) -> (:reply, int64, actor_ref) {
+    _: int64 <- case ms > 0 of { true -> tick(clock_ref, ms); false -> 0 };
+    (:reply, 0, clock_ref)
+}
+
+// If an actor fails, its report goes to standard error and the program ends with status 1.
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[device_io, concurrency]
+        _w: atom <- println_stderr(report);
+        _e: boolean <- cast_exit(1)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// ---- main -----------------------------------------------------------------------------------
+
+// Does the work, on the one message it gets, and ends the program.
+fn linker(_msg: :go, job: { o: { symbolic: boolean, ask: atom, verbose: boolean, exact: boolean, nofollow: boolean, relative: boolean, logical: boolean, dirs: boolean, targeted: boolean, target: string, backup: atom, control: string, suffix: string }, files: List[string, mem(normal)] }) -> (:no_reply, { o: { symbolic: boolean, ask: atom, verbose: boolean, exact: boolean, nofollow: boolean, relative: boolean, logical: boolean, dirs: boolean, targeted: boolean, target: string, backup: atom, control: string, suffix: string }, files: List[string, mem(normal)] }) {
+    sequence proc[concurrency]
+        status: int64 <- ln_link@run(job.o, job.files);
+        _: boolean <- cast_exit(status)
+    produces
+        pure (:no_reply, job)
+    end
+}
+
+fn start(o: { symbolic: boolean, ask: atom, verbose: boolean, exact: boolean, nofollow: boolean, relative: boolean, logical: boolean, dirs: boolean, targeted: boolean, target: string, backup: atom, control: string, suffix: string }, files: List[string, mem(normal)]) -> boolean {
+    sequence proc[concurrency]
+        rep: actor_ref <- spawn(0, reporter, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _r: atom <- register_failure_reporter(rep);
+        _b: actor_ref <- spawn_registered("", box, :ln_box, stack_policy(0, :keep_high_water), state_policy(:keep_state_area));
+        p: actor_ref <- spawn(0, postbox, stack_policy(0, :keep_high_water), state_policy(:keep_state_area));
+        c: actor_ref <- spawn(0, clock, stack_policy(0, :keep_high_water), state_policy(:keep_state_area));
+        _n: actor_ref <- spawn_registered(c, napper, :ln_napper, stack_policy(0, :keep_high_water), state_policy(:keep_state_area));
+        _a: actor_ref <- spawn_registered(p, address, :ln_address, stack_policy(0, :keep_high_water), state_policy(:keep_state_area));
+        _w1: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_path_fs@worker, :dangerous_path_worker, stack_policy(0, :keep_high_water), state_policy(:keep_state_area));
+        _w2: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_fs@worker, :dangerous_fs_worker, stack_policy(0, :keep_high_water), state_policy(:keep_state_area));
+        _w3: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_io@worker, :dangerous_io_worker, stack_policy(0, :keep_high_water), state_policy(:keep_state_area));
+        _w4: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_process@worker, :dangerous_process_worker, stack_policy(0, :keep_high_water), state_policy(:keep_state_area));
+        m: actor_ref <- spawn({ o: o, files: files }, linker, stack_policy(0, :keep_high_water), state_policy(:keep_state_area));
+        _m: boolean <- cast(m, :go impl ActorMessage {})
+    produces
+        pure true
+    end
+}
+
+fn usage_error(message: string) -> int64 {
+    sequence proc[device_io]
+        _m: atom <- println_stderr(concat("ln: ", message));
+        _t: atom <- println_stderr("Try 'ln --help' for more information.")
+    produces
+        pure 1
+    end
+}
+
+// Waiting in wait_for_exit is safe here though it reads standard input, which belongs to the
+// prompts or to the caller: extension-io moves that to another descriptor before the start.
+fn main() -> int64 {
+    sequence proc[device_io, concurrency]
+        args: List[string, mem(normal)] <- program_args();
+        p: { opts: { symbolic: boolean, ask: atom, verbose: boolean, exact: boolean, nofollow: boolean, relative: boolean, logical: boolean, dirs: boolean, targeted: boolean, target: string, backup: atom, control: string, suffix: string }, files: List[string, mem(normal)], act: atom, bad: string } <- ln_options@parse(args);
+        started: boolean <- case p.act == :run of { true -> start(p.opts, p.files); false -> false };
+        code: int64 <- case started of {
+            true -> wait_for_exit();
+            false -> case p.act of {
+                :help -> help();
+                :version -> {
+                    _: atom <- say("ln (silica-examples) 1.0");
+                    0
+                };
+                :fatal -> {
+                    _f: atom <- println_stderr(concat("ln: ", p.bad));
+                    1
+                };
+                _: atom -> usage_error(p.bad)
+            }
+        }
+    produces
+        pure code
+    end
+}

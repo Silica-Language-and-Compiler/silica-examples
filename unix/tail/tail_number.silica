@@ -1,0 +1,88 @@
+// tail_number: the numbers of -n and -c, such as 10, 4k or 1MB. Pure.
+module tail_number;
+
+export parse/1;
+export is_digit/1;
+
+use tail_text;
+
+// The most a number can be. Larger ones count as this, as no file is that long.
+fn most() -> int64 {
+    4611686018427387904
+}
+
+fn is_digit(c: int64) -> boolean {
+    c >= 48 and c <= 57
+}
+
+fn times(n: int64, m: int64) -> int64 {
+    case n > most() / m of { true -> most(); false -> n * m }
+}
+
+fn power(base: int64, e: int64, acc: int64) -> int64 {
+    case e of { 0 -> acc; _: int64 -> power(base, e - 1, times(acc, base)) }
+}
+
+// How many times a suffix letter multiplies by 1024 (or 1000), or 0 when it is not one.
+fn exponent(c: int64) -> int64 {
+    case c of {
+        107 -> 1;
+        75 -> 1;
+        109 -> 2;
+        77 -> 2;
+        71 -> 3;
+        84 -> 4;
+        80 -> 5;
+        69 -> 6;
+        90 -> 7;
+        89 -> 8;
+        82 -> 9;
+        81 -> 10;
+        _: int64 -> 0
+    }
+}
+
+// What the suffix multiplies by, or -1 when it is not one.
+fn factor(suffix: string) -> int64 {
+    case suffix of {
+        "" -> 1;
+        "b" -> 512;
+        _: string -> {
+            e: int64 <- exponent(tail_text@at(suffix, 0));
+            case e == 0 of {
+                true -> 0 - 1;
+                false -> case tail_text@slice(suffix, 1, length_bytes(suffix)) of {
+                    "" -> power(1024, e, 1);
+                    "iB" -> power(1024, e, 1);
+                    "B" -> power(1000, e, 1);
+                    "D" -> power(1000, e, 1);
+                    _: string -> 0 - 1
+                }
+            }
+        }
+    }
+}
+
+fn digits(s: string, i: int64, n: int64) -> int64 {
+    case i >= length_bytes(s) of {
+        true -> n;
+        false -> digits(s, i + 1, case n > (most() - 9) / 10 of { true -> most(); false -> n * 10 + tail_text@at(s, i) - 48 })
+    }
+}
+
+fn digits_end(s: string, i: int64) -> int64 {
+    case i >= length_bytes(s) of {
+        true -> i;
+        false -> case is_digit(tail_text@at(s, i)) of { true -> digits_end(s, i + 1); false -> i }
+    }
+}
+
+// The number s stands for, or -1 when it stands for none. A suffix alone is one of it.
+fn parse(s: string) -> int64 {
+    stop: int64 <- digits_end(s, 0);
+    m: int64 <- factor(tail_text@slice(s, stop, length_bytes(s)));
+    case s == "" or m < 0 of {
+        true -> 0 - 1;
+        false -> times(case stop of { 0 -> 1; _: int64 -> digits(tail_text@slice(s, 0, stop), 0, 0) }, m)
+    }
+}

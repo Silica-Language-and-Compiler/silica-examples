@@ -1,0 +1,101 @@
+// head_number: the numbers of -n and -c: digits, and a suffix such as k, KiB or MB. Pure.
+module head_number;
+
+export parse/1;
+
+fn at(s: string, i: int64) -> int64 {
+    sequence proc[transport]
+        b: int64 <- byte_at(s, i)
+    produces
+        pure b
+    end
+}
+
+// The byte at i, or -1 past the end.
+fn byte_or_end(s: string, i: int64) -> int64 {
+    case i < length_bytes(s) of { true -> at(s, i); false -> 0 - 1 }
+}
+
+fn biggest() -> int64 {
+    9223372036854775807
+}
+
+// a times b, or the biggest number when that is too big. Both are 0 or more.
+fn times(a: int64, b: int64) -> int64 {
+    case b > 0 and a > biggest() / b of {
+        true -> biggest();
+        false -> a * b
+    }
+}
+
+fn plus_digit(a: int64, d: int64) -> int64 {
+    ten: int64 <- times(a, 10);
+    case ten > biggest() - d of { true -> biggest(); false -> ten + d }
+}
+
+fn power(n: int64, base: int64, e: int64) -> int64 {
+    case e <= 0 of { true -> n; false -> power(times(n, base), base, e - 1) }
+}
+
+// The power of 1024 that a suffix letter stands for: 0 for b, -1 for no suffix.
+fn exponent(c: int64) -> int64 {
+    case c of {
+        98 -> 0;
+        107 -> 1;
+        75 -> 1;
+        109 -> 2;
+        77 -> 2;
+        71 -> 3;
+        84 -> 4;
+        80 -> 5;
+        69 -> 6;
+        90 -> 7;
+        89 -> 8;
+        82 -> 9;
+        81 -> 10;
+        _: int64 -> 0 - 1
+    }
+}
+
+// n with the suffix at i, which must end s; -1 when it is none.
+fn scaled(s: string, i: int64, n: int64) -> int64 {
+    e: int64 <- exponent(byte_or_end(s, i));
+    c: int64 <- byte_or_end(s, i + 1);
+    decimal: boolean <- c == 66 or c == 68;
+    size: int64 <- case decimal of {
+        true -> 2;
+        false -> case c == 105 and byte_or_end(s, i + 2) == 66 of { true -> 3; false -> 1 }
+    };
+    case e < 0 or i + size < length_bytes(s) of {
+        true -> 0 - 1;
+        false -> case e == 0 of {
+            true -> times(n, 512);
+            false -> power(n, case decimal of { true -> 1000; false -> 1024 }, e)
+        }
+    }
+}
+
+fn digits(s: string, i: int64, n: int64) -> int64 {
+    c: int64 <- byte_or_end(s, i);
+    case c >= 48 and c <= 57 of {
+        true -> digits(s, i + 1, plus_digit(n, c - 48));
+        false -> case c < 0 of {
+            true -> n;
+            false -> scaled(s, i, n)
+        }
+    }
+}
+
+// The number s stands for, or -1 when it is none. A suffix alone is one of it. A number too
+// big becomes the biggest one.
+fn parse(s: string) -> int64 {
+    i: int64 <- case byte_or_end(s, 0) == 43 of { true -> 1; false -> 0 };
+    c: int64 <- byte_or_end(s, i);
+    case c < 0 of {
+        true -> 0 - 1;
+        false -> case c >= 48 and c <= 57 of {
+            true -> digits(s, i, 0);
+            false -> case i == 0 of { true -> scaled(s, 0, 1); false -> 0 - 1 }
+        }
+    }
+}

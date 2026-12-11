@@ -1,0 +1,216 @@
+// tail_keep: the end of what has been read, as much of it as may still have to be printed.
+//
+// An actor's whole state is copied at each message, so text kept in the printer's own state
+// would be copied again for every chunk read. Here only the newest bytes, under 64 KiB, stay
+// there. Once there are more they go to a block: an actor that holds them until it is told to
+// write them, or to hold something else. The printer keeps the blocks in a queue, each with its
+// number of units: its bytes, or its line ends. A block that is no longer needed is used again;
+// none is ended, as Silica reports the end of an actor on standard error.
+//
+//   pieces   the newest text, not in a block yet, the last piece first
+//   held     the bytes in pieces         loose    the units in them
+//   front    the oldest blocks, the oldest first
+//   back     the rest, the newest first
+//   total    the units in all of it
+//   spare    blocks to use again
+//   partial  whether the text stops in the middle of a line
+module tail_keep;
+
+export nothing/0;
+export emptied/1;
+export add/3;
+export ending/2;
+export write_next/2;
+export after/3;
+export units/2;
+
+use io;
+use tail_text;
+
+fn none() -> List[{ ref: actor_ref, n: int64 }, mem(normal)] {
+    sequence proc[mem(normal)]
+        xs: List[{ ref: actor_ref, n: int64 }, mem(normal)] <- empty[{ ref: actor_ref, n: int64 }, mem(normal)]()
+    produces
+        pure xs
+    end
+}
+
+fn push(b: { ref: actor_ref, n: int64 }, xs: List[{ ref: actor_ref, n: int64 }, mem(normal)]) -> List[{ ref: actor_ref, n: int64 }, mem(normal)] {
+    sequence proc[mem(normal)]
+        more: List[{ ref: actor_ref, n: int64 }, mem(normal)] <- prepend[{ ref: actor_ref, n: int64 }, mem(normal)](b, xs)
+    produces
+        pure more
+    end
+}
+
+fn reversed(xs: List[{ ref: actor_ref, n: int64 }, mem(normal)], acc: List[{ ref: actor_ref, n: int64 }, mem(normal)]) -> List[{ ref: actor_ref, n: int64 }, mem(normal)] {
+    case xs of {
+        []: List[{ ref: actor_ref, n: int64 }, mem(normal)] -> acc;
+        [h: { ref: actor_ref, n: int64 }, t: List[{ ref: actor_ref, n: int64 }, mem(normal)]] -> reversed(t, push(h, acc))
+    }
+}
+
+fn nothing() -> { pieces: List[string, mem(normal)], held: int64, loose: int64, front: List[{ ref: actor_ref, n: int64 }, mem(normal)], back: List[{ ref: actor_ref, n: int64 }, mem(normal)], total: int64, spare: List[{ ref: actor_ref, n: int64 }, mem(normal)], partial: boolean } {
+    emptied(none())
+}
+
+// A queue with only spare blocks.
+fn emptied(spare: List[{ ref: actor_ref, n: int64 }, mem(normal)]) -> { pieces: List[string, mem(normal)], held: int64, loose: int64, front: List[{ ref: actor_ref, n: int64 }, mem(normal)], back: List[{ ref: actor_ref, n: int64 }, mem(normal)], total: int64, spare: List[{ ref: actor_ref, n: int64 }, mem(normal)], partial: boolean } {
+    { pieces: tail_text@none(), held: 0, loose: 0, front: none(), back: none(), total: 0, spare: spare, partial: false }
+}
+
+// ---- units ----------------------------------------------------------------------------------
+
+// n, and how many bytes of s from i up to stop are c.
+fn occurrences(s: string, i: int64, stop: int64, c: int64, n: int64) -> int64 {
+    case i >= stop of {
+        true -> n;
+        false -> case tail_text@at(s, i) == c of {
+            true -> occurrences(s, i + 1, stop, c, n + 1);
+            false -> occurrences(s, i + 1, stop, c, n)
+        }
+    }
+}
+
+// The index just after the n-th c (n is 1 or more) of s from i, which is there.
+fn after_nth(s: string, i: int64, c: int64, n: int64) -> int64 {
+    case tail_text@at(s, i) == c of {
+        false -> after_nth(s, i + 1, c, n);
+        true -> case n of { 1 -> i + 1; _: int64 -> after_nth(s, i + 1, c, n - 1) }
+    }
+}
+
+// How many bytes, or line ends, s has.
+fn units(s: string, o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }) -> int64 {
+    case o.by_byte of {
+        true -> length_bytes(s);
+        false -> occurrences(s, 0, length_bytes(s), o.ends, 0)
+    }
+}
+
+// s without its first n units, which it has.
+fn after(s: string, n: int64, o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }) -> string {
+    case n of {
+        0 -> s;
+        _: int64 -> tail_text@slice(s, case o.by_byte of { true -> n; false -> after_nth(s, 0, o.ends, n) }, length_bytes(s))
+    }
+}
+
+// ---- blocks ---------------------------------------------------------------------------------
+
+// What a block is told: to hold text, in place of what it had, or to write its text without the
+// first skip units, the worker's answer to go to whoever asks.
+fn block(msg: (:hold, string) | (:write, int64, actor_ref), st: { text: string, o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 } }) -> (:no_reply, { text: string, o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 } }) {
+    case msg of {
+        (:hold, text: string) -> (:no_reply, { text: text, o: st.o });
+        (:write, skip: int64, to: actor_ref) -> {
+            _w: boolean <- io@request(:write, to, 0, 1, 0, after(st.text, skip, st.o));
+            (:no_reply, { text: "", o: st.o })
+        }
+    }
+}
+
+fn new_block(text: string, o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }) -> actor_ref {
+    sequence proc[concurrency]
+        b: actor_ref <- spawn({ text: text, o: o }, block, stack_policy(0, :release_on_return), state_policy(:keep_state_area))
+    produces
+        pure b
+    end
+}
+
+fn hold(b: actor_ref, text: string) -> actor_ref {
+    sequence proc[concurrency]
+        _: boolean <- cast(b, (:hold, text) impl ActorMessage {})
+    produces
+        pure b
+    end
+}
+
+fn write(b: actor_ref, skip: int64, to: actor_ref) -> boolean {
+    sequence proc[concurrency]
+        r: boolean <- cast(b, (:write, skip, to) impl ActorMessage {})
+    produces
+        pure r
+    end
+}
+
+// ---- the queue ------------------------------------------------------------------------------
+
+// The piece s in front of the list pieces. Small ones are joined to the one before while that is
+// not longer, so that text that comes a byte at a time does not take a list node for each, and a
+// byte is copied for it only a few times.
+fn gathered(s: string, pieces: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case pieces of {
+        []: List[string, mem(normal)] -> tail_text@push(s, pieces);
+        [h: string, t: List[string, mem(normal)]] -> case length_bytes(h) <= length_bytes(s) of {
+            true -> gathered(tail_text@joined(tail_text@push(h, tail_text@push(s, tail_text@none()))), t);
+            false -> tail_text@push(s, pieces)
+        }
+    }
+}
+
+// q with the pieces made into a block.
+fn sealed(q: { pieces: List[string, mem(normal)], held: int64, loose: int64, front: List[{ ref: actor_ref, n: int64 }, mem(normal)], back: List[{ ref: actor_ref, n: int64 }, mem(normal)], total: int64, spare: List[{ ref: actor_ref, n: int64 }, mem(normal)], partial: boolean }, o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }) -> { pieces: List[string, mem(normal)], held: int64, loose: int64, front: List[{ ref: actor_ref, n: int64 }, mem(normal)], back: List[{ ref: actor_ref, n: int64 }, mem(normal)], total: int64, spare: List[{ ref: actor_ref, n: int64 }, mem(normal)], partial: boolean } {
+    text: string <- tail_text@joined(tail_text@reversed(q.pieces, tail_text@none()));
+    u: { at: actor_ref, spare: List[{ ref: actor_ref, n: int64 }, mem(normal)] } <- case q.spare of {
+        []: List[{ ref: actor_ref, n: int64 }, mem(normal)] -> { at: new_block(text, o), spare: q.spare };
+        [h: { ref: actor_ref, n: int64 }, t: List[{ ref: actor_ref, n: int64 }, mem(normal)]] -> { at: hold(h.ref, text), spare: t }
+    };
+    { pieces: tail_text@none(), held: 0, loose: 0, front: q.front, back: push({ ref: u.at, n: q.loose }, q.back), total: q.total, spare: u.spare, partial: q.partial }
+}
+
+// q without the oldest blocks that have none of its last need units.
+fn trimmed(q: { pieces: List[string, mem(normal)], held: int64, loose: int64, front: List[{ ref: actor_ref, n: int64 }, mem(normal)], back: List[{ ref: actor_ref, n: int64 }, mem(normal)], total: int64, spare: List[{ ref: actor_ref, n: int64 }, mem(normal)], partial: boolean }, need: int64) -> { pieces: List[string, mem(normal)], held: int64, loose: int64, front: List[{ ref: actor_ref, n: int64 }, mem(normal)], back: List[{ ref: actor_ref, n: int64 }, mem(normal)], total: int64, spare: List[{ ref: actor_ref, n: int64 }, mem(normal)], partial: boolean } {
+    case q.front of {
+        []: List[{ ref: actor_ref, n: int64 }, mem(normal)] -> case q.back of {
+            []: List[{ ref: actor_ref, n: int64 }, mem(normal)] -> q;
+            [_h: { ref: actor_ref, n: int64 }, _t: List[{ ref: actor_ref, n: int64 }, mem(normal)]] -> trimmed({ pieces: q.pieces, held: q.held, loose: q.loose, front: reversed(q.back, none()), back: none(), total: q.total, spare: q.spare, partial: q.partial }, need)
+        };
+        [h: { ref: actor_ref, n: int64 }, t: List[{ ref: actor_ref, n: int64 }, mem(normal)]] -> case q.total - h.n >= need of {
+            true -> trimmed({ pieces: q.pieces, held: q.held, loose: q.loose, front: t, back: q.back, total: q.total - h.n, spare: push(h, q.spare), partial: q.partial }, need);
+            false -> q
+        }
+    }
+}
+
+// q with the chunk s (not empty) after it, and without what will not be printed. To find the
+// start of the last count lines takes the end of the line before them too.
+fn add(q: { pieces: List[string, mem(normal)], held: int64, loose: int64, front: List[{ ref: actor_ref, n: int64 }, mem(normal)], back: List[{ ref: actor_ref, n: int64 }, mem(normal)], total: int64, spare: List[{ ref: actor_ref, n: int64 }, mem(normal)], partial: boolean }, s: string, o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }) -> { pieces: List[string, mem(normal)], held: int64, loose: int64, front: List[{ ref: actor_ref, n: int64 }, mem(normal)], back: List[{ ref: actor_ref, n: int64 }, mem(normal)], total: int64, spare: List[{ ref: actor_ref, n: int64 }, mem(normal)], partial: boolean } {
+    n: int64 <- units(s, o);
+    need: int64 <- case o.by_byte of { true -> o.count; false -> o.count + 1 };
+    ended: boolean <- tail_text@at(s, length_bytes(s) - 1) == o.ends;
+    partial: boolean <- case o.by_byte or ended of { true -> false; false -> true };
+    more: { pieces: List[string, mem(normal)], held: int64, loose: int64, front: List[{ ref: actor_ref, n: int64 }, mem(normal)], back: List[{ ref: actor_ref, n: int64 }, mem(normal)], total: int64, spare: List[{ ref: actor_ref, n: int64 }, mem(normal)], partial: boolean } <- { pieces: gathered(s, q.pieces), held: q.held + length_bytes(s), loose: q.loose + n, front: q.front, back: q.back, total: q.total + n, spare: q.spare, partial: partial };
+    trimmed(case more.held >= 65536 of { true -> sealed(more, o); false -> more }, need)
+}
+
+// blocks without the first n units: the blocks that have more, and how many to leave out of the
+// first of them, in total.
+fn from_unit(blocks: List[{ ref: actor_ref, n: int64 }, mem(normal)], n: int64, spare: List[{ ref: actor_ref, n: int64 }, mem(normal)]) -> { pieces: List[string, mem(normal)], held: int64, loose: int64, front: List[{ ref: actor_ref, n: int64 }, mem(normal)], back: List[{ ref: actor_ref, n: int64 }, mem(normal)], total: int64, spare: List[{ ref: actor_ref, n: int64 }, mem(normal)], partial: boolean } {
+    case blocks of {
+        []: List[{ ref: actor_ref, n: int64 }, mem(normal)] -> emptied(spare);
+        [h: { ref: actor_ref, n: int64 }, t: List[{ ref: actor_ref, n: int64 }, mem(normal)]] -> case h.n < n of {
+            true -> from_unit(t, n - h.n, push(h, spare));
+            false -> { pieces: tail_text@none(), held: 0, loose: 0, front: blocks, back: none(), total: n, spare: spare, partial: false }
+        }
+    }
+}
+
+// When all has been read: what is to be printed, for write_next.
+fn ending(q: { pieces: List[string, mem(normal)], held: int64, loose: int64, front: List[{ ref: actor_ref, n: int64 }, mem(normal)], back: List[{ ref: actor_ref, n: int64 }, mem(normal)], total: int64, spare: List[{ ref: actor_ref, n: int64 }, mem(normal)], partial: boolean }, o: { count: int64, over: boolean, by_byte: boolean, ends: int64, headers: int64 }) -> { pieces: List[string, mem(normal)], held: int64, loose: int64, front: List[{ ref: actor_ref, n: int64 }, mem(normal)], back: List[{ ref: actor_ref, n: int64 }, mem(normal)], total: int64, spare: List[{ ref: actor_ref, n: int64 }, mem(normal)], partial: boolean } {
+    all: { pieces: List[string, mem(normal)], held: int64, loose: int64, front: List[{ ref: actor_ref, n: int64 }, mem(normal)], back: List[{ ref: actor_ref, n: int64 }, mem(normal)], total: int64, spare: List[{ ref: actor_ref, n: int64 }, mem(normal)], partial: boolean } <- case q.held of { 0 -> q; _: int64 -> sealed(q, o) };
+    lines: int64 <- case q.partial of { true -> q.total + 1; false -> q.total };
+    from_unit(reversed(reversed(all.front, none()), reversed(all.back, none())), case lines > o.count of { true -> lines - o.count; false -> 0 }, all.spare)
+}
+
+// Has the first block of an ending written; the worker's answer goes to me. The result is the
+// rest, and whether there was one.
+fn write_next(q: { pieces: List[string, mem(normal)], held: int64, loose: int64, front: List[{ ref: actor_ref, n: int64 }, mem(normal)], back: List[{ ref: actor_ref, n: int64 }, mem(normal)], total: int64, spare: List[{ ref: actor_ref, n: int64 }, mem(normal)], partial: boolean }, me: actor_ref) -> { some: boolean, rest: { pieces: List[string, mem(normal)], held: int64, loose: int64, front: List[{ ref: actor_ref, n: int64 }, mem(normal)], back: List[{ ref: actor_ref, n: int64 }, mem(normal)], total: int64, spare: List[{ ref: actor_ref, n: int64 }, mem(normal)], partial: boolean } } {
+    case q.front of {
+        []: List[{ ref: actor_ref, n: int64 }, mem(normal)] -> { some: false, rest: q };
+        [h: { ref: actor_ref, n: int64 }, t: List[{ ref: actor_ref, n: int64 }, mem(normal)]] -> {
+            _: boolean <- write(h.ref, q.total, me);
+            { some: true, rest: from_unit(t, 0, push(h, q.spare)) }
+        }
+    }
+}

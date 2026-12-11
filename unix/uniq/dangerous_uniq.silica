@@ -1,0 +1,271 @@
+// uniq: print lines without their repeats, in Silica.
+//
+//   silica run unix/uniq -- [-cdDiuz] [-f N] [-s N] [-w N] [input]
+//
+// It does what GNU uniq does, option for option, but cannot write to a file; see README.md.
+//
+// Silica has no built-in for reading a file, so the FFI worker of extension-io (ext/io,
+// installed with `silica install io`) does it. The reader actor below casts it one request at
+// a time and goes on when the answer comes back as an (:io_reply, raw) message:
+//
+//   :open    open the input
+//   :read    read a chunk, which uniq_lines@feed turns into what to print,
+//   :write   and write that, then read the next
+//   :flush   at the end, write what uniq_lines still held back
+//
+// Exit status: 0 when everything was printed, else 1.
+module dangerous_uniq;
+
+use io;
+use dangerous_io;
+use uniq_options;
+use uniq_lines;
+
+// ---- output ---------------------------------------------------------------------------------
+
+fn say(s: string) -> atom {
+    sequence proc[device_io]
+        o: atom <- println(s)
+    produces
+        pure o
+    end
+}
+
+fn warn(s: string) -> atom {
+    sequence proc[device_io]
+        o: atom <- println_stderr(concat("uniq: ", s))
+    produces
+        pure o
+    end
+}
+
+fn failure(message: string) -> int64 {
+    _m: atom <- warn(message);
+    1
+}
+
+fn usage_error(message: string) -> int64 {
+    sequence proc[device_io]
+        _m: atom <- warn(message);
+        _t: atom <- println_stderr("Try 'uniq --help' for more information.")
+    produces
+        pure 1
+    end
+}
+
+fn help() -> int64 {
+    _h0: atom <- say("Usage: uniq [OPTION]... [INPUT]");
+    _h1: atom <- say("Print INPUT without the adjacent lines that repeat the one before.");
+    _h2: atom <- say("");
+    _h3: atom <- say("With no INPUT, or when INPUT is -, read standard input.");
+    _h4: atom <- say("With no options, a run of matching lines is printed as its first.");
+    _h5: atom <- say("");
+    _h6: atom <- say("  -c, --count           prefix lines by the number of occurrences");
+    _h7: atom <- say("  -d, --repeated        only print duplicate lines, one for each group");
+    _h8: atom <- say("  -D                    print all duplicate lines");
+    _h9: atom <- say("      --all-repeated[=METHOD]  like -D, but allow separating groups");
+    _h10: atom <- say("                                 with an empty line;");
+    _h11: atom <- say("                                 METHOD={none(default),prepend,separate}");
+    _h12: atom <- say("  -f, --skip-fields=N   avoid comparing the first N fields");
+    _h13: atom <- say("      --group[=METHOD]  show all items, separating groups with an empty line;");
+    _h14: atom <- say("                          METHOD={separate(default),prepend,append,both}");
+    _h15: atom <- say("  -i, --ignore-case     ignore differences in case when comparing");
+    _h16: atom <- say("  -s, --skip-chars=N    avoid comparing the first N bytes");
+    _h17: atom <- say("  -u, --unique          only print unique lines");
+    _h18: atom <- say("  -z, --zero-terminated     line delimiter is NUL, not newline");
+    _h19: atom <- say("  -w, --check-chars=N   compare no more than N bytes in lines");
+    _h20: atom <- say("      --help        display this help and exit");
+    _h21: atom <- say("      --version     output version information and exit");
+    _h22: atom <- say("");
+    _h23: atom <- say("A field is a run of blanks (usually spaces and/or tabs), then non-blank");
+    _h24: atom <- say("characters.  Fields are skipped before bytes.");
+    0
+}
+
+// ---- the reader -----------------------------------------------------------------------------
+//
+// Its state:
+//   o      the options           file    the input's name
+//   fd     its descriptor        phase   the request it waits for
+//   lines  where in the text it is (uniq_lines)
+
+fn mk(st: { o: { delim: int64, count: boolean, single: boolean, first: boolean, later: boolean, delimit: atom, group: atom, icase: boolean, fields: int64, chars: int64, width: int64, chosen: boolean, digits: boolean }, file: string, fd: int64, phase: atom, lines: { keep: string, prev: int64, scanned: int64, count: int64, begun: boolean } }, fd: int64, phase: atom, lines: { keep: string, prev: int64, scanned: int64, count: int64, begun: boolean }) -> { o: { delim: int64, count: boolean, single: boolean, first: boolean, later: boolean, delimit: atom, group: atom, icase: boolean, fields: int64, chars: int64, width: int64, chosen: boolean, digits: boolean }, file: string, fd: int64, phase: atom, lines: { keep: string, prev: int64, scanned: int64, count: int64, begun: boolean } } {
+    { o: st.o, file: st.file, fd: fd, phase: phase, lines: lines }
+}
+
+fn ask(op: atom, me: actor_ref, a: int64, b: int64, text: string) -> boolean {
+    io@request(op, me, 0, a, b, text)
+}
+
+fn finish(st: { o: { delim: int64, count: boolean, single: boolean, first: boolean, later: boolean, delimit: atom, group: atom, icase: boolean, fields: int64, chars: int64, width: int64, chosen: boolean, digits: boolean }, file: string, fd: int64, phase: atom, lines: { keep: string, prev: int64, scanned: int64, count: int64, begun: boolean } }, status: int64) -> { o: { delim: int64, count: boolean, single: boolean, first: boolean, later: boolean, delimit: atom, group: atom, icase: boolean, fields: int64, chars: int64, width: int64, chosen: boolean, digits: boolean }, file: string, fd: int64, phase: atom, lines: { keep: string, prev: int64, scanned: int64, count: int64, begun: boolean } } {
+    sequence proc[concurrency]
+        _: boolean <- cast_exit(status)
+    produces
+        pure mk(st, st.fd, :done, st.lines)
+    end
+}
+
+fn fail(st: { o: { delim: int64, count: boolean, single: boolean, first: boolean, later: boolean, delimit: atom, group: atom, icase: boolean, fields: int64, chars: int64, width: int64, chosen: boolean, digits: boolean }, file: string, fd: int64, phase: atom, lines: { keep: string, prev: int64, scanned: int64, count: int64, begun: boolean } }, message: string) -> { o: { delim: int64, count: boolean, single: boolean, first: boolean, later: boolean, delimit: atom, group: atom, icase: boolean, fields: int64, chars: int64, width: int64, chosen: boolean, digits: boolean }, file: string, fd: int64, phase: atom, lines: { keep: string, prev: int64, scanned: int64, count: int64, begun: boolean } } {
+    _: atom <- warn(message);
+    finish(st, 1)
+}
+
+fn open(st: { o: { delim: int64, count: boolean, single: boolean, first: boolean, later: boolean, delimit: atom, group: atom, icase: boolean, fields: int64, chars: int64, width: int64, chosen: boolean, digits: boolean }, file: string, fd: int64, phase: atom, lines: { keep: string, prev: int64, scanned: int64, count: int64, begun: boolean } }, me: actor_ref) -> { o: { delim: int64, count: boolean, single: boolean, first: boolean, later: boolean, delimit: atom, group: atom, icase: boolean, fields: int64, chars: int64, width: int64, chosen: boolean, digits: boolean }, file: string, fd: int64, phase: atom, lines: { keep: string, prev: int64, scanned: int64, count: int64, begun: boolean } } {
+    _: boolean <- case st.file == "-" of {
+        true -> ask(:stdin, me, 0, 0, "");
+        false -> ask(:open, me, 0, 0, st.file)
+    };
+    st
+}
+
+// How much to read: a line that is long already is likely to go on.
+fn chunk_size(kept: int64) -> int64 {
+    case kept < 65536 of {
+        true -> 65536;
+        false -> case kept > 1048576 of { true -> 1048576; false -> kept }
+    }
+}
+
+fn read_more(st: { o: { delim: int64, count: boolean, single: boolean, first: boolean, later: boolean, delimit: atom, group: atom, icase: boolean, fields: int64, chars: int64, width: int64, chosen: boolean, digits: boolean }, file: string, fd: int64, phase: atom, lines: { keep: string, prev: int64, scanned: int64, count: int64, begun: boolean } }, me: actor_ref) -> { o: { delim: int64, count: boolean, single: boolean, first: boolean, later: boolean, delimit: atom, group: atom, icase: boolean, fields: int64, chars: int64, width: int64, chosen: boolean, digits: boolean }, file: string, fd: int64, phase: atom, lines: { keep: string, prev: int64, scanned: int64, count: int64, begun: boolean } } {
+    _: boolean <- ask(:read, me, st.fd, chunk_size(length_bytes(st.lines.keep)), "");
+    mk(st, st.fd, :read, st.lines)
+}
+
+fn on_open(r: { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string }, st: { o: { delim: int64, count: boolean, single: boolean, first: boolean, later: boolean, delimit: atom, group: atom, icase: boolean, fields: int64, chars: int64, width: int64, chosen: boolean, digits: boolean }, file: string, fd: int64, phase: atom, lines: { keep: string, prev: int64, scanned: int64, count: int64, begun: boolean } }, me: actor_ref) -> { o: { delim: int64, count: boolean, single: boolean, first: boolean, later: boolean, delimit: atom, group: atom, icase: boolean, fields: int64, chars: int64, width: int64, chosen: boolean, digits: boolean }, file: string, fd: int64, phase: atom, lines: { keep: string, prev: int64, scanned: int64, count: int64, begun: boolean } } {
+    case r.ok of {
+        true -> read_more(mk(st, r.value, :read, st.lines), me);
+        false -> fail(st, concat(st.file, concat(": ", r.error_text)))
+    }
+}
+
+fn on_end(st: { o: { delim: int64, count: boolean, single: boolean, first: boolean, later: boolean, delimit: atom, group: atom, icase: boolean, fields: int64, chars: int64, width: int64, chosen: boolean, digits: boolean }, file: string, fd: int64, phase: atom, lines: { keep: string, prev: int64, scanned: int64, count: int64, begun: boolean } }, me: actor_ref) -> { o: { delim: int64, count: boolean, single: boolean, first: boolean, later: boolean, delimit: atom, group: atom, icase: boolean, fields: int64, chars: int64, width: int64, chosen: boolean, digits: boolean }, file: string, fd: int64, phase: atom, lines: { keep: string, prev: int64, scanned: int64, count: int64, begun: boolean } } {
+    last: string <- uniq_lines@finish(st.o, st.lines);
+    case last == "" of {
+        true -> finish(st, 0);
+        false -> {
+            _: boolean <- ask(:write, me, 1, 0, last);
+            mk(st, st.fd, :flush, st.lines)
+        }
+    }
+}
+
+fn on_read(r: { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string }, st: { o: { delim: int64, count: boolean, single: boolean, first: boolean, later: boolean, delimit: atom, group: atom, icase: boolean, fields: int64, chars: int64, width: int64, chosen: boolean, digits: boolean }, file: string, fd: int64, phase: atom, lines: { keep: string, prev: int64, scanned: int64, count: int64, begun: boolean } }, me: actor_ref) -> { o: { delim: int64, count: boolean, single: boolean, first: boolean, later: boolean, delimit: atom, group: atom, icase: boolean, fields: int64, chars: int64, width: int64, chosen: boolean, digits: boolean }, file: string, fd: int64, phase: atom, lines: { keep: string, prev: int64, scanned: int64, count: int64, begun: boolean } } {
+    case r.ok of {
+        false -> fail(st, concat(concat("error reading '", st.file), concat("': ", r.error_text)));
+        true -> case r.value == 0 of {
+            true -> on_end(st, me);
+            false -> {
+                f: { text: string, state: { keep: string, prev: int64, scanned: int64, count: int64, begun: boolean } } <- uniq_lines@feed(io@text(r.body), st.o, st.lines);
+                moved: { o: { delim: int64, count: boolean, single: boolean, first: boolean, later: boolean, delimit: atom, group: atom, icase: boolean, fields: int64, chars: int64, width: int64, chosen: boolean, digits: boolean }, file: string, fd: int64, phase: atom, lines: { keep: string, prev: int64, scanned: int64, count: int64, begun: boolean } } <- mk(st, st.fd, :write, f.state);
+                case f.text == "" of {
+                    true -> read_more(moved, me);
+                    false -> {
+                        _: boolean <- ask(:write, me, 1, 0, f.text);
+                        moved
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn on_write(r: { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string }, st: { o: { delim: int64, count: boolean, single: boolean, first: boolean, later: boolean, delimit: atom, group: atom, icase: boolean, fields: int64, chars: int64, width: int64, chosen: boolean, digits: boolean }, file: string, fd: int64, phase: atom, lines: { keep: string, prev: int64, scanned: int64, count: int64, begun: boolean } }, me: actor_ref) -> { o: { delim: int64, count: boolean, single: boolean, first: boolean, later: boolean, delimit: atom, group: atom, icase: boolean, fields: int64, chars: int64, width: int64, chosen: boolean, digits: boolean }, file: string, fd: int64, phase: atom, lines: { keep: string, prev: int64, scanned: int64, count: int64, begun: boolean } } {
+    case r.ok of {
+        false -> fail(st, concat("write error: ", r.error_text));
+        true -> case st.phase == :flush of {
+            true -> finish(st, 0);
+            false -> read_more(st, me)
+        }
+    }
+}
+
+// One answer from the worker.
+fn step(r: { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string }, st: { o: { delim: int64, count: boolean, single: boolean, first: boolean, later: boolean, delimit: atom, group: atom, icase: boolean, fields: int64, chars: int64, width: int64, chosen: boolean, digits: boolean }, file: string, fd: int64, phase: atom, lines: { keep: string, prev: int64, scanned: int64, count: int64, begun: boolean } }, me: actor_ref) -> { o: { delim: int64, count: boolean, single: boolean, first: boolean, later: boolean, delimit: atom, group: atom, icase: boolean, fields: int64, chars: int64, width: int64, chosen: boolean, digits: boolean }, file: string, fd: int64, phase: atom, lines: { keep: string, prev: int64, scanned: int64, count: int64, begun: boolean } } {
+    case st.phase of {
+        :open -> on_open(r, st, me);
+        :read -> on_read(r, st, me);
+        :write -> on_write(r, st, me);
+        :flush -> on_write(r, st, me);
+        _: atom -> st
+    }
+}
+
+// The answer's bytes come from C, so they are external-danger-touched: they are re-created
+// here, in the handler that receives them, before anything reads them.
+fn reader(msg: (:io_reply, string) | (:start, int64), st: { o: { delim: int64, count: boolean, single: boolean, first: boolean, later: boolean, delimit: atom, group: atom, icase: boolean, fields: int64, chars: int64, width: int64, chosen: boolean, digits: boolean }, file: string, fd: int64, phase: atom, lines: { keep: string, prev: int64, scanned: int64, count: int64, begun: boolean } }) -> (:no_reply, { o: { delim: int64, count: boolean, single: boolean, first: boolean, later: boolean, delimit: atom, group: atom, icase: boolean, fields: int64, chars: int64, width: int64, chosen: boolean, digits: boolean }, file: string, fd: int64, phase: atom, lines: { keep: string, prev: int64, scanned: int64, count: int64, begun: boolean } }) {
+    case msg of {
+        (:start, _n: int64) -> {
+            sequence proc[concurrency]
+                me: actor_ref <- self();
+                after: { o: { delim: int64, count: boolean, single: boolean, first: boolean, later: boolean, delimit: atom, group: atom, icase: boolean, fields: int64, chars: int64, width: int64, chosen: boolean, digits: boolean }, file: string, fd: int64, phase: atom, lines: { keep: string, prev: int64, scanned: int64, count: int64, begun: boolean } } <- open(st, me)
+            produces
+                pure (:no_reply, after)
+            end
+        };
+        (:io_reply, raw: string) -> {
+            sequence proc[transport, concurrency]
+                me: actor_ref <- self();
+                rc: (:ok, string) | (:rejected, atom) <- recreate(raw, { max_bytes: 1049600 });
+                after: { o: { delim: int64, count: boolean, single: boolean, first: boolean, later: boolean, delimit: atom, group: atom, icase: boolean, fields: int64, chars: int64, width: int64, chosen: boolean, digits: boolean }, file: string, fd: int64, phase: atom, lines: { keep: string, prev: int64, scanned: int64, count: int64, begun: boolean } } <- case rc of {
+                    (:ok, text: string) -> step(io@decode(text), st, me);
+                    (:rejected, _why: atom) -> step(io@decode(""), st, me)
+                }
+            produces
+                pure (:no_reply, after)
+            end
+        }
+    }
+}
+
+// ---- main -----------------------------------------------------------------------------------
+
+// If an actor fails, its report goes to standard error and the program ends with status 1.
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[device_io, concurrency]
+        _w: atom <- println_stderr(report);
+        _e: boolean <- cast_exit(1)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// Starts the worker and the reader; the reader ends the program.
+fn start(o: { delim: int64, count: boolean, single: boolean, first: boolean, later: boolean, delimit: atom, group: atom, icase: boolean, fields: int64, chars: int64, width: int64, chosen: boolean, digits: boolean }, file: string) -> boolean {
+    sequence proc[concurrency]
+        rep: actor_ref <- spawn(0, reporter, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _r: atom <- register_failure_reporter(rep);
+        _w: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_io@worker, :dangerous_io_worker, stack_policy(0, :keep_high_water), state_policy(:keep_state_area));
+        me: actor_ref <- spawn({ o: o, file: file, fd: 0, phase: :open, lines: uniq_lines@start() }, reader, stack_policy(0, :keep_high_water), state_policy(:keep_state_area));
+        _s: boolean <- cast(me, (:start, 0) impl ActorMessage {})
+    produces
+        pure true
+    end
+}
+
+// Waiting in wait_for_exit is safe here though it reads standard input, which is uniq's data:
+// using dangerous_io has moved that to another descriptor (its SPEC.md, 1.5).
+fn main() -> int64 {
+    sequence proc[device_io, concurrency]
+        args: List[string, mem(normal)] <- program_args();
+        p: { opts: { delim: int64, count: boolean, single: boolean, first: boolean, later: boolean, delimit: atom, group: atom, icase: boolean, fields: int64, chars: int64, width: int64, chosen: boolean, digits: boolean }, file: string, act: atom, bad: string } <- uniq_options@parse(args);
+        started: boolean <- case p.act == :run of { true -> start(p.opts, p.file); false -> false };
+        code: int64 <- case started of {
+            true -> wait_for_exit();
+            false -> case p.act of {
+                :help -> help();
+                :version -> {
+                    _: atom <- say("uniq (silica-examples) 1.0");
+                    0
+                };
+                :fail -> failure(p.bad);
+                _: atom -> usage_error(p.bad)
+            }
+        }
+    produces
+        pure code
+    end
+}

@@ -1,0 +1,98 @@
+// ln_relative: what a symbolic link has to say to lead from where it is to a file (-r).
+module ln_relative;
+
+use ln_text;
+use ln_sys;
+
+export from_link/2;
+
+// The real path that names leads to from the folder at, where at is the names of a real path,
+// the last first. Symbolic links are followed, and names that are not there taken as they
+// are. hops is how many links may still be followed: below 0 there were too many.
+fn real(names: List[string, mem(normal)], at: List[string, mem(normal)], hops: int64) -> { ok: boolean, at: List[string, mem(normal)] } {
+    case hops < 0 of {
+        true -> { ok: false, at: at };
+        false -> case names of {
+            []: List[string, mem(normal)] -> { ok: true, at: at };
+            [h: string, t: List[string, mem(normal)]] -> case h of {
+                "" -> real(t, at, hops);
+                "." -> real(t, at, hops);
+                ".." -> real(t, ln_text@rest(at), hops);
+                _: string -> real_name(h, t, at, hops)
+            }
+        }
+    }
+}
+
+fn real_name(h: string, t: List[string, mem(normal)], at: List[string, mem(normal)], hops: int64) -> { ok: boolean, at: List[string, mem(normal)] } {
+    here: List[string, mem(normal)] <- ln_text@push(h, at);
+    says: string <- ln_sys@read_link(spelled_out(here));
+    case says == "" of {
+        true -> real(t, here, hops);
+        false -> {
+            start: List[string, mem(normal)] <- case starts_with(says, "/") of { true -> ln_text@no_strings(); false -> at };
+            real(followed_by(ln_text@split(says, 47), t), start, hops - 1)
+        }
+    }
+}
+
+fn followed_by(xs: List[string, mem(normal)], ys: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case xs of {
+        []: List[string, mem(normal)] -> ys;
+        [h: string, t: List[string, mem(normal)]] -> ln_text@push(h, followed_by(t, ys))
+    }
+}
+
+// The path whose names, the last first, are xs.
+fn spelled_out(xs: List[string, mem(normal)]) -> string {
+    case xs of {
+        []: List[string, mem(normal)] -> "";
+        [h: string, t: List[string, mem(normal)]] -> concat(concat(spelled_out(t), "/"), h)
+    }
+}
+
+fn real_path(path: string) -> { ok: boolean, at: List[string, mem(normal)] } {
+    full: string <- case starts_with(path, "/") of {
+        true -> path;
+        false -> concat(concat(ln_sys@cwd(), "/"), path)
+    };
+    real(ln_text@split(full, 47), ln_text@no_strings(), 40)
+}
+
+fn down(names: List[string, mem(normal)]) -> string {
+    case names of {
+        []: List[string, mem(normal)] -> "";
+        [h: string, t: List[string, mem(normal)]] -> case ln_text@count(t) == 0 of {
+            true -> h;
+            false -> concat(concat(h, "/"), down(t))
+        }
+    }
+}
+
+fn up(names: List[string, mem(normal)], rest: string) -> string {
+    case names of {
+        []: List[string, mem(normal)] -> rest;
+        [_h: string, t: List[string, mem(normal)]] -> up(t, case rest == "" of { true -> ".."; false -> concat("../", rest) })
+    }
+}
+
+// The way from the folder dir to the file, both as names from "/" down.
+fn way(dir: List[string, mem(normal)], file: List[string, mem(normal)]) -> string {
+    case ln_text@count(dir) > 0 and ln_text@count(file) > 0 and ln_text@first(dir) == ln_text@first(file) of {
+        true -> way(ln_text@rest(dir), ln_text@rest(file));
+        false -> up(dir, down(file))
+    }
+}
+
+// The text for the link dst to lead to src. When that cannot be told, it is src.
+fn from_link(src: string, dst: string) -> string {
+    file: { ok: boolean, at: List[string, mem(normal)] } <- real_path(src);
+    dir: { ok: boolean, at: List[string, mem(normal)] } <- real_path(ln_text@parent(dst));
+    case src != "" and file.ok and dir.ok of {
+        false -> src;
+        true -> {
+            path: string <- way(ln_text@reverse(dir.at), ln_text@reverse(file.at));
+            case path == "" of { true -> "."; false -> path }
+        }
+    }
+}

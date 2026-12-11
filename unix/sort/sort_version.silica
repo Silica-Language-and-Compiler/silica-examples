@@ -1,0 +1,130 @@
+// sort_version: the order of -V, where file2 comes before file10. Pure. This is the algorithm of
+// GNU's filevercmp: suffixes such as .tar.gz count only when the rest is the same.
+//
+// The keys are the bytes of s from i up to ie and from j up to je; with fold (-f) small letters
+// count as capitals.
+module sort_version;
+
+use sort_text;
+
+export compare/6;
+
+fn byte(s: string, i: int64, e: int64, fold: int64) -> int64 {
+    case i < e of {
+        true -> case fold of { 0 -> sort_text@at(s, i); _: int64 -> sort_text@upper(sort_text@at(s, i)) };
+        false -> 0 - 1
+    }
+}
+
+fn digit_at(s: string, i: int64, e: int64) -> boolean {
+    sort_text@is_digit(byte(s, i, e, 0))
+}
+
+// '~' is before the end, which is before digits, then letters, then the rest.
+fn order(c: int64) -> int64 {
+    case c < 0 or sort_text@is_alpha(c) of {
+        true -> c;
+        false -> case c == 126 of {
+            true -> 0 - 2;
+            false -> case sort_text@is_digit(c) of { true -> 0; false -> c + 256 }
+        }
+    }
+}
+
+fn skip_zeros(s: string, i: int64, e: int64) -> int64 {
+    case byte(s, i, e, 0) == 48 of { true -> skip_zeros(s, i + 1, e); false -> i }
+}
+
+// Two runs of digits: the longer is more, else the first difference counts.
+fn numbers(s: string, i: int64, ie: int64, j: int64, je: int64, fold: int64, diff: int64) -> int64 {
+    a: boolean <- digit_at(s, i, ie);
+    b: boolean <- digit_at(s, j, je);
+    case a and b of {
+        true -> numbers(s, i + 1, ie, j + 1, je, fold, case diff of { 0 -> sort_text@at(s, i) - sort_text@at(s, j); _: int64 -> diff });
+        false -> case a of {
+            true -> 1;
+            false -> case b of {
+                true -> 0 - 1;
+                false -> case diff of { 0 -> pieces(s, i, ie, j, je, fold); _: int64 -> diff }
+            }
+        }
+    }
+}
+
+fn pieces(s: string, i: int64, ie: int64, j: int64, je: int64, fold: int64) -> int64 {
+    case i >= ie and j >= je of {
+        true -> 0;
+        false -> case (i >= ie or digit_at(s, i, ie)) and (j >= je or digit_at(s, j, je)) of {
+            true -> numbers(s, skip_zeros(s, i, ie), ie, skip_zeros(s, j, je), je, fold, 0);
+            false -> {
+                x: int64 <- order(byte(s, i, ie, fold));
+                y: int64 <- order(byte(s, j, je, fold));
+                case x == y of { true -> pieces(s, i + 1, ie, j + 1, je, fold); false -> x - y }
+            }
+        }
+    }
+}
+
+// ---- suffixes -------------------------------------------------------------------------------
+
+fn letter_at(s: string, i: int64, e: int64) -> boolean {
+    c: int64 <- byte(s, i, e, 0);
+    sort_text@is_alpha(c) or c == 126
+}
+
+fn word_end(s: string, i: int64, e: int64) -> int64 {
+    case letter_at(s, i, e) or digit_at(s, i, e) of { true -> word_end(s, i + 1, e); false -> i }
+}
+
+// Where the suffixes (".tar", ".gz") from i end.
+fn suffixes_end(s: string, i: int64, e: int64) -> int64 {
+    case byte(s, i, e, 0) == 46 and letter_at(s, i + 1, e) of {
+        true -> suffixes_end(s, word_end(s, i + 2, e), e);
+        false -> i
+    }
+}
+
+// Where the suffixes that reach e start, or e. It is never i itself.
+fn stem_end(s: string, i: int64, e: int64) -> int64 {
+    case i + 1 >= e of {
+        true -> e;
+        false -> {
+            after: int64 <- suffixes_end(s, i + 1, e);
+            case after == e of { true -> i + 1; false -> stem_end(s, after, e) }
+        }
+    }
+}
+
+// ---- names ----------------------------------------------------------------------------------
+
+fn name_order(s: string, i: int64, ie: int64, j: int64, je: int64, fold: int64) -> int64 {
+    a: int64 <- stem_end(s, i, ie);
+    b: int64 <- stem_end(s, j, je);
+    diff: int64 <- pieces(s, i, a, j, b, fold);
+    case diff == 0 and (a < ie or b < je) of { true -> pieces(s, i, ie, j, je, fold); false -> diff }
+}
+
+// 0 for the empty key, which comes first, then 1 for ".", 2 for "..", 3 for other names that
+// start with a point, and 4.
+fn rank(s: string, i: int64, e: int64) -> int64 {
+    case i >= e of {
+        true -> 0;
+        false -> case sort_text@at(s, i) == 46 of {
+            false -> 4;
+            true -> case e - i of {
+                1 -> 1;
+                2 -> case sort_text@at(s, i + 1) == 46 of { true -> 2; false -> 3 };
+                _: int64 -> 3
+            }
+        }
+    }
+}
+
+fn compare(s: string, i: int64, ie: int64, j: int64, je: int64, fold: int64) -> int64 {
+    x: int64 <- rank(s, i, ie);
+    y: int64 <- rank(s, j, je);
+    case x == y of {
+        false -> x - y;
+        true -> case x < 3 of { true -> 0; false -> name_order(s, i, ie, j, je, fold) }
+    }
+}

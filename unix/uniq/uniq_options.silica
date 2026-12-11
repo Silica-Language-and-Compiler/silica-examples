@@ -1,0 +1,402 @@
+// uniq_options: the command line of uniq. Pure.
+//
+//   uniq [-cdDiuz] [-f N] [-s N] [-w N] [-N] [+N] [--long-options] [--] [input [-]]
+//
+// Options and operands may be mixed. Short options may be grouped, and a long option may be
+// shortened to any prefix that fits only one. "--" ends the options.
+//
+// The options are one record (Silica has no type aliases, so its type is written out):
+//   delim    the byte that ends a line: 10, or 0 for -z
+//   count    -c
+//   single   print the lines that are not repeated           (not with -d, -D)
+//   first    print one of the lines that are                 (not with -u)
+//   later    and the others too                              (-D)
+//   delimit  the METHOD of -D     group   that of --group     (:none without)
+//   icase    -i     fields  -f     chars  -s     width  -w   (-1: the whole line)
+//   chosen   whether one of -c, -d, -D and -u was given
+//   digits   whether fields comes from the old option -N, which the next digit adds to
+//
+// The result's act is :run, :help, :version, :bad (a wrong command line) or :fail, the last two
+// with the message (after "uniq: ") in bad.
+module uniq_options;
+
+export parse/1;
+
+fn at(s: string, i: int64) -> int64 {
+    sequence proc[transport]
+        b: int64 <- byte_at(s, i)
+    produces
+        pure b
+    end
+}
+
+fn slice(s: string, start: int64, stop: int64) -> string {
+    sequence proc[mem(normal), transport]
+        out: string <- byte_slice(s, start, stop)
+    produces
+        pure out
+    end
+}
+
+fn join3(a: string, b: string, c: string) -> string {
+    concat(concat(a, b), c)
+}
+
+fn no_strings() -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        xs: List[string, mem(normal)] <- empty[string, mem(normal)]()
+    produces
+        pure xs
+    end
+}
+
+fn push(s: string, xs: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        more: List[string, mem(normal)] <- prepend[string, mem(normal)](s, xs)
+    produces
+        pure more
+    end
+}
+
+fn first(xs: List[string, mem(normal)]) -> string {
+    case xs of {
+        []: List[string, mem(normal)] -> "";
+        [h: string, _t: List[string, mem(normal)]] -> h
+    }
+}
+
+fn rest_of(xs: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case xs of {
+        []: List[string, mem(normal)] -> xs;
+        [_h: string, t: List[string, mem(normal)]] -> t
+    }
+}
+
+fn size(xs: List[string, mem(normal)]) -> int64 {
+    case xs of {
+        []: List[string, mem(normal)] -> 0;
+        [_h: string, t: List[string, mem(normal)]] -> 1 + size(t)
+    }
+}
+
+// ---- the options ----------------------------------------------------------------------------
+
+// o with the option letter c, one of c d D i u z.
+fn with(o: { delim: int64, count: boolean, single: boolean, first: boolean, later: boolean, delimit: atom, group: atom, icase: boolean, fields: int64, chars: int64, width: int64, chosen: boolean, digits: boolean }, c: int64) -> { delim: int64, count: boolean, single: boolean, first: boolean, later: boolean, delimit: atom, group: atom, icase: boolean, fields: int64, chars: int64, width: int64, chosen: boolean, digits: boolean } {
+    {
+        delim: case c == 122 of { true -> 0; false -> o.delim },
+        count: o.count or c == 99,
+        single: o.single and not (c == 100 or c == 68),
+        first: o.first and not (c == 117),
+        later: o.later or c == 68,
+        delimit: o.delimit, group: o.group,
+        icase: o.icase or c == 105,
+        fields: o.fields, chars: o.chars, width: o.width,
+        chosen: o.chosen or c == 99 or c == 100 or c == 68 or c == 117,
+        digits: o.digits
+    }
+}
+
+fn with_numbers(o: { delim: int64, count: boolean, single: boolean, first: boolean, later: boolean, delimit: atom, group: atom, icase: boolean, fields: int64, chars: int64, width: int64, chosen: boolean, digits: boolean }, fields: int64, chars: int64, width: int64, digits: boolean) -> { delim: int64, count: boolean, single: boolean, first: boolean, later: boolean, delimit: atom, group: atom, icase: boolean, fields: int64, chars: int64, width: int64, chosen: boolean, digits: boolean } {
+    { delim: o.delim, count: o.count, single: o.single, first: o.first, later: o.later, delimit: o.delimit, group: o.group, icase: o.icase, fields: fields, chars: chars, width: width, chosen: o.chosen, digits: digits }
+}
+
+fn with_methods(o: { delim: int64, count: boolean, single: boolean, first: boolean, later: boolean, delimit: atom, group: atom, icase: boolean, fields: int64, chars: int64, width: int64, chosen: boolean, digits: boolean }, delimit: atom, group: atom) -> { delim: int64, count: boolean, single: boolean, first: boolean, later: boolean, delimit: atom, group: atom, icase: boolean, fields: int64, chars: int64, width: int64, chosen: boolean, digits: boolean } {
+    { delim: o.delim, count: o.count, single: o.single, first: o.first, later: o.later, delimit: delimit, group: group, icase: o.icase, fields: o.fields, chars: o.chars, width: o.width, chosen: o.chosen, digits: o.digits }
+}
+
+fn result(o: { delim: int64, count: boolean, single: boolean, first: boolean, later: boolean, delimit: atom, group: atom, icase: boolean, fields: int64, chars: int64, width: int64, chosen: boolean, digits: boolean }, file: string, act: atom, bad: string) -> { opts: { delim: int64, count: boolean, single: boolean, first: boolean, later: boolean, delimit: atom, group: atom, icase: boolean, fields: int64, chars: int64, width: int64, chosen: boolean, digits: boolean }, file: string, act: atom, bad: string } {
+    { opts: o, file: file, act: act, bad: bad }
+}
+
+// ---- numbers --------------------------------------------------------------------------------
+
+// n, and then the digits of s from i; a number that is too large counts as a very large one.
+// -1 for anything but digits.
+fn digits_from(s: string, i: int64, n: int64) -> int64 {
+    case i >= length_bytes(s) of {
+        true -> n;
+        false -> {
+            c: int64 <- at(s, i);
+            case c >= 48 and c <= 57 of {
+                false -> 0 - 1;
+                true -> digits_from(s, i + 1, add_digit(n, c))
+            }
+        }
+    }
+}
+
+fn add_digit(n: int64, c: int64) -> int64 {
+    case n > 100000000000000000 of { true -> n; false -> n * 10 + c - 48 }
+}
+
+// As C reads a number: after spaces, and perhaps a plus.
+fn number(s: string, i: int64) -> int64 {
+    case i >= length_bytes(s) of {
+        true -> 0 - 1;
+        false -> {
+            c: int64 <- at(s, i);
+            case c == 32 or (c >= 9 and c <= 13) of {
+                true -> number(s, i + 1);
+                false -> {
+                    from: int64 <- case c == 43 of { true -> i + 1; false -> i };
+                    case from >= length_bytes(s) of { true -> 0 - 1; false -> digits_from(s, from, 0) }
+                }
+            }
+        }
+    }
+}
+
+// The option letter c, one of f s w, with its argument.
+fn numeric(c: int64, arg: string, rest: List[string, mem(normal)], o: { delim: int64, count: boolean, single: boolean, first: boolean, later: boolean, delimit: atom, group: atom, icase: boolean, fields: int64, chars: int64, width: int64, chosen: boolean, digits: boolean }, files: List[string, mem(normal)]) -> { opts: { delim: int64, count: boolean, single: boolean, first: boolean, later: boolean, delimit: atom, group: atom, icase: boolean, fields: int64, chars: int64, width: int64, chosen: boolean, digits: boolean }, file: string, act: atom, bad: string } {
+    n: int64 <- number(arg, 0);
+    case n < 0 of {
+        true -> result(o, "", :fail, concat(arg, case c of {
+            102 -> ": invalid number of fields to skip";
+            115 -> ": invalid number of bytes to skip";
+            _: int64 -> ": invalid number of bytes to compare"
+        }));
+        false -> walk(rest, case c of {
+            102 -> with_numbers(o, n, o.chars, o.width, false);
+            115 -> with_numbers(o, o.fields, n, o.width, o.digits);
+            _: int64 -> with_numbers(o, o.fields, o.chars, n, o.digits)
+        }, files)
+    }
+}
+
+// The digit c as an option: -12 is -f 12.
+fn old_fields(o: { delim: int64, count: boolean, single: boolean, first: boolean, later: boolean, delimit: atom, group: atom, icase: boolean, fields: int64, chars: int64, width: int64, chosen: boolean, digits: boolean }, c: int64) -> { delim: int64, count: boolean, single: boolean, first: boolean, later: boolean, delimit: atom, group: atom, icase: boolean, fields: int64, chars: int64, width: int64, chosen: boolean, digits: boolean } {
+    with_numbers(o, add_digit(case o.digits of { true -> o.fields; false -> 0 }, c), o.chars, o.width, true)
+}
+
+// ---- short options --------------------------------------------------------------------------
+
+// The letters of a group from index i; rest is the arguments after it.
+fn letters(arg: string, i: int64, rest: List[string, mem(normal)], o: { delim: int64, count: boolean, single: boolean, first: boolean, later: boolean, delimit: atom, group: atom, icase: boolean, fields: int64, chars: int64, width: int64, chosen: boolean, digits: boolean }, files: List[string, mem(normal)]) -> { opts: { delim: int64, count: boolean, single: boolean, first: boolean, later: boolean, delimit: atom, group: atom, icase: boolean, fields: int64, chars: int64, width: int64, chosen: boolean, digits: boolean }, file: string, act: atom, bad: string } {
+    case i >= length_bytes(arg) of {
+        true -> walk(rest, o, files);
+        false -> {
+            c: int64 <- at(arg, i);
+            case c == 99 or c == 100 or c == 68 or c == 105 or c == 117 or c == 122 of {
+                true -> letters(arg, i + 1, rest, with(o, c), files);
+                false -> case c >= 48 and c <= 57 of {
+                    true -> letters(arg, i + 1, rest, old_fields(o, c), files);
+                    false -> case c == 102 or c == 115 or c == 119 of {
+                        true -> letter_number(arg, i, rest, o, files);
+                        false -> result(o, "", :bad, join3("invalid option -- '", slice(arg, i, i + 1), "'"))
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The letter at i takes a number: what follows it, or the next argument.
+fn letter_number(arg: string, i: int64, rest: List[string, mem(normal)], o: { delim: int64, count: boolean, single: boolean, first: boolean, later: boolean, delimit: atom, group: atom, icase: boolean, fields: int64, chars: int64, width: int64, chosen: boolean, digits: boolean }, files: List[string, mem(normal)]) -> { opts: { delim: int64, count: boolean, single: boolean, first: boolean, later: boolean, delimit: atom, group: atom, icase: boolean, fields: int64, chars: int64, width: int64, chosen: boolean, digits: boolean }, file: string, act: atom, bad: string } {
+    case i + 1 < length_bytes(arg) of {
+        true -> numeric(at(arg, i), slice(arg, i + 1, length_bytes(arg)), rest, o, files);
+        false -> case size(rest) of {
+            0 -> result(o, "", :bad, join3("option requires an argument -- '", slice(arg, i, i + 1), "'"));
+            _: int64 -> numeric(at(arg, i), first(rest), rest_of(rest), o, files)
+        }
+    }
+}
+
+// ---- names that may be shortened ------------------------------------------------------------
+
+fn long_names() -> List[string, mem(normal)] {
+    push("count", push("repeated", push("all-repeated", push("group", push("ignore-case", push("unique", push("skip-fields", push("skip-chars", push("check-chars", push("zero-terminated", push("help", push("version", no_strings()))))))))))))
+}
+
+// The names that start with name, or name alone when it is one of them.
+fn matching(name: string, names: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case names of {
+        []: List[string, mem(normal)] -> names;
+        [h: string, t: List[string, mem(normal)]] -> case h == name of {
+            true -> push(h, no_strings());
+            false -> {
+                more: List[string, mem(normal)] <- matching(name, t);
+                case starts_with(h, name) and (name == "" or not (first(more) == name)) of {
+                    true -> push(h, more);
+                    false -> more
+                }
+            }
+        }
+    }
+}
+
+// The names, each with before and after around it.
+fn listed(names: List[string, mem(normal)], before: string, after: string) -> string {
+    case names of {
+        []: List[string, mem(normal)] -> "";
+        [h: string, t: List[string, mem(normal)]] -> concat(join3(before, h, after), listed(t, before, after))
+    }
+}
+
+// The index of the first '=' in s, or its length.
+fn equals_at(s: string, i: int64) -> int64 {
+    case i >= length_bytes(s) of {
+        true -> i;
+        false -> case at(s, i) == 61 of { true -> i; false -> equals_at(s, i + 1) }
+    }
+}
+
+fn after_equals(arg: string, eq: int64) -> string {
+    slice(arg, eq + 1, length_bytes(arg))
+}
+
+// ---- long options ---------------------------------------------------------------------------
+
+fn method_atom(name: string) -> atom {
+    case name of {
+        "prepend" -> :prepend;
+        "append" -> :append;
+        "separate" -> :separate;
+        "both" -> :both;
+        _: string -> :none
+    }
+}
+
+// The option --name, which is all-repeated or group, with a method.
+fn method(name: string, given: string, rest: List[string, mem(normal)], o: { delim: int64, count: boolean, single: boolean, first: boolean, later: boolean, delimit: atom, group: atom, icase: boolean, fields: int64, chars: int64, width: int64, chosen: boolean, digits: boolean }, files: List[string, mem(normal)]) -> { opts: { delim: int64, count: boolean, single: boolean, first: boolean, later: boolean, delimit: atom, group: atom, icase: boolean, fields: int64, chars: int64, width: int64, chosen: boolean, digits: boolean }, file: string, act: atom, bad: string } {
+    grouping: boolean <- name == "group";
+    known: List[string, mem(normal)] <- case grouping of {
+        true -> push("prepend", push("append", push("separate", push("both", no_strings()))));
+        false -> push("none", push("prepend", push("separate", no_strings())))
+    };
+    found: List[string, mem(normal)] <- matching(given, known);
+    case size(found) of {
+        1 -> {
+            a: atom <- method_atom(first(found));
+            walk(rest, case grouping of {
+                true -> with_methods(o, o.delimit, a);
+                false -> with_methods(with(o, 68), a, o.group)
+            }, files)
+        };
+        n: int64 -> {
+            what: string <- case n of { 0 -> "invalid argument '"; _: int64 -> "ambiguous argument '" };
+            message: string <- concat(join3(what, given, "' for '--"), concat(name, "'\nValid arguments are:"));
+            result(o, "", :bad, concat(message, listed(known, "\n  - '", "'")))
+        }
+    }
+}
+
+fn letter_of(name: string) -> int64 {
+    case name of {
+        "count" -> 99;
+        "repeated" -> 100;
+        "ignore-case" -> 105;
+        "unique" -> 117;
+        "zero-terminated" -> 122;
+        "skip-fields" -> 102;
+        "skip-chars" -> 115;
+        "check-chars" -> 119;
+        _: string -> 0
+    }
+}
+
+// The long option name, spelled out, that takes no argument or got none.
+fn long_alone(name: string, rest: List[string, mem(normal)], o: { delim: int64, count: boolean, single: boolean, first: boolean, later: boolean, delimit: atom, group: atom, icase: boolean, fields: int64, chars: int64, width: int64, chosen: boolean, digits: boolean }, files: List[string, mem(normal)]) -> { opts: { delim: int64, count: boolean, single: boolean, first: boolean, later: boolean, delimit: atom, group: atom, icase: boolean, fields: int64, chars: int64, width: int64, chosen: boolean, digits: boolean }, file: string, act: atom, bad: string } {
+    c: int64 <- letter_of(name);
+    case name of {
+        "help" -> result(o, "", :help, "");
+        "version" -> result(o, "", :version, "");
+        "all-repeated" -> walk(rest, with_methods(with(o, 68), :none, o.group), files);
+        "group" -> walk(rest, with_methods(o, o.delimit, :separate), files);
+        _: string -> case c == 102 or c == 115 or c == 119 of {
+            false -> walk(rest, with(o, c), files);
+            true -> case size(rest) of {
+                0 -> result(o, "", :bad, join3("option '--", name, "' requires an argument"));
+                _: int64 -> numeric(c, first(rest), rest_of(rest), o, files)
+            }
+        }
+    }
+}
+
+// The long option name, spelled out, with the argument given.
+fn long_with(name: string, given: string, rest: List[string, mem(normal)], o: { delim: int64, count: boolean, single: boolean, first: boolean, later: boolean, delimit: atom, group: atom, icase: boolean, fields: int64, chars: int64, width: int64, chosen: boolean, digits: boolean }, files: List[string, mem(normal)]) -> { opts: { delim: int64, count: boolean, single: boolean, first: boolean, later: boolean, delimit: atom, group: atom, icase: boolean, fields: int64, chars: int64, width: int64, chosen: boolean, digits: boolean }, file: string, act: atom, bad: string } {
+    c: int64 <- letter_of(name);
+    case c == 102 or c == 115 or c == 119 of {
+        true -> numeric(c, given, rest, o, files);
+        false -> case name == "group" or name == "all-repeated" of {
+            true -> method(name, given, rest, o, files);
+            false -> result(o, "", :bad, join3("option '--", name, "' doesn't allow an argument"))
+        }
+    }
+}
+
+// The argument arg, which starts with "--" and is longer.
+fn long(arg: string, rest: List[string, mem(normal)], o: { delim: int64, count: boolean, single: boolean, first: boolean, later: boolean, delimit: atom, group: atom, icase: boolean, fields: int64, chars: int64, width: int64, chosen: boolean, digits: boolean }, files: List[string, mem(normal)]) -> { opts: { delim: int64, count: boolean, single: boolean, first: boolean, later: boolean, delimit: atom, group: atom, icase: boolean, fields: int64, chars: int64, width: int64, chosen: boolean, digits: boolean }, file: string, act: atom, bad: string } {
+    eq: int64 <- equals_at(arg, 2);
+    found: List[string, mem(normal)] <- matching(slice(arg, 2, eq), long_names());
+    case size(found) of {
+        0 -> result(o, "", :bad, join3("unrecognized option '", arg, "'"));
+        1 -> case eq < length_bytes(arg) of {
+            true -> long_with(first(found), after_equals(arg, eq), rest, o, files);
+            false -> long_alone(first(found), rest, o, files)
+        };
+        _: int64 -> result(o, "", :bad, concat(join3("option '", arg, "' is ambiguous; possibilities:"), listed(found, " '--", "'")))
+    }
+}
+
+// ---- the command line -----------------------------------------------------------------------
+
+fn operand(arg: string, rest: List[string, mem(normal)], o: { delim: int64, count: boolean, single: boolean, first: boolean, later: boolean, delimit: atom, group: atom, icase: boolean, fields: int64, chars: int64, width: int64, chosen: boolean, digits: boolean }, files: List[string, mem(normal)], options: boolean) -> { opts: { delim: int64, count: boolean, single: boolean, first: boolean, later: boolean, delimit: atom, group: atom, icase: boolean, fields: int64, chars: int64, width: int64, chosen: boolean, digits: boolean }, file: string, act: atom, bad: string } {
+    case size(files) >= 2 of {
+        true -> result(o, "", :bad, join3("extra operand '", arg, "'"));
+        false -> case options of {
+            true -> walk(rest, o, push(arg, files));
+            false -> all_files(rest, o, push(arg, files))
+        }
+    }
+}
+
+fn all_files(args: List[string, mem(normal)], o: { delim: int64, count: boolean, single: boolean, first: boolean, later: boolean, delimit: atom, group: atom, icase: boolean, fields: int64, chars: int64, width: int64, chosen: boolean, digits: boolean }, files: List[string, mem(normal)]) -> { opts: { delim: int64, count: boolean, single: boolean, first: boolean, later: boolean, delimit: atom, group: atom, icase: boolean, fields: int64, chars: int64, width: int64, chosen: boolean, digits: boolean }, file: string, act: atom, bad: string } {
+    case args of {
+        []: List[string, mem(normal)] -> checked(o, files);
+        [h: string, t: List[string, mem(normal)]] -> operand(h, t, o, files, false)
+    }
+}
+
+// files holds the operands so far, the last first.
+fn walk(args: List[string, mem(normal)], o: { delim: int64, count: boolean, single: boolean, first: boolean, later: boolean, delimit: atom, group: atom, icase: boolean, fields: int64, chars: int64, width: int64, chosen: boolean, digits: boolean }, files: List[string, mem(normal)]) -> { opts: { delim: int64, count: boolean, single: boolean, first: boolean, later: boolean, delimit: atom, group: atom, icase: boolean, fields: int64, chars: int64, width: int64, chosen: boolean, digits: boolean }, file: string, act: atom, bad: string } {
+    case args of {
+        []: List[string, mem(normal)] -> checked(o, files);
+        [h: string, t: List[string, mem(normal)]] -> case starts_with(h, "-") and length_bytes(h) > 1 of {
+            false -> case starts_with(h, "+") and number(h, 0) >= 0 of {
+                true -> walk(t, with_numbers(o, o.fields, number(h, 0), o.width, o.digits), files);
+                false -> operand(h, t, o, files, true)
+            };
+            true -> case h == "--" of {
+                true -> all_files(t, o, files);
+                false -> case starts_with(h, "--") of {
+                    true -> long(h, t, o, files);
+                    false -> letters(h, 1, t, o, files)
+                }
+            }
+        }
+    }
+}
+
+// Whether the options go together, and the operands are ones uniq can do.
+fn checked(o: { delim: int64, count: boolean, single: boolean, first: boolean, later: boolean, delimit: atom, group: atom, icase: boolean, fields: int64, chars: int64, width: int64, chosen: boolean, digits: boolean }, files: List[string, mem(normal)]) -> { opts: { delim: int64, count: boolean, single: boolean, first: boolean, later: boolean, delimit: atom, group: atom, icase: boolean, fields: int64, chars: int64, width: int64, chosen: boolean, digits: boolean }, file: string, act: atom, bad: string } {
+    case not (o.group == :none) and o.chosen of {
+        true -> result(o, "", :bad, "--group is mutually exclusive with -c/-d/-D/-u");
+        false -> case o.count and o.later of {
+            true -> result(o, "", :bad, "printing all duplicated lines and repeat counts is meaningless");
+            false -> case size(files) of {
+                0 -> result(o, "-", :run, "");
+                1 -> result(o, first(files), :run, "");
+                _: int64 -> case first(files) == "-" of {
+                    true -> result(o, first(rest_of(files)), :run, "");
+                    false -> result(o, "", :fail, concat(first(files), ": writing to an output file is not supported; use '>' instead"))
+                }
+            }
+        }
+    }
+}
+
+// The options and the input of a command line (program_args()).
+fn parse(args: List[string, mem(normal)]) -> { opts: { delim: int64, count: boolean, single: boolean, first: boolean, later: boolean, delimit: atom, group: atom, icase: boolean, fields: int64, chars: int64, width: int64, chosen: boolean, digits: boolean }, file: string, act: atom, bad: string } {
+    walk(args, { delim: 10, count: false, single: true, first: true, later: false, delimit: :none, group: :none, icase: false, fields: 0, chars: 0, width: 0 - 1, chosen: false, digits: false }, no_strings())
+}

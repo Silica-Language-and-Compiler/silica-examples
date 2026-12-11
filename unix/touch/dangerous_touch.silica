@@ -1,0 +1,530 @@
+// touch: set the times of files, and make those that are not there, in Silica.
+//
+//   silica run unix/touch -- [-acfhm] [-r file] [-t stamp] [-d date] file ...
+//
+// It does what GNU touch does; see README.md for the options, and the dates -d understands.
+//
+// Silica has no built-in for times of files or for time zones, so the FFI workers of two
+// extensions (in ext/, see silica.bom) make the system calls. The toucher actor below asks them
+// for one thing at a time and goes on when the answer comes back as a (:path_reply, raw) or
+// (:fs_reply, raw) message. Its phase says what it waits for:
+//
+//   :start     with no -r: nothing (path)
+//   :ref       with -r: the times of that file (path)
+//   :now       the local time zone now, which says what today is (path)
+//   :around    the time zone a day before and a day after the time that -t or -d writes (path)
+//   :zone      the time zone at the two times that this may then be (path)
+//   :touch     the current file to be touched (fs)
+//   :kind      that failed: whether the file is a folder (path)
+//   :writable  and whether it may be written to, for the message (fs)
+//
+// Exit status: 0 when every file was touched, else 1.
+module dangerous_touch;
+
+use path_fs;
+use dangerous_path_fs;
+use fs;
+use dangerous_fs;
+use dangerous_io;
+use touch_options;
+use touch_date;
+
+// ---- output ---------------------------------------------------------------------------------
+
+fn say(s: string) -> atom {
+    sequence proc[device_io]
+        o: atom <- println(s)
+    produces
+        pure o
+    end
+}
+
+fn warn(s: string) -> atom {
+    sequence proc[device_io]
+        o: atom <- println_stderr(concat("touch: ", s))
+    produces
+        pure o
+    end
+}
+
+fn try_help() -> atom {
+    sequence proc[device_io]
+        o: atom <- println_stderr("Try 'touch --help' for more information.")
+    produces
+        pure o
+    end
+}
+
+// "<what> '<path>': <why>"
+fn complain(what: string, path: string, why: string) -> atom {
+    warn(concat(concat(concat(what, concat(" '", path)), "': "), why))
+}
+
+fn help() -> int64 {
+    _a: atom <- say("Usage: touch [OPTION]... FILE...");
+    _b: atom <- say("Update the access and modification times of each FILE to the current time.");
+    _c: atom <- say("\nA FILE argument that does not exist is created empty, unless -c or -h\nis supplied.");
+    _d: atom <- say("\nA FILE argument string of - is handled specially and causes touch to\nchange the times of the file associated with standard output.\n");
+    _e: atom <- say("  -a                     change only the access time");
+    _f: atom <- say("  -c, --no-create        do not create any files");
+    _g: atom <- say("  -d, --date=STRING      parse STRING and use it instead of current time");
+    _h: atom <- say("  -f                     (ignored)");
+    _i: atom <- say("  -h, --no-dereference   affect each symbolic link instead of any referenced file");
+    _j: atom <- say("  -m                     change only the modification time");
+    _k: atom <- say("  -r, --reference=FILE   use this file's times instead of current time");
+    _l: atom <- say("  -t [[CC]YY]MMDDhhmm[.ss]  use specified time instead of current time,\n                         with a date-time format that differs from -d's");
+    _m: atom <- say("      --time=WORD        specify which time to change:");
+    _n: atom <- say("                           access time (-a): 'access', 'atime', 'use';\n                           modification time (-m): 'modify', 'mtime'");
+    _o: atom <- say("      --help             display this help and exit");
+    _p: atom <- say("      --version          output version information and exit");
+    0
+}
+
+fn version() -> int64 {
+    _: atom <- say("touch (silica-examples) 1.0");
+    0
+}
+
+// ---- the toucher ----------------------------------------------------------------------------
+//
+// Its state:
+//   o, date  the options (touch_options) and the date of -t or -d (touch_date)
+//   files    the files left, the one being touched first
+//   phase    what it waits for (see the top)
+//   given    whether there are times to set, not the current one
+//   a, m     those times, access and modification, in nanoseconds from 1970; until they are
+//            worked out, the times that the date is relative to
+//   x, y     a and m on the local clock, in seconds (touch_date@naive)
+//   c        the times that x may be, then those that y may be: two each, in seconds
+//   why      the error of a file that could not be touched
+//   status   the exit status so far
+
+fn finish(st: { o: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, date: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }, files: List[string, mem(normal)], phase: atom, given: boolean, a: int64, m: int64, x: int64, y: int64, c: List[int64, mem(normal)], why: string, status: int64 }) -> { o: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, date: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }, files: List[string, mem(normal)], phase: atom, given: boolean, a: int64, m: int64, x: int64, y: int64, c: List[int64, mem(normal)], why: string, status: int64 } {
+    sequence proc[concurrency]
+        _: boolean <- cast_exit(st.status)
+    produces
+        pure with_phase(st, :done)
+    end
+}
+
+fn with_phase(st: { o: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, date: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }, files: List[string, mem(normal)], phase: atom, given: boolean, a: int64, m: int64, x: int64, y: int64, c: List[int64, mem(normal)], why: string, status: int64 }, phase: atom) -> { o: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, date: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }, files: List[string, mem(normal)], phase: atom, given: boolean, a: int64, m: int64, x: int64, y: int64, c: List[int64, mem(normal)], why: string, status: int64 } {
+    { o: st.o, date: st.date, files: st.files, phase: phase, given: st.given, a: st.a, m: st.m, x: st.x, y: st.y, c: st.c, why: st.why, status: st.status }
+}
+
+fn with_times(st: { o: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, date: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }, files: List[string, mem(normal)], phase: atom, given: boolean, a: int64, m: int64, x: int64, y: int64, c: List[int64, mem(normal)], why: string, status: int64 }, given: boolean, a: int64, m: int64) -> { o: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, date: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }, files: List[string, mem(normal)], phase: atom, given: boolean, a: int64, m: int64, x: int64, y: int64, c: List[int64, mem(normal)], why: string, status: int64 } {
+    { o: st.o, date: st.date, files: st.files, phase: st.phase, given: given, a: a, m: m, x: st.x, y: st.y, c: st.c, why: st.why, status: st.status }
+}
+
+// With other files, a status and an error.
+fn with_files(st: { o: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, date: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }, files: List[string, mem(normal)], phase: atom, given: boolean, a: int64, m: int64, x: int64, y: int64, c: List[int64, mem(normal)], why: string, status: int64 }, files: List[string, mem(normal)], why: string, status: int64) -> { o: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, date: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }, files: List[string, mem(normal)], phase: atom, given: boolean, a: int64, m: int64, x: int64, y: int64, c: List[int64, mem(normal)], why: string, status: int64 } {
+    { o: st.o, date: st.date, files: files, phase: st.phase, given: st.given, a: st.a, m: st.m, x: st.x, y: st.y, c: st.c, why: why, status: status }
+}
+
+fn with_clocks(st: { o: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, date: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }, files: List[string, mem(normal)], phase: atom, given: boolean, a: int64, m: int64, x: int64, y: int64, c: List[int64, mem(normal)], why: string, status: int64 }, phase: atom, x: int64, y: int64, c: List[int64, mem(normal)]) -> { o: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, date: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }, files: List[string, mem(normal)], phase: atom, given: boolean, a: int64, m: int64, x: int64, y: int64, c: List[int64, mem(normal)], why: string, status: int64 } {
+    { o: st.o, date: st.date, files: st.files, phase: phase, given: st.given, a: st.a, m: st.m, x: x, y: y, c: c, why: st.why, status: st.status }
+}
+
+// ---- the files
+
+// "-" is standard output.
+fn real_name(file: string) -> string {
+    case file == "-" of { true -> "/dev/stdout"; false -> file }
+}
+
+fn bit(on: boolean, value: int64) -> int64 {
+    case on of { true -> value; false -> 0 }
+}
+
+fn may_make(st: { o: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, date: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }, files: List[string, mem(normal)], phase: atom, given: boolean, a: int64, m: int64, x: int64, y: int64, c: List[int64, mem(normal)], why: string, status: int64 }, file: string) -> boolean {
+    st.o.create and st.o.follow and file != "-"
+}
+
+// What fs's :touch is to do (extension-fs SPEC.md §3.4).
+fn flags(st: { o: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, date: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }, files: List[string, mem(normal)], phase: atom, given: boolean, a: int64, m: int64, x: int64, y: int64, c: List[int64, mem(normal)], why: string, status: int64 }, file: string) -> int64 {
+    both: boolean <- st.o.access == st.o.modify;
+    bit(both or st.o.access, 1) + bit(both or st.o.modify, 2) + bit(may_make(st, file), 4) + bit(st.o.follow or file == "-", 8) + bit(st.given, 16)
+}
+
+// Touches the first of the files, or ends the program when there are none.
+fn next(st: { o: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, date: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }, files: List[string, mem(normal)], phase: atom, given: boolean, a: int64, m: int64, x: int64, y: int64, c: List[int64, mem(normal)], why: string, status: int64 }, me: actor_ref) -> { o: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, date: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }, files: List[string, mem(normal)], phase: atom, given: boolean, a: int64, m: int64, x: int64, y: int64, c: List[int64, mem(normal)], why: string, status: int64 } {
+    case st.files of {
+        []: List[string, mem(normal)] -> finish(st);
+        [f: string, _t: List[string, mem(normal)]] -> {
+            _: boolean <- fs@request(:touch, me, 0, flags(st, f), st.a, st.m, real_name(f));
+            with_phase(st, :touch)
+        }
+    }
+}
+
+fn first(files: List[string, mem(normal)]) -> string {
+    case files of {
+        []: List[string, mem(normal)] -> "";
+        [h: string, _t: List[string, mem(normal)]] -> h
+    }
+}
+
+fn rest(files: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case files of {
+        []: List[string, mem(normal)] -> files;
+        [_h: string, t: List[string, mem(normal)]] -> t
+    }
+}
+
+fn fail(st: { o: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, date: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }, files: List[string, mem(normal)], phase: atom, given: boolean, a: int64, m: int64, x: int64, y: int64, c: List[int64, mem(normal)], why: string, status: int64 }, me: actor_ref, what: string, why: string) -> { o: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, date: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }, files: List[string, mem(normal)], phase: atom, given: boolean, a: int64, m: int64, x: int64, y: int64, c: List[int64, mem(normal)], why: string, status: int64 } {
+    _: atom <- complain(what, first(st.files), why);
+    next(with_files(st, rest(st.files), "", 1), me)
+}
+
+// The system refused. GNU opens a file before it sets its times, and its message says which of
+// the two failed. This asks what opening it would have said: first, whether it is a folder.
+fn refused(st: { o: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, date: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }, files: List[string, mem(normal)], phase: atom, given: boolean, a: int64, m: int64, x: int64, y: int64, c: List[int64, mem(normal)], why: string, status: int64 }, me: actor_ref, why: string) -> { o: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, date: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }, files: List[string, mem(normal)], phase: atom, given: boolean, a: int64, m: int64, x: int64, y: int64, c: List[int64, mem(normal)], why: string, status: int64 } {
+    _: boolean <- path_fs@request(:info_follow, me, 0, first(st.files));
+    with_files(with_phase(st, :kind), st.files, why, st.status)
+}
+
+fn on_touch(r: { id: int64, op: atom, ok: boolean, value: int64, error_code: int64, error_name: string, error_text: string, body: string }, st: { o: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, date: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }, files: List[string, mem(normal)], phase: atom, given: boolean, a: int64, m: int64, x: int64, y: int64, c: List[int64, mem(normal)], why: string, status: int64 }, me: actor_ref) -> { o: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, date: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }, files: List[string, mem(normal)], phase: atom, given: boolean, a: int64, m: int64, x: int64, y: int64, c: List[int64, mem(normal)], why: string, status: int64 } {
+    file: string <- first(st.files);
+    case r.ok or (not st.o.create and r.error_name == "ENOENT") of {
+        true -> next(with_files(st, rest(st.files), "", st.status), me);
+        false -> case may_make(st, file) of {
+            false -> fail(st, me, "setting times of", r.error_text);
+            true -> case fs@failed_step(r.body) == :create of {
+                // "nothing/", in some systems.
+                true -> case r.error_name == "EISDIR" of {
+                    true -> fail(st, me, "setting times of", "No such file or directory");
+                    false -> fail(st, me, "cannot touch", r.error_text)
+                };
+                false -> case r.error_name == "EACCES" or r.error_name == "EPERM" of {
+                    true -> refused(st, me, r.error_text);
+                    false -> fail(st, me, "cannot touch", r.error_text)
+                }
+            }
+        }
+    }
+}
+
+fn on_kind(r: { id: int64, op: atom, ok: boolean, error_code: int64, error_text: string, value: int64, body: string }, st: { o: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, date: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }, files: List[string, mem(normal)], phase: atom, given: boolean, a: int64, m: int64, x: int64, y: int64, c: List[int64, mem(normal)], why: string, status: int64 }, me: actor_ref) -> { o: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, date: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }, files: List[string, mem(normal)], phase: atom, given: boolean, a: int64, m: int64, x: int64, y: int64, c: List[int64, mem(normal)], why: string, status: int64 } {
+    case r.ok and path_fs@entry(r.body).kind == :dir of {
+        true -> fail(st, me, "setting times of", st.why);
+        false -> {
+            _: boolean <- fs@request(:writable, me, 0, 0, 0, 0, first(st.files));
+            with_phase(st, :writable)
+        }
+    }
+}
+
+fn on_writable(r: { id: int64, op: atom, ok: boolean, value: int64, error_code: int64, error_name: string, error_text: string, body: string }, st: { o: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, date: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }, files: List[string, mem(normal)], phase: atom, given: boolean, a: int64, m: int64, x: int64, y: int64, c: List[int64, mem(normal)], why: string, status: int64 }, me: actor_ref) -> { o: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, date: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }, files: List[string, mem(normal)], phase: atom, given: boolean, a: int64, m: int64, x: int64, y: int64, c: List[int64, mem(normal)], why: string, status: int64 } {
+    case r.value == 1 of {
+        true -> fail(st, me, "setting times of", st.why);
+        false -> fail(st, me, "cannot touch", "Permission denied")
+    }
+}
+
+// ---- the times
+
+fn give_up(st: { o: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, date: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }, files: List[string, mem(normal)], phase: atom, given: boolean, a: int64, m: int64, x: int64, y: int64, c: List[int64, mem(normal)], why: string, status: int64 }, message: string) -> { o: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, date: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }, files: List[string, mem(normal)], phase: atom, given: boolean, a: int64, m: int64, x: int64, y: int64, c: List[int64, mem(normal)], why: string, status: int64 } {
+    _: atom <- warn(message);
+    finish(with_files(st, st.files, "", 1))
+}
+
+fn bad_date(st: { o: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, date: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }, files: List[string, mem(normal)], phase: atom, given: boolean, a: int64, m: int64, x: int64, y: int64, c: List[int64, mem(normal)], why: string, status: int64 }) -> { o: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, date: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }, files: List[string, mem(normal)], phase: atom, given: boolean, a: int64, m: int64, x: int64, y: int64, c: List[int64, mem(normal)], why: string, status: int64 } {
+    give_up(st, concat(concat("invalid date format '", case st.o.dated of { true -> st.o.date; false -> st.o.stamp }), "'"))
+}
+
+// Whether a number of seconds can be counted in nanoseconds (until 2262).
+fn countable(secs: int64) -> boolean {
+    secs > 0 - 9223372036 and secs < 9223372036
+}
+
+// The times are the seconds x and y, to which what the date adds, and the parts of a second of
+// the old times unless the date is to the second, are still to be added.
+fn settle(st: { o: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, date: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }, files: List[string, mem(normal)], phase: atom, given: boolean, a: int64, m: int64, x: int64, y: int64, c: List[int64, mem(normal)], why: string, status: int64 }, me: actor_ref, x: int64, y: int64) -> { o: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, date: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }, files: List[string, mem(normal)], phase: atom, given: boolean, a: int64, m: int64, x: int64, y: int64, c: List[int64, mem(normal)], why: string, status: int64 } {
+    a: int64 <- x + st.date.secs;
+    m: int64 <- y + st.date.secs;
+    exact: boolean <- st.date.epoch or st.date.dated or st.date.timed;
+    case countable(a) and countable(m) of {
+        true -> next(with_times(st, true, a * 1000000000 + part(st, st.a, exact), m * 1000000000 + part(st, st.m, exact)), me);
+        false -> bad_date(st)
+    }
+}
+
+fn secs_of(ns: int64) -> int64 {
+    touch_date@floor_div(ns, 1000000000)
+}
+
+fn part(st: { o: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, date: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }, files: List[string, mem(normal)], phase: atom, given: boolean, a: int64, m: int64, x: int64, y: int64, c: List[int64, mem(normal)], why: string, status: int64 }, ns: int64, exact: boolean) -> int64 {
+    case exact of {
+        true -> st.date.ns;
+        false -> ns - secs_of(ns) * 1000000000
+    }
+}
+
+fn numbers4(a: int64, b: int64, c: int64, d: int64) -> List[int64, mem(normal)] {
+    sequence proc[mem(normal)]
+        n: List[int64, mem(normal)] <- empty[int64, mem(normal)]();
+        l1: List[int64, mem(normal)] <- prepend[int64, mem(normal)](d, n);
+        l2: List[int64, mem(normal)] <- prepend[int64, mem(normal)](c, l1);
+        l3: List[int64, mem(normal)] <- prepend[int64, mem(normal)](b, l2);
+        l4: List[int64, mem(normal)] <- prepend[int64, mem(normal)](a, l3)
+    produces
+        pure l4
+    end
+}
+
+fn nth(xs: List[int64, mem(normal)], i: int64) -> int64 {
+    case xs of {
+        []: List[int64, mem(normal)] -> 0;
+        [h: int64, t: List[int64, mem(normal)]] -> case i == 0 of { true -> h; false -> nth(t, i - 1) }
+    }
+}
+
+fn ask_zones(me: actor_ref, times: List[int64, mem(normal)]) -> boolean {
+    path_fs@request(:utc_offsets, me, 0, path_fs@times_arg(times))
+}
+
+// The times of -r, or now, are in a and m. Goes on to what -t or -d makes of them.
+fn dates(st: { o: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, date: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }, files: List[string, mem(normal)], phase: atom, given: boolean, a: int64, m: int64, x: int64, y: int64, c: List[int64, mem(normal)], why: string, status: int64 }, me: actor_ref) -> { o: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, date: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }, files: List[string, mem(normal)], phase: atom, given: boolean, a: int64, m: int64, x: int64, y: int64, c: List[int64, mem(normal)], why: string, status: int64 } {
+    d: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 } <- st.date;
+    case st.o.dated or st.o.stamped of {
+        false -> next(st, me);
+        true -> case d.epoch of {
+            true -> settle(st, me, 0, 0);
+            false -> case touch_date@local(d) of {
+                // "now", "-5 minutes": no calendar needed. Plain "now" leaves it to the system.
+                false -> case d.secs == 0 and not st.o.from of {
+                    true -> next(st, me);
+                    false -> settle(st, me, secs_of(st.a), secs_of(st.m))
+                };
+                true -> {
+                    _: boolean <- ask_zones(me, numbers4(secs_of(st.a), secs_of(st.m), 0, 0));
+                    with_phase(st, :now)
+                }
+            }
+        }
+    }
+}
+
+// The time zone at a and at m is known, so what their date is.
+fn on_now(z: List[int64, mem(normal)], st: { o: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, date: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }, files: List[string, mem(normal)], phase: atom, given: boolean, a: int64, m: int64, x: int64, y: int64, c: List[int64, mem(normal)], why: string, status: int64 }, me: actor_ref) -> { o: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, date: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }, files: List[string, mem(normal)], phase: atom, given: boolean, a: int64, m: int64, x: int64, y: int64, c: List[int64, mem(normal)], why: string, status: int64 } {
+    now: int64 <- secs_of(st.a) + nth(z, 0);
+    x: int64 <- touch_date@naive(st.date, now);
+    y: int64 <- touch_date@naive(st.date, secs_of(st.m) + nth(z, 1));
+    case touch_date@exists(st.date, now) and countable(x) and countable(y) of {
+        false -> bad_date(st);
+        true -> case st.date.zoned of {
+            true -> settle(st, me, x - st.date.zone, y - st.date.zone);
+            false -> {
+                _: boolean <- ask_zones(me, numbers4(x - 86400, x + 86400, y - 86400, y + 86400));
+                with_clocks(st, :around, x, y, numbers4(0, 0, 0, 0))
+            }
+        }
+    }
+}
+
+fn on_around(z: List[int64, mem(normal)], st: { o: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, date: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }, files: List[string, mem(normal)], phase: atom, given: boolean, a: int64, m: int64, x: int64, y: int64, c: List[int64, mem(normal)], why: string, status: int64 }, me: actor_ref) -> { o: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, date: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }, files: List[string, mem(normal)], phase: atom, given: boolean, a: int64, m: int64, x: int64, y: int64, c: List[int64, mem(normal)], why: string, status: int64 } {
+    c: List[int64, mem(normal)] <- numbers4(st.x - nth(z, 0), st.x - nth(z, 1), st.y - nth(z, 2), st.y - nth(z, 3));
+    _: boolean <- ask_zones(me, c);
+    with_clocks(st, :zone, st.x, st.y, c)
+}
+
+// Whether the local clock shows the time x at the i-th of the times c, where its zone is z.
+fn shows(x: int64, i: int64, c: List[int64, mem(normal)], z: List[int64, mem(normal)]) -> boolean {
+    nth(c, i) + nth(z, i) == x
+}
+
+// The i-th of the times c, or if that is not it the one after. When clocks go back an hour,
+// both may be: the first is taken. When they go forward neither is, for the hour that is left out.
+fn choose(x: int64, i: int64, c: List[int64, mem(normal)], z: List[int64, mem(normal)]) -> int64 {
+    case shows(x, i, c, z) of {
+        true -> nth(c, i);
+        false -> nth(c, i + 1)
+    }
+}
+
+fn on_zone(z: List[int64, mem(normal)], st: { o: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, date: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }, files: List[string, mem(normal)], phase: atom, given: boolean, a: int64, m: int64, x: int64, y: int64, c: List[int64, mem(normal)], why: string, status: int64 }, me: actor_ref) -> { o: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, date: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }, files: List[string, mem(normal)], phase: atom, given: boolean, a: int64, m: int64, x: int64, y: int64, c: List[int64, mem(normal)], why: string, status: int64 } {
+    case (shows(st.x, 0, st.c, z) or shows(st.x, 1, st.c, z)) and (shows(st.y, 2, st.c, z) or shows(st.y, 3, st.c, z)) of {
+        false -> bad_date(st);
+        true -> settle(st, me, choose(st.x, 0, st.c, z), choose(st.y, 2, st.c, z))
+    }
+}
+
+fn on_ref(r: { id: int64, op: atom, ok: boolean, error_code: int64, error_text: string, value: int64, body: string }, st: { o: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, date: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }, files: List[string, mem(normal)], phase: atom, given: boolean, a: int64, m: int64, x: int64, y: int64, c: List[int64, mem(normal)], why: string, status: int64 }, me: actor_ref) -> { o: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, date: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }, files: List[string, mem(normal)], phase: atom, given: boolean, a: int64, m: int64, x: int64, y: int64, c: List[int64, mem(normal)], why: string, status: int64 } {
+    case r.ok of {
+        false -> {
+            _: atom <- complain("failed to get attributes of", st.o.ref, r.error_text);
+            finish(with_files(st, st.files, "", 1))
+        };
+        true -> {
+            s: { name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, dev: int64, ino: int64, identity: string, rdev: int64, modified_ns: int64, accessed_ns: int64, changed_ns: int64, blocks: int64, error: string } <- path_fs@stat(r.body);
+            dates(with_times(st, true, s.accessed_ns, s.modified_ns), me)
+        }
+    }
+}
+
+// ---- answers
+
+// An answer from extension-path.
+fn step_path(raw: string, st: { o: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, date: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }, files: List[string, mem(normal)], phase: atom, given: boolean, a: int64, m: int64, x: int64, y: int64, c: List[int64, mem(normal)], why: string, status: int64 }, me: actor_ref) -> { o: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, date: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }, files: List[string, mem(normal)], phase: atom, given: boolean, a: int64, m: int64, x: int64, y: int64, c: List[int64, mem(normal)], why: string, status: int64 } {
+    r: { id: int64, op: atom, ok: boolean, error_code: int64, error_text: string, value: int64, body: string } <- path_fs@decode(raw);
+    case st.phase of {
+        :start -> dates(st, me);
+        :ref -> on_ref(r, st, me);
+        :kind -> on_kind(r, st, me);
+        _: atom -> case r.ok of {
+            false -> bad_date(st);
+            true -> {
+                z: List[int64, mem(normal)] <- path_fs@numbers(r.body);
+                case st.phase of {
+                    :now -> on_now(z, st, me);
+                    :around -> on_around(z, st, me);
+                    _: atom -> on_zone(z, st, me)
+                }
+            }
+        }
+    }
+}
+
+// An answer from extension-fs.
+fn step_fs(raw: string, st: { o: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, date: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }, files: List[string, mem(normal)], phase: atom, given: boolean, a: int64, m: int64, x: int64, y: int64, c: List[int64, mem(normal)], why: string, status: int64 }, me: actor_ref) -> { o: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, date: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }, files: List[string, mem(normal)], phase: atom, given: boolean, a: int64, m: int64, x: int64, y: int64, c: List[int64, mem(normal)], why: string, status: int64 } {
+    r: { id: int64, op: atom, ok: boolean, value: int64, error_code: int64, error_name: string, error_text: string, body: string } <- fs@decode(raw);
+    case st.phase of {
+        :writable -> on_writable(r, st, me);
+        _: atom -> on_touch(r, st, me)
+    }
+}
+
+// The answer's bytes come from C, so they are external-danger-touched: they are re-created
+// here, in the handler that receives them, before anything reads them.
+fn toucher(msg: (:path_reply, string) | (:fs_reply, string), st: { o: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, date: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }, files: List[string, mem(normal)], phase: atom, given: boolean, a: int64, m: int64, x: int64, y: int64, c: List[int64, mem(normal)], why: string, status: int64 }) -> (:no_reply, { o: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, date: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }, files: List[string, mem(normal)], phase: atom, given: boolean, a: int64, m: int64, x: int64, y: int64, c: List[int64, mem(normal)], why: string, status: int64 }) {
+    case msg of {
+        (:path_reply, raw: string) -> {
+            sequence proc[transport, concurrency]
+                me: actor_ref <- self();
+                rc: (:ok, string) | (:rejected, atom) <- recreate(raw, { max_bytes: 1048576 });
+                after: { o: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, date: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }, files: List[string, mem(normal)], phase: atom, given: boolean, a: int64, m: int64, x: int64, y: int64, c: List[int64, mem(normal)], why: string, status: int64 } <- case rc of {
+                    (:ok, text: string) -> step_path(text, st, me);
+                    (:rejected, _why: atom) -> step_path("", st, me)
+                }
+            produces
+                pure (:no_reply, after)
+            end
+        };
+        (:fs_reply, raw: string) -> {
+            sequence proc[transport, concurrency]
+                me: actor_ref <- self();
+                rc: (:ok, string) | (:rejected, atom) <- recreate(raw, { max_bytes: 1048576 });
+                after: { o: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, date: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }, files: List[string, mem(normal)], phase: atom, given: boolean, a: int64, m: int64, x: int64, y: int64, c: List[int64, mem(normal)], why: string, status: int64 } <- case rc of {
+                    (:ok, text: string) -> step_fs(text, st, me);
+                    (:rejected, _why: atom) -> step_fs("", st, me)
+                }
+            produces
+                pure (:no_reply, after)
+            end
+        }
+    }
+}
+
+// ---- main -----------------------------------------------------------------------------------
+
+// If an actor fails, its report goes to standard error and the program ends with status 1.
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[device_io, concurrency]
+        _w: atom <- println_stderr(report);
+        _x: boolean <- cast_exit(1)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// Asks the first question, which starts the toucher.
+fn ask_first(o: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, me: actor_ref) -> boolean {
+    case o.from of {
+        true -> path_fs@request(case o.follow of { true -> :stat_follow; false -> :stat }, me, 0, o.ref);
+        false -> path_fs@request(:utc_offsets, me, 0, "")
+    }
+}
+
+// Starts the workers and the toucher, which ends the program.
+fn start(o: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, files: List[string, mem(normal)], d: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }) -> boolean {
+    sequence proc[concurrency]
+        rep: actor_ref <- spawn(0, reporter, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _r: atom <- register_failure_reporter(rep);
+        _p: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_path_fs@worker, :dangerous_path_worker, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _f: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_fs@worker, :dangerous_fs_worker, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        ms: int64 <- current_time();
+        me: actor_ref <- spawn({ o: o, date: d, files: files, phase: case o.from of { true -> :ref; false -> :start }, given: false, a: ms * 1000000, m: ms * 1000000, x: 0, y: 0, c: numbers4(0, 0, 0, 0), why: "", status: 0 }, toucher, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        asked: boolean <- ask_first(o, me)
+    produces
+        pure asked
+    end
+}
+
+fn usage_error(message: string) -> int64 {
+    _m: atom <- warn(message);
+    _t: atom <- try_help();
+    1
+}
+
+// What to do when there is nothing to touch, and the exit status.
+fn other(act: atom, bad: string) -> int64 {
+    case act of {
+        :help -> help();
+        :version -> version();
+        :fatal -> {
+            _: atom <- warn(bad);
+            1
+        };
+        _: atom -> usage_error(bad)
+    }
+}
+
+fn written(o: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }) -> { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 } {
+    case o.stamped of {
+        true -> touch_date@stamp(o.stamp);
+        false -> touch_date@date(case o.dated of { true -> o.date; false -> "now" })
+    }
+}
+
+// The command line once its options are read: what to do, with the message when it is wrong.
+fn check(p: { opts: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, files: List[string, mem(normal)], act: atom, bad: string }, d: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 }) -> (atom, string) {
+    case p.act == :run of {
+        false -> (p.act, p.bad);
+        true -> case d.ok of {
+            false -> (:fatal, concat(concat("invalid date format '", case p.opts.stamped of { true -> p.opts.stamp; false -> p.opts.date }), "'"));
+            true -> case p.opts.stamped and (p.opts.dated or p.opts.from) of {
+                true -> (:bad, "cannot specify times from more than one source");
+                false -> case p.files of {
+                    []: List[string, mem(normal)] -> (:bad, "missing file operand");
+                    [_h: string, _t: List[string, mem(normal)]] -> (:run, "")
+                }
+            }
+        }
+    }
+}
+
+// wait_for_exit reads standard input, which belongs to the caller: in
+// `while read f; do touch "$f"; done < list` it would take the rest of the list. It finds
+// nothing there because dangerous_io, which is used only for this, moves standard input away.
+fn main() -> int64 {
+    sequence proc[device_io, concurrency]
+        args: List[string, mem(normal)] <- program_args();
+        p: { opts: { access: boolean, modify: boolean, create: boolean, follow: boolean, from: boolean, ref: string, dated: boolean, date: string, stamped: boolean, stamp: string }, files: List[string, mem(normal)], act: atom, bad: string } <- touch_options@parse(args);
+        d: { ok: boolean, epoch: boolean, dated: boolean, year: int64, month: int64, day: int64, timed: boolean, tod: int64, ns: int64, zoned: boolean, zone: int64, months: int64, days: int64, secs: int64 } <- written(p.opts);
+        todo: (atom, string) <- check(p, d);
+        (act: atom, bad: string) <- todo;
+        started: boolean <- case act == :run of {
+            true -> start(p.opts, p.files, d);
+            false -> false
+        };
+        code: int64 <- case started of {
+            true -> wait_for_exit();
+            false -> other(act, bad)
+        }
+    produces
+        pure code
+    end
+}

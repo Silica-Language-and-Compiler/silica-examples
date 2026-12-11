@@ -1,0 +1,478 @@
+// head: print the first part of files, in Silica.
+//
+//   silica run unix/head -- [-c [-]N] [-n [-]N] [-qvz] [file ...]
+//
+// It does what GNU head does, option for option; see README.md.
+//
+// Silica has no built-in for reading a file, so the FFI worker of extension-io (ext/io,
+// installed with `silica install io`) does it. The printer actor below casts it one request at
+// a time and goes on when the answer comes back as an (:io_reply, raw) message. Its phase is
+// the request it waits for:
+//
+//   :open    open the next file
+//   :header  write the file's header
+//   :read    read a chunk
+//   :write   write (a part of) one
+//   :copy    copy the rest of the file, when nothing is to be left out
+//
+// What it does with the chunks is the mode of its job:
+//
+//   :take    print the first left units, then stop reading
+//   :hold    leave out the last o.count units: a chunk is held back until enough has come after it
+//   :finish  the end has come: print the first left units of the chunks held, and drop the others
+//   :all     :copy
+//
+// Exit status: 0 when everything was printed, else 1.
+module dangerous_head;
+
+use io;
+use dangerous_io;
+use head_options;
+use head_text;
+
+// ---- output ---------------------------------------------------------------------------------
+
+fn say(s: string) -> atom {
+    sequence proc[device_io]
+        o: atom <- println(s)
+    produces
+        pure o
+    end
+}
+
+fn warn(s: string) -> atom {
+    sequence proc[device_io]
+        o: atom <- println_stderr(concat("head: ", s))
+    produces
+        pure o
+    end
+}
+
+fn usage_error(message: string) -> int64 {
+    sequence proc[device_io]
+        _m: atom <- warn(message);
+        _t: atom <- println_stderr("Try 'head --help' for more information.")
+    produces
+        pure 1
+    end
+}
+
+fn help() -> int64 {
+    _a: atom <- say("Usage: head [OPTION]... [FILE]...");
+    _b: atom <- say("Print the first 10 lines of each FILE to standard output.");
+    _c: atom <- say("With more than one FILE, precede each with a header giving the file name.");
+    _d: atom <- say("");
+    _e: atom <- say("With no FILE, or when FILE is -, read standard input.");
+    _f: atom <- say("");
+    _g: atom <- say("  -c, --bytes=[-]NUM       print the first NUM bytes of each file;");
+    _h: atom <- say("                             with the leading '-', print all but the last");
+    _i: atom <- say("                             NUM bytes of each file");
+    _j: atom <- say("  -n, --lines=[-]NUM       print the first NUM lines instead of the first 10;");
+    _k: atom <- say("                             with the leading '-', print all but the last");
+    _l: atom <- say("                             NUM lines of each file");
+    _m: atom <- say("  -q, --quiet, --silent    never print headers giving file names");
+    _n: atom <- say("  -v, --verbose            always print headers giving file names");
+    _o: atom <- say("  -z, --zero-terminated    line delimiter is NUL, not newline");
+    _p: atom <- say("      --help        display this help and exit");
+    _q: atom <- say("      --version     output version information and exit");
+    _r: atom <- say("");
+    _s: atom <- say("NUM may have a multiplier suffix:");
+    _t: atom <- say("b 512, kB 1000, K 1024, MB 1000*1000, M 1024*1024,");
+    _u: atom <- say("GB 1000*1000*1000, G 1024*1024*1024, and so on for T, P, E, Z, Y, R, Q.");
+    _v: atom <- say("Binary prefixes can be used, too: KiB=K, MiB=M, and so on.");
+    0
+}
+
+// ---- the printer's state --------------------------------------------------------------------
+//
+//   o       the options             show    whether files get headers
+//   headed  whether one did         files   the files left, the one being read first
+//   fd      its descriptor          phase   the request it waits for
+//   status  the exit status so far  job     what it does with the file:
+//
+//   mode, left   above              partial the text so far does not end in a newline
+//   front, back  the chunks held: the oldest first in front, then those of back, newest first
+//   held         how many units they have
+
+fn no_chunks() -> List[{ text: string, units: int64 }, mem(normal)] {
+    sequence proc[mem(normal)]
+        xs: List[{ text: string, units: int64 }, mem(normal)] <- empty[{ text: string, units: int64 }, mem(normal)]()
+    produces
+        pure xs
+    end
+}
+
+fn push(c: { text: string, units: int64 }, xs: List[{ text: string, units: int64 }, mem(normal)]) -> List[{ text: string, units: int64 }, mem(normal)] {
+    sequence proc[mem(normal)]
+        more: List[{ text: string, units: int64 }, mem(normal)] <- prepend[{ text: string, units: int64 }, mem(normal)](c, xs)
+    produces
+        pure more
+    end
+}
+
+fn reversed(xs: List[{ text: string, units: int64 }, mem(normal)], acc: List[{ text: string, units: int64 }, mem(normal)]) -> List[{ text: string, units: int64 }, mem(normal)] {
+    case xs of {
+        []: List[{ text: string, units: int64 }, mem(normal)] -> acc;
+        [h: { text: string, units: int64 }, t: List[{ text: string, units: int64 }, mem(normal)]] -> reversed(t, push(h, acc))
+    }
+}
+
+fn new_job(mode: atom, left: int64) -> { mode: atom, left: int64, partial: boolean, front: List[{ text: string, units: int64 }, mem(normal)], back: List[{ text: string, units: int64 }, mem(normal)], held: int64 } {
+    { mode: mode, left: left, partial: false, front: no_chunks(), back: no_chunks(), held: 0 }
+}
+
+// j with some of the chunks in front, unless there are none.
+fn fronted(j: { mode: atom, left: int64, partial: boolean, front: List[{ text: string, units: int64 }, mem(normal)], back: List[{ text: string, units: int64 }, mem(normal)], held: int64 }) -> { mode: atom, left: int64, partial: boolean, front: List[{ text: string, units: int64 }, mem(normal)], back: List[{ text: string, units: int64 }, mem(normal)], held: int64 } {
+    case j.front of {
+        []: List[{ text: string, units: int64 }, mem(normal)] -> { mode: j.mode, left: j.left, partial: j.partial, front: reversed(j.back, no_chunks()), back: no_chunks(), held: j.held };
+        [_h: { text: string, units: int64 }, _t: List[{ text: string, units: int64 }, mem(normal)]] -> j
+    }
+}
+
+// j without its oldest chunk, c.
+fn popped(j: { mode: atom, left: int64, partial: boolean, front: List[{ text: string, units: int64 }, mem(normal)], back: List[{ text: string, units: int64 }, mem(normal)], held: int64 }, c: { text: string, units: int64 }, front: List[{ text: string, units: int64 }, mem(normal)], left: int64) -> { mode: atom, left: int64, partial: boolean, front: List[{ text: string, units: int64 }, mem(normal)], back: List[{ text: string, units: int64 }, mem(normal)], held: int64 } {
+    { mode: j.mode, left: left, partial: j.partial, front: front, back: j.back, held: j.held - c.units }
+}
+
+fn pushed(j: { mode: atom, left: int64, partial: boolean, front: List[{ text: string, units: int64 }, mem(normal)], back: List[{ text: string, units: int64 }, mem(normal)], held: int64 }, text: string, o: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }) -> { mode: atom, left: int64, partial: boolean, front: List[{ text: string, units: int64 }, mem(normal)], back: List[{ text: string, units: int64 }, mem(normal)], held: int64 } {
+    n: int64 <- head_text@units_in(text, o.units, o.delim);
+    { mode: j.mode, left: j.left, partial: not head_text@ends_in(text, o.delim), front: j.front, back: push({ text: text, units: n }, j.back), held: j.held + n }
+}
+
+// j when the end has come: how many units of the chunks held are not among the last o.count.
+fn finished(j: { mode: atom, left: int64, partial: boolean, front: List[{ text: string, units: int64 }, mem(normal)], back: List[{ text: string, units: int64 }, mem(normal)], held: int64 }, o: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }) -> { mode: atom, left: int64, partial: boolean, front: List[{ text: string, units: int64 }, mem(normal)], back: List[{ text: string, units: int64 }, mem(normal)], held: int64 } {
+    total: int64 <- case o.units == :lines and j.partial of { true -> j.held + 1; false -> j.held };
+    { mode: :finish, left: total - o.count, partial: j.partial, front: j.front, back: j.back, held: j.held }
+}
+
+fn mk(st: { o: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }, show: boolean, headed: boolean, files: List[string, mem(normal)], fd: int64, phase: atom, status: int64, job: { mode: atom, left: int64, partial: boolean, front: List[{ text: string, units: int64 }, mem(normal)], back: List[{ text: string, units: int64 }, mem(normal)], held: int64 } }, phase: atom, job: { mode: atom, left: int64, partial: boolean, front: List[{ text: string, units: int64 }, mem(normal)], back: List[{ text: string, units: int64 }, mem(normal)], held: int64 }) -> { o: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }, show: boolean, headed: boolean, files: List[string, mem(normal)], fd: int64, phase: atom, status: int64, job: { mode: atom, left: int64, partial: boolean, front: List[{ text: string, units: int64 }, mem(normal)], back: List[{ text: string, units: int64 }, mem(normal)], held: int64 } } {
+    { o: st.o, show: st.show, headed: st.headed, files: st.files, fd: st.fd, phase: phase, status: st.status, job: job }
+}
+
+// ---- files ----------------------------------------------------------------------------------
+
+fn ask(op: atom, me: actor_ref, a: int64, b: int64, text: string) -> boolean {
+    io@request(op, me, 0, a, b, text)
+}
+
+fn write(st: { o: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }, show: boolean, headed: boolean, files: List[string, mem(normal)], fd: int64, phase: atom, status: int64, job: { mode: atom, left: int64, partial: boolean, front: List[{ text: string, units: int64 }, mem(normal)], back: List[{ text: string, units: int64 }, mem(normal)], held: int64 } }, me: actor_ref, text: string, job: { mode: atom, left: int64, partial: boolean, front: List[{ text: string, units: int64 }, mem(normal)], back: List[{ text: string, units: int64 }, mem(normal)], held: int64 }) -> { o: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }, show: boolean, headed: boolean, files: List[string, mem(normal)], fd: int64, phase: atom, status: int64, job: { mode: atom, left: int64, partial: boolean, front: List[{ text: string, units: int64 }, mem(normal)], back: List[{ text: string, units: int64 }, mem(normal)], held: int64 } } {
+    _: boolean <- ask(:write, me, 1, 0, text);
+    mk(st, :write, job)
+}
+
+fn finish(st: { o: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }, show: boolean, headed: boolean, files: List[string, mem(normal)], fd: int64, phase: atom, status: int64, job: { mode: atom, left: int64, partial: boolean, front: List[{ text: string, units: int64 }, mem(normal)], back: List[{ text: string, units: int64 }, mem(normal)], held: int64 } }, status: int64) -> { o: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }, show: boolean, headed: boolean, files: List[string, mem(normal)], fd: int64, phase: atom, status: int64, job: { mode: atom, left: int64, partial: boolean, front: List[{ text: string, units: int64 }, mem(normal)], back: List[{ text: string, units: int64 }, mem(normal)], held: int64 } } {
+    sequence proc[concurrency]
+        _: boolean <- cast_exit(status)
+    produces
+        pure mk(st, :done, new_job(:take, 0))
+    end
+}
+
+fn first(files: List[string, mem(normal)]) -> string {
+    case files of {
+        []: List[string, mem(normal)] -> "-";
+        [h: string, _t: List[string, mem(normal)]] -> h
+    }
+}
+
+fn rest(files: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case files of {
+        []: List[string, mem(normal)] -> files;
+        [_h: string, t: List[string, mem(normal)]] -> t
+    }
+}
+
+// The name of the file being read, for people.
+fn shown(st: { o: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }, show: boolean, headed: boolean, files: List[string, mem(normal)], fd: int64, phase: atom, status: int64, job: { mode: atom, left: int64, partial: boolean, front: List[{ text: string, units: int64 }, mem(normal)], back: List[{ text: string, units: int64 }, mem(normal)], held: int64 } }) -> string {
+    name: string <- first(st.files);
+    case name == "-" of { true -> "standard input"; false -> name }
+}
+
+// Opens the first of files, or ends the program when there are none.
+fn open(st: { o: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }, show: boolean, headed: boolean, files: List[string, mem(normal)], fd: int64, phase: atom, status: int64, job: { mode: atom, left: int64, partial: boolean, front: List[{ text: string, units: int64 }, mem(normal)], back: List[{ text: string, units: int64 }, mem(normal)], held: int64 } }, me: actor_ref, files: List[string, mem(normal)], status: int64) -> { o: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }, show: boolean, headed: boolean, files: List[string, mem(normal)], fd: int64, phase: atom, status: int64, job: { mode: atom, left: int64, partial: boolean, front: List[{ text: string, units: int64 }, mem(normal)], back: List[{ text: string, units: int64 }, mem(normal)], held: int64 } } {
+    case files of {
+        []: List[string, mem(normal)] -> finish(st, status);
+        [h: string, _t: List[string, mem(normal)]] -> {
+            _: boolean <- case h == "-" of {
+                true -> ask(:stdin, me, 0, 0, "");
+                false -> ask(:open, me, 0, 0, h)
+            };
+            { o: st.o, show: st.show, headed: st.headed, files: files, fd: st.fd, phase: :open, status: status, job: new_job(:take, 0) }
+        }
+    }
+}
+
+// Goes on to the next file after closing this one. The answer to :close is not waited for:
+// the next request's follows it, and step passes it over. Standard input stays open.
+fn next(st: { o: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }, show: boolean, headed: boolean, files: List[string, mem(normal)], fd: int64, phase: atom, status: int64, job: { mode: atom, left: int64, partial: boolean, front: List[{ text: string, units: int64 }, mem(normal)], back: List[{ text: string, units: int64 }, mem(normal)], held: int64 } }, me: actor_ref, status: int64) -> { o: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }, show: boolean, headed: boolean, files: List[string, mem(normal)], fd: int64, phase: atom, status: int64, job: { mode: atom, left: int64, partial: boolean, front: List[{ text: string, units: int64 }, mem(normal)], back: List[{ text: string, units: int64 }, mem(normal)], held: int64 } } {
+    _: boolean <- case first(st.files) == "-" of { true -> true; false -> ask(:close, me, st.fd, 0, "") };
+    open(st, me, rest(st.files), status)
+}
+
+// Something is wrong with this file: says so.
+fn complain(before: string, st: { o: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }, show: boolean, headed: boolean, files: List[string, mem(normal)], fd: int64, phase: atom, status: int64, job: { mode: atom, left: int64, partial: boolean, front: List[{ text: string, units: int64 }, mem(normal)], back: List[{ text: string, units: int64 }, mem(normal)], held: int64 } }, after: string, why: string) -> int64 {
+    _: atom <- warn(concat(concat(concat(before, shown(st)), after), why));
+    1
+}
+
+fn read_failed(st: { o: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }, show: boolean, headed: boolean, files: List[string, mem(normal)], fd: int64, phase: atom, status: int64, job: { mode: atom, left: int64, partial: boolean, front: List[{ text: string, units: int64 }, mem(normal)], back: List[{ text: string, units: int64 }, mem(normal)], held: int64 } }, me: actor_ref, why: string) -> { o: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }, show: boolean, headed: boolean, files: List[string, mem(normal)], fd: int64, phase: atom, status: int64, job: { mode: atom, left: int64, partial: boolean, front: List[{ text: string, units: int64 }, mem(normal)], back: List[{ text: string, units: int64 }, mem(normal)], held: int64 } } {
+    next(st, me, complain("error reading '", st, "': ", why))
+}
+
+fn write_failed(st: { o: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }, show: boolean, headed: boolean, files: List[string, mem(normal)], fd: int64, phase: atom, status: int64, job: { mode: atom, left: int64, partial: boolean, front: List[{ text: string, units: int64 }, mem(normal)], back: List[{ text: string, units: int64 }, mem(normal)], held: int64 } }, why: string) -> { o: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }, show: boolean, headed: boolean, files: List[string, mem(normal)], fd: int64, phase: atom, status: int64, job: { mode: atom, left: int64, partial: boolean, front: List[{ text: string, units: int64 }, mem(normal)], back: List[{ text: string, units: int64 }, mem(normal)], held: int64 } } {
+    _: atom <- warn(concat("error writing 'standard output': ", why));
+    finish(st, 1)
+}
+
+// What to do with the file d describes. All but the last bytes of a regular file are its first
+// ones, and how many is known. (A size of 0 may be a lie, as in /proc.)
+fn job_for(o: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }, d: { kind: atom, dev: int64, inode: int64, size: int64, position: int64, append: boolean, terminal: boolean }) -> { mode: atom, left: int64, partial: boolean, front: List[{ text: string, units: int64 }, mem(normal)], back: List[{ text: string, units: int64 }, mem(normal)], held: int64 } {
+    case o.elide of {
+        false -> new_job(:take, o.count);
+        true -> case o.count == 0 of {
+            true -> new_job(:all, 0);
+            false -> case o.units == :bytes and d.kind == :file and d.size > 0 and d.position >= 0 of {
+                true -> new_job(:take, d.size - d.position - o.count);
+                false -> new_job(:hold, 0)
+            }
+        }
+    }
+}
+
+// The next request for the file.
+fn go(st: { o: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }, show: boolean, headed: boolean, files: List[string, mem(normal)], fd: int64, phase: atom, status: int64, job: { mode: atom, left: int64, partial: boolean, front: List[{ text: string, units: int64 }, mem(normal)], back: List[{ text: string, units: int64 }, mem(normal)], held: int64 } }, me: actor_ref) -> { o: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }, show: boolean, headed: boolean, files: List[string, mem(normal)], fd: int64, phase: atom, status: int64, job: { mode: atom, left: int64, partial: boolean, front: List[{ text: string, units: int64 }, mem(normal)], back: List[{ text: string, units: int64 }, mem(normal)], held: int64 } } {
+    case st.job.mode of {
+        :take -> case st.job.left <= 0 of {
+            true -> next(st, me, st.status);
+            false -> read(st, me)
+        };
+        :hold -> go_hold(mk(st, st.phase, fronted(st.job)), me);
+        :finish -> go_finish(mk(st, st.phase, fronted(st.job)), me);
+        _: atom -> {
+            _: boolean <- ask(:copy, me, st.fd, 1, "");
+            mk(st, :copy, st.job)
+        }
+    }
+}
+
+// Reads a chunk: of bytes to print, no more of them than that.
+fn read(st: { o: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }, show: boolean, headed: boolean, files: List[string, mem(normal)], fd: int64, phase: atom, status: int64, job: { mode: atom, left: int64, partial: boolean, front: List[{ text: string, units: int64 }, mem(normal)], back: List[{ text: string, units: int64 }, mem(normal)], held: int64 } }, me: actor_ref) -> { o: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }, show: boolean, headed: boolean, files: List[string, mem(normal)], fd: int64, phase: atom, status: int64, job: { mode: atom, left: int64, partial: boolean, front: List[{ text: string, units: int64 }, mem(normal)], back: List[{ text: string, units: int64 }, mem(normal)], held: int64 } } {
+    some: boolean <- st.job.mode == :take and st.o.units == :bytes and st.job.left < 65536;
+    _: boolean <- ask(:read, me, st.fd, case some of { true -> st.job.left; false -> 65536 }, "");
+    mk(st, :read, st.job)
+}
+
+// Prints the oldest chunk when the others are sure to have all that is to be left out. With
+// lines they must have one newline more: the first of them may have begun in the oldest chunk.
+fn go_hold(st: { o: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }, show: boolean, headed: boolean, files: List[string, mem(normal)], fd: int64, phase: atom, status: int64, job: { mode: atom, left: int64, partial: boolean, front: List[{ text: string, units: int64 }, mem(normal)], back: List[{ text: string, units: int64 }, mem(normal)], held: int64 } }, me: actor_ref) -> { o: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }, show: boolean, headed: boolean, files: List[string, mem(normal)], fd: int64, phase: atom, status: int64, job: { mode: atom, left: int64, partial: boolean, front: List[{ text: string, units: int64 }, mem(normal)], back: List[{ text: string, units: int64 }, mem(normal)], held: int64 } } {
+    case st.job.front of {
+        []: List[{ text: string, units: int64 }, mem(normal)] -> read(st, me);
+        [c: { text: string, units: int64 }, t: List[{ text: string, units: int64 }, mem(normal)]] -> {
+            after: int64 <- st.job.held - c.units;
+            case after > st.o.count or (after == st.o.count and st.o.units == :bytes) of {
+                true -> write(st, me, c.text, popped(st.job, c, t, 0));
+                false -> read(st, me)
+            }
+        }
+    }
+}
+
+fn go_finish(st: { o: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }, show: boolean, headed: boolean, files: List[string, mem(normal)], fd: int64, phase: atom, status: int64, job: { mode: atom, left: int64, partial: boolean, front: List[{ text: string, units: int64 }, mem(normal)], back: List[{ text: string, units: int64 }, mem(normal)], held: int64 } }, me: actor_ref) -> { o: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }, show: boolean, headed: boolean, files: List[string, mem(normal)], fd: int64, phase: atom, status: int64, job: { mode: atom, left: int64, partial: boolean, front: List[{ text: string, units: int64 }, mem(normal)], back: List[{ text: string, units: int64 }, mem(normal)], held: int64 } } {
+    case st.job.left <= 0 of {
+        true -> next(st, me, st.status);
+        false -> case st.job.front of {
+            []: List[{ text: string, units: int64 }, mem(normal)] -> next(st, me, st.status);
+            [c: { text: string, units: int64 }, t: List[{ text: string, units: int64 }, mem(normal)]] -> {
+                k: { stop: int64, left: int64 } <- head_text@cut(c.text, st.o.units, st.o.delim, st.job.left);
+                write(st, me, head_text@slice(c.text, 0, k.stop), popped(st.job, c, t, k.left))
+            }
+        }
+    }
+}
+
+// ---- answers --------------------------------------------------------------------------------
+
+fn on_open(r: { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string }, st: { o: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }, show: boolean, headed: boolean, files: List[string, mem(normal)], fd: int64, phase: atom, status: int64, job: { mode: atom, left: int64, partial: boolean, front: List[{ text: string, units: int64 }, mem(normal)], back: List[{ text: string, units: int64 }, mem(normal)], held: int64 } }, me: actor_ref) -> { o: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }, show: boolean, headed: boolean, files: List[string, mem(normal)], fd: int64, phase: atom, status: int64, job: { mode: atom, left: int64, partial: boolean, front: List[{ text: string, units: int64 }, mem(normal)], back: List[{ text: string, units: int64 }, mem(normal)], held: int64 } } {
+    case r.ok of {
+        true -> {
+            job: { mode: atom, left: int64, partial: boolean, front: List[{ text: string, units: int64 }, mem(normal)], back: List[{ text: string, units: int64 }, mem(normal)], held: int64 } <- job_for(st.o, io@description(r.body));
+            phase: atom <- case st.show of { true -> :header; false -> :open };
+            opened: { o: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }, show: boolean, headed: boolean, files: List[string, mem(normal)], fd: int64, phase: atom, status: int64, job: { mode: atom, left: int64, partial: boolean, front: List[{ text: string, units: int64 }, mem(normal)], back: List[{ text: string, units: int64 }, mem(normal)], held: int64 } } <- { o: st.o, show: st.show, headed: st.show, files: st.files, fd: r.value, phase: phase, status: st.status, job: job };
+            case st.show of {
+                false -> go(opened, me);
+                true -> {
+                    gap: string <- case st.headed of { true -> "\n==> "; false -> "==> " };
+                    _: boolean <- ask(:write, me, 1, 0, concat(concat(gap, shown(st)), " <==\n"));
+                    opened
+                }
+            }
+        };
+        false -> {
+            status: int64 <- case first(st.files) == "-" of {
+                true -> complain("error reading '", st, "': ", r.error_text);
+                false -> complain("cannot open '", st, "' for reading: ", r.error_text)
+            };
+            open(st, me, rest(st.files), status)
+        }
+    }
+}
+
+fn on_read(r: { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string }, st: { o: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }, show: boolean, headed: boolean, files: List[string, mem(normal)], fd: int64, phase: atom, status: int64, job: { mode: atom, left: int64, partial: boolean, front: List[{ text: string, units: int64 }, mem(normal)], back: List[{ text: string, units: int64 }, mem(normal)], held: int64 } }, me: actor_ref) -> { o: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }, show: boolean, headed: boolean, files: List[string, mem(normal)], fd: int64, phase: atom, status: int64, job: { mode: atom, left: int64, partial: boolean, front: List[{ text: string, units: int64 }, mem(normal)], back: List[{ text: string, units: int64 }, mem(normal)], held: int64 } } {
+    case r.ok of {
+        false -> read_failed(st, me, r.error_text);
+        true -> case st.job.mode == :take of {
+            true -> case r.value == 0 of {
+                true -> next(st, me, st.status);
+                false -> {
+                    text: string <- io@text(r.body);
+                    k: { stop: int64, left: int64 } <- head_text@cut(text, st.o.units, st.o.delim, st.job.left);
+                    wanted: string <- case k.stop < length_bytes(text) of { true -> head_text@slice(text, 0, k.stop); false -> text };
+                    write(st, me, wanted, new_job(:take, k.left))
+                }
+            };
+            false -> case r.value == 0 of {
+                true -> go(mk(st, st.phase, finished(st.job, st.o)), me);
+                false -> go(mk(st, st.phase, pushed(st.job, io@text(r.body), st.o)), me)
+            }
+        }
+    }
+}
+
+fn on_write(r: { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string }, st: { o: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }, show: boolean, headed: boolean, files: List[string, mem(normal)], fd: int64, phase: atom, status: int64, job: { mode: atom, left: int64, partial: boolean, front: List[{ text: string, units: int64 }, mem(normal)], back: List[{ text: string, units: int64 }, mem(normal)], held: int64 } }, me: actor_ref) -> { o: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }, show: boolean, headed: boolean, files: List[string, mem(normal)], fd: int64, phase: atom, status: int64, job: { mode: atom, left: int64, partial: boolean, front: List[{ text: string, units: int64 }, mem(normal)], back: List[{ text: string, units: int64 }, mem(normal)], held: int64 } } {
+    case r.ok of {
+        false -> write_failed(st, r.error_text);
+        true -> go(st, me)
+    }
+}
+
+fn on_copy(r: { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string }, st: { o: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }, show: boolean, headed: boolean, files: List[string, mem(normal)], fd: int64, phase: atom, status: int64, job: { mode: atom, left: int64, partial: boolean, front: List[{ text: string, units: int64 }, mem(normal)], back: List[{ text: string, units: int64 }, mem(normal)], held: int64 } }, me: actor_ref) -> { o: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }, show: boolean, headed: boolean, files: List[string, mem(normal)], fd: int64, phase: atom, status: int64, job: { mode: atom, left: int64, partial: boolean, front: List[{ text: string, units: int64 }, mem(normal)], back: List[{ text: string, units: int64 }, mem(normal)], held: int64 } } {
+    case r.ok of {
+        true -> next(st, me, st.status);
+        false -> case r.value == 2 of {
+            true -> write_failed(st, r.error_text);
+            false -> read_failed(st, me, r.error_text)
+        }
+    }
+}
+
+// One answer from the worker.
+fn step(r: { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string }, st: { o: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }, show: boolean, headed: boolean, files: List[string, mem(normal)], fd: int64, phase: atom, status: int64, job: { mode: atom, left: int64, partial: boolean, front: List[{ text: string, units: int64 }, mem(normal)], back: List[{ text: string, units: int64 }, mem(normal)], held: int64 } }, me: actor_ref) -> { o: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }, show: boolean, headed: boolean, files: List[string, mem(normal)], fd: int64, phase: atom, status: int64, job: { mode: atom, left: int64, partial: boolean, front: List[{ text: string, units: int64 }, mem(normal)], back: List[{ text: string, units: int64 }, mem(normal)], held: int64 } } {
+    case r.op == :close of {
+        true -> st;
+        false -> case st.phase of {
+            :open -> on_open(r, st, me);
+            :header -> on_write(r, st, me);
+            :read -> on_read(r, st, me);
+            :write -> on_write(r, st, me);
+            :copy -> on_copy(r, st, me);
+            _: atom -> st
+        }
+    }
+}
+
+// The answer's bytes come from C, so they are external-danger-touched: they are re-created
+// here, in the handler that receives them, before anything reads them.
+fn printer(msg: (:io_reply, string) | (:start, int64), st: { o: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }, show: boolean, headed: boolean, files: List[string, mem(normal)], fd: int64, phase: atom, status: int64, job: { mode: atom, left: int64, partial: boolean, front: List[{ text: string, units: int64 }, mem(normal)], back: List[{ text: string, units: int64 }, mem(normal)], held: int64 } }) -> (:no_reply, { o: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }, show: boolean, headed: boolean, files: List[string, mem(normal)], fd: int64, phase: atom, status: int64, job: { mode: atom, left: int64, partial: boolean, front: List[{ text: string, units: int64 }, mem(normal)], back: List[{ text: string, units: int64 }, mem(normal)], held: int64 } }) {
+    case msg of {
+        (:start, _n: int64) -> {
+            sequence proc[concurrency]
+                me: actor_ref <- self();
+                after: { o: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }, show: boolean, headed: boolean, files: List[string, mem(normal)], fd: int64, phase: atom, status: int64, job: { mode: atom, left: int64, partial: boolean, front: List[{ text: string, units: int64 }, mem(normal)], back: List[{ text: string, units: int64 }, mem(normal)], held: int64 } } <- open(st, me, st.files, 0)
+            produces
+                pure (:no_reply, after)
+            end
+        };
+        (:io_reply, raw: string) -> {
+            sequence proc[transport, concurrency]
+                me: actor_ref <- self();
+                rc: (:ok, string) | (:rejected, atom) <- recreate(raw, { max_bytes: 1049600 });
+                after: { o: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }, show: boolean, headed: boolean, files: List[string, mem(normal)], fd: int64, phase: atom, status: int64, job: { mode: atom, left: int64, partial: boolean, front: List[{ text: string, units: int64 }, mem(normal)], back: List[{ text: string, units: int64 }, mem(normal)], held: int64 } } <- case rc of {
+                    (:ok, text: string) -> step(io@decode(text), st, me);
+                    (:rejected, _why: atom) -> step(io@decode(""), st, me)
+                }
+            produces
+                pure (:no_reply, after)
+            end
+        }
+    }
+}
+
+// ---- main -----------------------------------------------------------------------------------
+
+// If an actor fails, its report goes to standard error and the program ends with status 1.
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[device_io, concurrency]
+        _w: atom <- println_stderr(report);
+        _e: boolean <- cast_exit(1)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+fn files_or_stdin(files: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case files of {
+        []: List[string, mem(normal)] -> {
+            sequence proc[mem(normal)]
+                dash: List[string, mem(normal)] <- ["-"]
+            produces
+                pure dash
+            end
+        };
+        [_h: string, _t: List[string, mem(normal)]] -> files
+    }
+}
+
+fn headers_for(o: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }, files: List[string, mem(normal)]) -> boolean {
+    case o.headers of {
+        :always -> true;
+        :never -> false;
+        _: atom -> case rest(files) of {
+            []: List[string, mem(normal)] -> false;
+            [_h: string, _t: List[string, mem(normal)]] -> true
+        }
+    }
+}
+
+// Starts the worker and the printer; the printer ends the program.
+fn start(o: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }, files: List[string, mem(normal)]) -> boolean {
+    sequence proc[concurrency]
+        rep: actor_ref <- spawn(0, reporter, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _r: atom <- register_failure_reporter(rep);
+        _w: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_io@worker, :dangerous_io_worker, stack_policy(0, :keep_high_water), state_policy(:keep_state_area));
+        me: actor_ref <- spawn({ o: o, show: headers_for(o, files), headed: false, files: files, fd: 0, phase: :open, status: 0, job: new_job(:take, 0) }, printer, stack_policy(0, :keep_high_water), state_policy(:keep_state_area));
+        _s: boolean <- cast(me, (:start, 0) impl ActorMessage {})
+    produces
+        pure true
+    end
+}
+
+// Waiting in wait_for_exit is safe here though it reads standard input, which is head's data:
+// using dangerous_io has moved that to another descriptor (its SPEC.md, 1.5).
+fn main() -> int64 {
+    sequence proc[device_io, concurrency]
+        args: List[string, mem(normal)] <- program_args();
+        p: { opts: { units: atom, elide: boolean, count: int64, headers: atom, delim: int64 }, files: List[string, mem(normal)], act: atom, bad: string } <- head_options@parse(args);
+        started: boolean <- case p.act == :run of { true -> start(p.opts, files_or_stdin(p.files)); false -> false };
+        code: int64 <- case started of {
+            true -> wait_for_exit();
+            false -> case p.act of {
+                :help -> help();
+                :version -> {
+                    _: atom <- say("head (silica-examples) 1.0");
+                    0
+                };
+                :usage -> usage_error(p.bad);
+                _: atom -> {
+                    _: atom <- warn(p.bad);
+                    1
+                }
+            }
+        }
+    produces
+        pure code
+    end
+}
