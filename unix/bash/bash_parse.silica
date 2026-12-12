@@ -1,0 +1,989 @@
+// bash_parse: from the text of a script to a syntax tree. Pure.
+//
+// line/2 reads one line of commands (with all that it opens: a loop over many lines is one
+// command) and gives its tree, as a packed list (bash_text) whose first item says what it is:
+//
+//   s line assignments words redirections      a simple command; line counts from the start
+//                                              of the command line it is in
+//   p bang commands                            a pipeline; bang is 1 after "!"
+//   && left right, || left right
+//   l command ...                              one after another
+//   & command source                           in the background
+//   ( list, { list                             a subshell, a group
+//   r command redirections                     a compound command with redirections
+//   if condition then else                     else is "" or a tree (an elif is an if there)
+//   w until condition body                     while; until is 1 for "until"
+//   for name has_in words body
+//   cfor first condition step body             for ((first; condition; step))
+//   case word items                            an item: patterns, body, and ;; ;& or ;;&
+//   fn name body source
+//   [[ tokens                                  each "w" and a word, or "o" and an operator
+//   (( expression
+//
+// A word is kept as it was written, quotes and all: bash_word expands it when the command
+// runs. A redirection is: operator, descriptor ("" for the usual one), word, and for a here
+// document ("<<") its text instead of the word, with "q" after it when nothing in it expands.
+//
+// The result is { p, h, n, e }: where the next line starts, the tree ("" for a blank line), and
+// an error: "" for none, "more" when the text ends too early, else a message. h is where the
+// here documents read so far end.
+module bash_parse;
+
+use bash_text;
+
+export line/2;
+export word_end/3;
+export count_lines/3;
+export dollar_end/3;
+export bq_end/3;
+export ansi_end/3;
+
+fn at(s: string, i: int64) -> int64 {
+    bash_text@at(s, i)
+}
+
+fn slice(s: string, start: int64, stop: int64) -> string {
+    bash_text@slice(s, start, stop)
+}
+
+fn ok(p: int64, h: int64, n: string) -> { p: int64, h: int64, n: string, e: string } {
+    { p: p, h: h, n: n, e: "" }
+}
+
+fn bad(e: string) -> { p: int64, h: int64, n: string, e: string } {
+    { p: 0, h: 0, n: "", e: e }
+}
+
+fn unexpected(t: { k: int64, s: string, p: int64, e: string }) -> { p: int64, h: int64, n: string, e: string } {
+    case t.e != "" of {
+        true -> bad(t.e);
+        false -> case t.k of {
+            0 -> bad("more");
+            3 -> bad("syntax error near unexpected token `newline'");
+            _: int64 -> bad(concat(concat("syntax error near unexpected token `", t.s), "'"))
+        }
+    }
+}
+
+fn larger(a: int64, b: int64) -> int64 {
+    case a > b of { true -> a; false -> b }
+}
+
+fn count_lines(src: string, i: int64, stop: int64) -> int64 {
+    j: int64 <- bash_text@find(src, 10, i);
+    case j < 0 or j >= stop of {
+        true -> 0;
+        false -> 1 + count_lines(src, j + 1, stop)
+    }
+}
+
+// ---- tokens ---------------------------------------------------------------------------------
+//
+// A token is { k, s, p, e }: k is 0 at the end of the text, 1 for a word, 2 for an operator,
+// 3 for a newline; s is its text and p where the next one starts.
+
+fn is_at(src: string, i: int64, n: int64, b: int64) -> boolean {
+    case i < n of {
+        true -> at(src, i) == b;
+        false -> false
+    }
+}
+
+// Past spaces, tabs, and a backslash before a newline.
+fn blanks(src: string, i: int64, n: int64) -> int64 {
+    case i >= n of {
+        true -> i;
+        false -> {
+            c: int64 <- at(src, i);
+            case c == 32 or c == 9 of {
+                true -> blanks(src, i + 1, n);
+                false -> case c == 92 and is_at(src, i + 1, n, 10) of {
+                    true -> blanks(src, i + 2, n);
+                    false -> i
+                }
+            }
+        }
+    }
+}
+
+fn line_stop(src: string, i: int64, n: int64) -> int64 {
+    j: int64 <- bash_text@find(src, 10, i);
+    case j < 0 of { true -> n; false -> j }
+}
+
+fn op_len(src: string, i: int64, n: int64, c: int64) -> int64 {
+    case c of {
+        59 -> case is_at(src, i + 1, n, 59) of {
+            true -> case is_at(src, i + 2, n, 38) of { true -> 3; false -> 2 };
+            false -> case is_at(src, i + 1, n, 38) of { true -> 2; false -> 1 }
+        };
+        38 -> case is_at(src, i + 1, n, 38) of {
+            true -> 2;
+            false -> case is_at(src, i + 1, n, 62) of {
+                true -> case is_at(src, i + 2, n, 62) of { true -> 3; false -> 2 };
+                false -> 1
+            }
+        };
+        124 -> case is_at(src, i + 1, n, 124) or is_at(src, i + 1, n, 38) of { true -> 2; false -> 1 };
+        40 -> 1;
+        41 -> 1;
+        60 -> case is_at(src, i + 1, n, 60) of {
+            true -> case is_at(src, i + 2, n, 60) or is_at(src, i + 2, n, 45) of { true -> 3; false -> 2 };
+            false -> case is_at(src, i + 1, n, 38) or is_at(src, i + 1, n, 62) of { true -> 2; false -> 1 }
+        };
+        62 -> case is_at(src, i + 1, n, 62) or is_at(src, i + 1, n, 38) or is_at(src, i + 1, n, 124) of { true -> 2; false -> 1 };
+        _: int64 -> 0
+    }
+}
+
+fn tok(src: string, pos: int64, h: int64) -> { k: int64, s: string, p: int64, e: string } {
+    n: int64 <- length_bytes(src);
+    i: int64 <- blanks(src, pos, n);
+    case i >= n of {
+        true -> { k: 0, s: "", p: i, e: "" };
+        false -> {
+            c: int64 <- at(src, i);
+            case c of {
+                35 -> tok(src, line_stop(src, i, n), h);
+                10 -> { k: 3, s: "\n", p: larger(i + 1, h), e: "" };
+                _: int64 -> {
+                    len: int64 <- op_len(src, i, n, c);
+                    case len > 0 of {
+                        true -> { k: 2, s: slice(src, i, i + len), p: i + len, e: "" };
+                        false -> {
+                            stop: int64 <- word_end(src, i, n);
+                            case stop < 0 of {
+                                true -> { k: 0, s: "", p: i, e: case stop == 0 - 1 of { true -> "more"; false -> "syntax error in command substitution" } };
+                                false -> { k: 1, s: slice(src, i, stop), p: stop, e: "" }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn is_meta(c: int64) -> boolean {
+    c == 32 or c == 9 or c == 10 or c == 124 or c == 38 or c == 59 or c == 40 or c == 41 or c == 60 or c == 62
+}
+
+// Where the word that starts at i ends: -1 when the text ends inside a quotation, -2 when a
+// command substitution in it is wrong.
+fn word_end(src: string, i: int64, n: int64) -> int64 {
+    case i >= n of {
+        true -> i;
+        false -> {
+            c: int64 <- at(src, i);
+            case is_meta(c) of {
+                true -> i;
+                false -> case c of {
+                    92 -> case i + 1 >= n of {
+                        true -> 0 - 1;
+                        false -> word_end(src, i + 2, n)
+                    };
+                    39 -> after(src, bash_text@find(src, 39, i + 1), n);
+                    34 -> word_on(src, dq_end(src, i + 1, n), n);
+                    96 -> word_on(src, bq_end(src, i + 1, n), n);
+                    36 -> word_on(src, dollar_end(src, i, n), n);
+                    _: int64 -> word_end(src, i + 1, n)
+                }
+            }
+        }
+    }
+}
+
+fn word_on(src: string, j: int64, n: int64) -> int64 {
+    case j < 0 of {
+        true -> j;
+        false -> word_end(src, j, n)
+    }
+}
+
+fn after(src: string, j: int64, n: int64) -> int64 {
+    case j < 0 of {
+        true -> 0 - 1;
+        false -> word_end(src, j + 1, n)
+    }
+}
+
+// Each of these is given the index after the opening mark and gives the index after the
+// closing one, or a negative number as word_end does.
+fn dq_end(src: string, i: int64, n: int64) -> int64 {
+    case i >= n of {
+        true -> 0 - 1;
+        false -> case at(src, i) of {
+            34 -> i + 1;
+            92 -> dq_end(src, i + 2, n);
+            96 -> dq_on(src, bq_end(src, i + 1, n), n);
+            36 -> dq_on(src, dollar_end(src, i, n), n);
+            _: int64 -> dq_end(src, i + 1, n)
+        }
+    }
+}
+
+fn dq_on(src: string, j: int64, n: int64) -> int64 {
+    case j < 0 of {
+        true -> j;
+        false -> dq_end(src, j, n)
+    }
+}
+
+fn bq_end(src: string, i: int64, n: int64) -> int64 {
+    case i >= n of {
+        true -> 0 - 1;
+        false -> case at(src, i) of {
+            96 -> i + 1;
+            92 -> bq_end(src, i + 2, n);
+            _: int64 -> bq_end(src, i + 1, n)
+        }
+    }
+}
+
+fn ansi_end(src: string, i: int64, n: int64) -> int64 {
+    case i >= n of {
+        true -> 0 - 1;
+        false -> case at(src, i) of {
+            39 -> i + 1;
+            92 -> ansi_end(src, i + 2, n);
+            _: int64 -> ansi_end(src, i + 1, n)
+        }
+    }
+}
+
+fn brace_end(src: string, i: int64, n: int64) -> int64 {
+    case i >= n of {
+        true -> 0 - 1;
+        false -> case at(src, i) of {
+            125 -> i + 1;
+            92 -> brace_end(src, i + 2, n);
+            39 -> {
+                j: int64 <- bash_text@find(src, 39, i + 1);
+                case j < 0 of { true -> 0 - 1; false -> brace_end(src, j + 1, n) }
+            };
+            34 -> brace_on(src, dq_end(src, i + 1, n), n);
+            96 -> brace_on(src, bq_end(src, i + 1, n), n);
+            36 -> brace_on(src, dollar_end(src, i, n), n);
+            _: int64 -> brace_end(src, i + 1, n)
+        }
+    }
+}
+
+fn brace_on(src: string, j: int64, n: int64) -> int64 {
+    case j < 0 of {
+        true -> j;
+        false -> brace_end(src, j, n)
+    }
+}
+
+// After "((" or "$((": the index after the "))" that closes it.
+fn arith_end(src: string, i: int64, n: int64, depth: int64) -> int64 {
+    case i >= n of {
+        true -> 0 - 1;
+        false -> case at(src, i) of {
+            40 -> arith_end(src, i + 1, n, depth + 1);
+            41 -> case depth > 0 of {
+                true -> arith_end(src, i + 1, n, depth - 1);
+                false -> case is_at(src, i + 1, n, 41) of {
+                    true -> i + 2;
+                    false -> 0 - 2
+                }
+            };
+            _: int64 -> arith_end(src, i + 1, n, depth)
+        }
+    }
+}
+
+// i is at a "$". The index after what it starts: $(...), $((...)), ${...}, $'...', or the "$".
+fn dollar_end(src: string, i: int64, n: int64) -> int64 {
+    case i + 1 >= n of {
+        true -> i + 1;
+        false -> case at(src, i + 1) of {
+            40 -> case is_at(src, i + 2, n, 40) and arith_end(src, i + 3, n, 0) > 0 of {
+                true -> arith_end(src, i + 3, n, 0);
+                false -> {
+                    inner: { p: int64, h: int64, n: string, e: string } <- list(src, i + 2, 0, i + 2, false);
+                    case inner.e != "" of {
+                        true -> case inner.e == "more" of { true -> 0 - 1; false -> 0 - 2 };
+                        false -> {
+                            close: { k: int64, s: string, p: int64, e: string } <- tok(src, inner.p, inner.h);
+                            case close.k == 2 and close.s == ")" of {
+                                true -> close.p;
+                                false -> case close.k == 0 of { true -> 0 - 1; false -> 0 - 2 }
+                            }
+                        }
+                    }
+                }
+            };
+            123 -> brace_end(src, i + 2, n);
+            39 -> ansi_end(src, i + 2, n);
+            _: int64 -> i + 1
+        }
+    }
+}
+
+// ---- lists ----------------------------------------------------------------------------------
+
+fn is_closer(s: string) -> boolean {
+    s == "then" or s == "else" or s == "elif" or s == "fi" or s == "do" or s == "done" or s == "esac" or s == "}"
+}
+
+fn is_case_end(s: string) -> boolean {
+    s == ";;" or s == ";&" or s == ";;&"
+}
+
+fn skip_nl(src: string, pos: int64, h: int64) -> int64 {
+    t: { k: int64, s: string, p: int64, e: string } <- tok(src, pos, h);
+    case t.k == 3 of {
+        true -> skip_nl(src, t.p, h);
+        false -> pos
+    }
+}
+
+fn list_done(p: int64, h: int64, acc: List[string, mem(normal)]) -> { p: int64, h: int64, n: string, e: string } {
+    case bash_text@count(acc) of {
+        0 -> ok(p, h, "");
+        1 -> ok(p, h, bash_text@nth(acc, 0));
+        _: int64 -> ok(p, h, bash_text@pack(bash_text@cons("l", bash_text@rev(acc))))
+    }
+}
+
+// Commands up to what closes them: at the top, the end of the line; inside a compound
+// command, a word such as "fi", or ")" or ";;", which is left for the caller.
+fn list(src: string, pos: int64, h: int64, b: int64, top: boolean) -> { p: int64, h: int64, n: string, e: string } {
+    list_more(src, pos, h, b, top, bash_text@nil())
+}
+
+fn list_more(src: string, pos: int64, h: int64, b: int64, top: boolean, acc: List[string, mem(normal)]) -> { p: int64, h: int64, n: string, e: string } {
+    t: { k: int64, s: string, p: int64, e: string } <- tok(src, pos, h);
+    case t.e != "" of {
+        true -> bad(t.e);
+        false -> case t.k of {
+            0 -> list_done(t.p, h, acc);
+            3 -> case top and bash_text@count(acc) > 0 of {
+                true -> list_done(t.p, h, acc);
+                false -> list_more(src, t.p, h, b, top, acc)
+            };
+            2 -> case t.s == ")" or is_case_end(t.s) of {
+                true -> case top of {
+                    true -> unexpected(t);
+                    false -> list_done(pos, h, acc)
+                };
+                false -> list_item(src, pos, h, b, top, acc)
+            };
+            _: int64 -> case (not top) and is_closer(t.s) of {
+                true -> list_done(pos, h, acc);
+                false -> list_item(src, pos, h, b, top, acc)
+            }
+        }
+    }
+}
+
+fn list_item(src: string, pos: int64, h: int64, b: int64, top: boolean, acc: List[string, mem(normal)]) -> { p: int64, h: int64, n: string, e: string } {
+    a: { p: int64, h: int64, n: string, e: string } <- and_or(src, pos, h, b);
+    case a.e != "" of {
+        true -> a;
+        false -> {
+            t: { k: int64, s: string, p: int64, e: string } <- tok(src, a.p, a.h);
+            case t.k == 2 and t.s == ";" of {
+                true -> list_more(src, t.p, a.h, b, top, bash_text@cons(a.n, acc));
+                false -> case t.k == 2 and t.s == "&" of {
+                    true -> {
+                        start: int64 <- blanks(src, pos, length_bytes(src));
+                        list_more(src, t.p, a.h, b, top, bash_text@cons(bash_text@pack(bash_text@l3("&", a.n, slice(src, start, a.p))), acc))
+                    };
+                    false -> case t.k == 0 or t.k == 3 or (t.k == 2 and (t.s == ")" or is_case_end(t.s))) or (t.k == 1 and (not top) and is_closer(t.s)) of {
+                        true -> list_more(src, a.p, a.h, b, top, bash_text@cons(a.n, acc));
+                        false -> unexpected(t)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn and_or(src: string, pos: int64, h: int64, b: int64) -> { p: int64, h: int64, n: string, e: string } {
+    l: { p: int64, h: int64, n: string, e: string } <- pipeline(src, pos, h, b);
+    case l.e != "" of {
+        true -> l;
+        false -> and_or_more(src, l, b)
+    }
+}
+
+fn and_or_more(src: string, l: { p: int64, h: int64, n: string, e: string }, b: int64) -> { p: int64, h: int64, n: string, e: string } {
+    t: { k: int64, s: string, p: int64, e: string } <- tok(src, l.p, l.h);
+    case t.k == 2 and (t.s == "&&" or t.s == "||") of {
+        false -> l;
+        true -> {
+            r: { p: int64, h: int64, n: string, e: string } <- pipeline(src, skip_nl(src, t.p, l.h), l.h, b);
+            case r.e != "" of {
+                true -> r;
+                false -> and_or_more(src, ok(r.p, r.h, bash_text@pack(bash_text@l3(t.s, l.n, r.n))), b)
+            }
+        }
+    }
+}
+
+fn pipeline(src: string, pos: int64, h: int64, b: int64) -> { p: int64, h: int64, n: string, e: string } {
+    t: { k: int64, s: string, p: int64, e: string } <- tok(src, pos, h);
+    case t.k == 1 and t.s == "!" of {
+        true -> pipe_cmds(src, t.p, h, b, "1", bash_text@nil());
+        false -> pipe_cmds(src, pos, h, b, "0", bash_text@nil())
+    }
+}
+
+fn pipe_cmds(src: string, pos: int64, h: int64, b: int64, bang: string, acc: List[string, mem(normal)]) -> { p: int64, h: int64, n: string, e: string } {
+    c: { p: int64, h: int64, n: string, e: string } <- command(src, pos, h, b);
+    case c.e != "" of {
+        true -> c;
+        false -> {
+            t: { k: int64, s: string, p: int64, e: string } <- tok(src, c.p, c.h);
+            case t.k == 2 and t.s == "|" of {
+                true -> pipe_cmds(src, skip_nl(src, t.p, c.h), c.h, b, bang, bash_text@cons(c.n, acc));
+                false -> case t.k == 2 and t.s == "|&" of {
+                    true -> pipe_cmds(src, skip_nl(src, t.p, c.h), c.h, b, bang, bash_text@cons(bash_text@pack(bash_text@l3("r", c.n, bash_text@pack(bash_text@l1(bash_text@pack(bash_text@l4(">&", "2", "1", "")))))), acc));
+                    false -> case bash_text@count(acc) == 0 and bang == "0" of {
+                        true -> c;
+                        false -> ok(c.p, c.h, bash_text@pack(bash_text@l3("p", bang, bash_text@pack(bash_text@rev(bash_text@cons(c.n, acc))))))
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- commands -------------------------------------------------------------------------------
+
+fn command(src: string, pos: int64, h: int64, b: int64) -> { p: int64, h: int64, n: string, e: string } {
+    t: { k: int64, s: string, p: int64, e: string } <- tok(src, pos, h);
+    case t.e != "" of {
+        true -> bad(t.e);
+        false -> case t.k of {
+            1 -> worded(src, pos, h, b, t);
+            2 -> case t.s == "(" of {
+                true -> case is_at(src, t.p, length_bytes(src), 40) and arith_end(src, t.p + 1, length_bytes(src), 0) > 0 of {
+                    true -> {
+                        stop: int64 <- arith_end(src, t.p + 1, length_bytes(src), 0);
+                        with_redirs(src, ok(stop, h, bash_text@pack(bash_text@l2("((", slice(src, t.p + 1, stop - 2)))))
+                    };
+                    false -> subshell(src, t.p, h, b)
+                };
+                false -> case is_redir_op(t.s) of {
+                    true -> simple(src, pos, h, b);
+                    false -> unexpected(t)
+                }
+            };
+            _: int64 -> unexpected(t)
+        }
+    }
+}
+
+fn worded(src: string, pos: int64, h: int64, b: int64, t: { k: int64, s: string, p: int64, e: string }) -> { p: int64, h: int64, n: string, e: string } {
+    case t.s of {
+        "if" -> with_redirs(src, if_rest(src, t.p, h, b));
+        "while" -> with_redirs(src, loop(src, t.p, h, b, "0"));
+        "until" -> with_redirs(src, loop(src, t.p, h, b, "1"));
+        "for" -> with_redirs(src, for_loop(src, t.p, h, b));
+        "case" -> with_redirs(src, case_command(src, t.p, h, b));
+        "{" -> with_redirs(src, group(src, t.p, h, b));
+        "[[" -> with_redirs(src, cond_tokens(src, t.p, h, bash_text@nil()));
+        "function" -> {
+            name: { k: int64, s: string, p: int64, e: string } <- tok(src, t.p, h);
+            case name.k == 1 of {
+                false -> unexpected(name);
+                true -> {
+                    open: { k: int64, s: string, p: int64, e: string } <- tok(src, name.p, h);
+                    case open.k == 2 and open.s == "(" of {
+                        true -> function(src, tok(src, open.p, h), h, b, name.s);
+                        false -> function_body(src, name.p, h, b, name.s)
+                    }
+                }
+            }
+        };
+        _: string -> case is_closer(t.s) or t.s == "in" or t.s == "]]" of {
+            true -> unexpected(t);
+            false -> {
+                open: { k: int64, s: string, p: int64, e: string } <- tok(src, t.p, h);
+                case open.k == 2 and open.s == "(" and (not bash_text@has(t.s, 61)) and (not bash_text@has(t.s, 36)) of {
+                    true -> function(src, tok(src, open.p, h), h, b, t.s);
+                    false -> simple(src, pos, h, b)
+                }
+            }
+        }
+    }
+}
+
+// close is the token after "name (".
+fn function(src: string, close: { k: int64, s: string, p: int64, e: string }, h: int64, b: int64, name: string) -> { p: int64, h: int64, n: string, e: string } {
+    case close.k == 2 and close.s == ")" of {
+        true -> function_body(src, close.p, h, b, name);
+        false -> unexpected(close)
+    }
+}
+
+fn function_body(src: string, pos: int64, h: int64, b: int64, name: string) -> { p: int64, h: int64, n: string, e: string } {
+    start: int64 <- blanks(src, skip_nl(src, pos, h), length_bytes(src));
+    c: { p: int64, h: int64, n: string, e: string } <- command(src, start, h, b);
+    case c.e != "" of {
+        true -> c;
+        false -> ok(c.p, c.h, bash_text@pack(bash_text@l4("fn", name, c.n, slice(src, start, c.p))))
+    }
+}
+
+fn with_redirs(src: string, c: { p: int64, h: int64, n: string, e: string }) -> { p: int64, h: int64, n: string, e: string } {
+    case c.e != "" of {
+        true -> c;
+        false -> {
+            r: { p: int64, h: int64, n: string, e: string } <- redirs(src, c.p, c.h, bash_text@nil());
+            case r.e != "" of {
+                true -> r;
+                false -> case r.n == "" of {
+                    true -> c;
+                    false -> ok(r.p, r.h, bash_text@pack(bash_text@l3("r", c.n, r.n)))
+                }
+            }
+        }
+    }
+}
+
+fn expect(src: string, pos: int64, h: int64, word: string) -> { p: int64, h: int64, n: string, e: string } {
+    t: { k: int64, s: string, p: int64, e: string } <- tok(src, pos, h);
+    case t.k == 1 and t.s == word of {
+        true -> ok(t.p, h, "");
+        false -> unexpected(t)
+    }
+}
+
+fn subshell(src: string, pos: int64, h: int64, b: int64) -> { p: int64, h: int64, n: string, e: string } {
+    l: { p: int64, h: int64, n: string, e: string } <- some(src, pos, h, b);
+    case l.e != "" of {
+        true -> l;
+        false -> {
+            t: { k: int64, s: string, p: int64, e: string } <- tok(src, l.p, l.h);
+            case t.k == 2 and t.s == ")" of {
+                true -> with_redirs(src, ok(t.p, l.h, bash_text@pack(bash_text@l2("(", l.n))));
+                false -> unexpected(t)
+            }
+        }
+    }
+}
+
+fn group(src: string, pos: int64, h: int64, b: int64) -> { p: int64, h: int64, n: string, e: string } {
+    l: { p: int64, h: int64, n: string, e: string } <- some(src, pos, h, b);
+    case l.e != "" of {
+        true -> l;
+        false -> {
+            e: { p: int64, h: int64, n: string, e: string } <- expect(src, l.p, l.h, "}");
+            case e.e != "" of {
+                true -> e;
+                false -> ok(e.p, l.h, bash_text@pack(bash_text@l2("{", l.n)))
+            }
+        }
+    }
+}
+
+// After "if" or "elif".
+// A list that must have a command in it: what is there in its place is unexpected.
+fn some(src: string, pos: int64, h: int64, b: int64) -> { p: int64, h: int64, n: string, e: string } {
+    l: { p: int64, h: int64, n: string, e: string } <- list(src, pos, h, b, false);
+    case l.e == "" and l.n == "" of {
+        true -> unexpected(tok(src, l.p, l.h));
+        false -> l
+    }
+}
+
+fn if_rest(src: string, pos: int64, h: int64, b: int64) -> { p: int64, h: int64, n: string, e: string } {
+    c: { p: int64, h: int64, n: string, e: string } <- some(src, pos, h, b);
+    case c.e != "" of {
+        true -> c;
+        false -> {
+            e: { p: int64, h: int64, n: string, e: string } <- expect(src, c.p, c.h, "then");
+            case e.e != "" of {
+                true -> e;
+                false -> if_then(src, c, some(src, e.p, c.h, b), b)
+            }
+        }
+    }
+}
+
+fn if_then(src: string, c: { p: int64, h: int64, n: string, e: string }, th: { p: int64, h: int64, n: string, e: string }, b: int64) -> { p: int64, h: int64, n: string, e: string } {
+    case th.e != "" of {
+        true -> th;
+        false -> {
+            t: { k: int64, s: string, p: int64, e: string } <- tok(src, th.p, th.h);
+            case t.k == 1 of {
+                false -> unexpected(t);
+                true -> case t.s of {
+                    "fi" -> ok(t.p, th.h, bash_text@pack(bash_text@l4("if", c.n, th.n, "")));
+                    "elif" -> {
+                        r: { p: int64, h: int64, n: string, e: string } <- if_rest(src, t.p, th.h, b);
+                        case r.e != "" of {
+                            true -> r;
+                            false -> ok(r.p, r.h, bash_text@pack(bash_text@l4("if", c.n, th.n, r.n)))
+                        }
+                    };
+                    "else" -> {
+                        el: { p: int64, h: int64, n: string, e: string } <- some(src, t.p, th.h, b);
+                        case el.e != "" of {
+                            true -> el;
+                            false -> {
+                                e: { p: int64, h: int64, n: string, e: string } <- expect(src, el.p, el.h, "fi");
+                                case e.e != "" of {
+                                    true -> e;
+                                    false -> ok(e.p, el.h, bash_text@pack(bash_text@l4("if", c.n, th.n, el.n)))
+                                }
+                            }
+                        }
+                    };
+                    _: string -> unexpected(t)
+                }
+            }
+        }
+    }
+}
+
+// "do", a list, "done": the list.
+fn do_body(src: string, pos: int64, h: int64, b: int64) -> { p: int64, h: int64, n: string, e: string } {
+    e: { p: int64, h: int64, n: string, e: string } <- expect(src, pos, h, "do");
+    case e.e != "" of {
+        true -> e;
+        false -> {
+            body: { p: int64, h: int64, n: string, e: string } <- some(src, e.p, h, b);
+            case body.e != "" of {
+                true -> body;
+                false -> {
+                    d: { p: int64, h: int64, n: string, e: string } <- expect(src, body.p, body.h, "done");
+                    case d.e != "" of {
+                        true -> d;
+                        false -> ok(d.p, body.h, body.n)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn loop(src: string, pos: int64, h: int64, b: int64, until: string) -> { p: int64, h: int64, n: string, e: string } {
+    c: { p: int64, h: int64, n: string, e: string } <- some(src, pos, h, b);
+    case c.e != "" of {
+        true -> c;
+        false -> {
+            body: { p: int64, h: int64, n: string, e: string } <- do_body(src, c.p, c.h, b);
+            case body.e != "" of {
+                true -> body;
+                false -> ok(body.p, body.h, bash_text@pack(bash_text@l4("w", until, c.n, body.n)))
+            }
+        }
+    }
+}
+
+fn for_loop(src: string, pos: int64, h: int64, b: int64) -> { p: int64, h: int64, n: string, e: string } {
+    n: int64 <- length_bytes(src);
+    t: { k: int64, s: string, p: int64, e: string } <- tok(src, pos, h);
+    case t.k == 2 and t.s == "(" and is_at(src, t.p, n, 40) of {
+        true -> {
+            stop: int64 <- arith_end(src, t.p + 1, n, 0);
+            case stop < 0 of {
+                true -> case stop == 0 - 1 of { true -> bad("more"); false -> unexpected(t) };
+                false -> {
+                    inner: string <- slice(src, t.p + 1, stop - 2);
+                    s1: int64 <- bash_text@find(inner, 59, 0);
+                    s2: int64 <- case s1 < 0 of { true -> 0 - 1; false -> bash_text@find(inner, 59, s1 + 1) };
+                    case s2 < 0 of {
+                        true -> bad("syntax error: arithmetic expression required");
+                        false -> {
+                            sep: { k: int64, s: string, p: int64, e: string } <- tok(src, stop, h);
+                            body: { p: int64, h: int64, n: string, e: string } <- do_body(src, skip_nl(src, case sep.k == 2 and sep.s == ";" of { true -> sep.p; false -> stop }, h), h, b);
+                            case body.e != "" of {
+                                true -> body;
+                                false -> ok(body.p, body.h, bash_text@pack(bash_text@l5("cfor", slice(inner, 0, s1), slice(inner, s1 + 1, s2), bash_text@from(inner, s2 + 1), body.n)))
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        false -> case t.k == 1 of {
+            false -> unexpected(t);
+            true -> {
+                next: { k: int64, s: string, p: int64, e: string } <- tok(src, skip_nl(src, t.p, h), h);
+                case next.k == 1 and next.s == "in" of {
+                    true -> for_words(src, next.p, h, b, t.s, bash_text@nil());
+                    false -> {
+                        after: int64 <- case next.k == 2 and next.s == ";" of { true -> next.p; false -> t.p };
+                        body: { p: int64, h: int64, n: string, e: string } <- do_body(src, skip_nl(src, after, h), h, b);
+                        case body.e != "" of {
+                            true -> body;
+                            false -> ok(body.p, body.h, bash_text@pack(bash_text@l5("for", t.s, "0", "", body.n)))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn for_words(src: string, pos: int64, h: int64, b: int64, name: string, acc: List[string, mem(normal)]) -> { p: int64, h: int64, n: string, e: string } {
+    t: { k: int64, s: string, p: int64, e: string } <- tok(src, pos, h);
+    case t.k == 1 of {
+        true -> for_words(src, t.p, h, b, name, bash_text@cons(t.s, acc));
+        false -> case t.k == 3 or (t.k == 2 and t.s == ";") of {
+            false -> unexpected(t);
+            true -> {
+                body: { p: int64, h: int64, n: string, e: string } <- do_body(src, skip_nl(src, t.p, h), h, b);
+                case body.e != "" of {
+                    true -> body;
+                    false -> ok(body.p, body.h, bash_text@pack(bash_text@l5("for", name, "1", bash_text@pack(bash_text@rev(acc)), body.n)))
+                }
+            }
+        }
+    }
+}
+
+fn case_command(src: string, pos: int64, h: int64, b: int64) -> { p: int64, h: int64, n: string, e: string } {
+    w: { k: int64, s: string, p: int64, e: string } <- tok(src, pos, h);
+    case w.k == 1 of {
+        false -> unexpected(w);
+        true -> {
+            e: { p: int64, h: int64, n: string, e: string } <- expect(src, skip_nl(src, w.p, h), h, "in");
+            case e.e != "" of {
+                true -> e;
+                false -> case_items(src, e.p, h, b, w.s, bash_text@nil())
+            }
+        }
+    }
+}
+
+fn case_items(src: string, pos: int64, h: int64, b: int64, word: string, acc: List[string, mem(normal)]) -> { p: int64, h: int64, n: string, e: string } {
+    start: int64 <- skip_nl(src, pos, h);
+    t: { k: int64, s: string, p: int64, e: string } <- tok(src, start, h);
+    case t.k == 1 and t.s == "esac" of {
+        true -> ok(t.p, h, bash_text@pack(bash_text@l3("case", word, bash_text@pack(bash_text@rev(acc)))));
+        false -> {
+            pats: { p: int64, h: int64, n: string, e: string } <- patterns(src, case t.k == 2 and t.s == "(" of { true -> t.p; false -> start }, h, bash_text@nil());
+            case pats.e != "" of {
+                true -> pats;
+                false -> {
+                    body: { p: int64, h: int64, n: string, e: string } <- list(src, pats.p, h, b, false);
+                    case body.e != "" of {
+                        true -> body;
+                        false -> {
+                            fin: { k: int64, s: string, p: int64, e: string } <- tok(src, body.p, body.h);
+                            case fin.k == 2 and is_case_end(fin.s) of {
+                                true -> case_items(src, fin.p, body.h, b, word, bash_text@cons(bash_text@pack(bash_text@l3(pats.n, body.n, fin.s)), acc));
+                                false -> case fin.k == 1 and fin.s == "esac" of {
+                                    true -> case_items(src, body.p, body.h, b, word, bash_text@cons(bash_text@pack(bash_text@l3(pats.n, body.n, ";;")), acc));
+                                    false -> unexpected(fin)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn patterns(src: string, pos: int64, h: int64, acc: List[string, mem(normal)]) -> { p: int64, h: int64, n: string, e: string } {
+    t: { k: int64, s: string, p: int64, e: string } <- tok(src, pos, h);
+    case t.k == 1 of {
+        false -> unexpected(t);
+        true -> {
+            next: { k: int64, s: string, p: int64, e: string } <- tok(src, t.p, h);
+            case next.k == 2 and next.s == "|" of {
+                true -> patterns(src, next.p, h, bash_text@cons(t.s, acc));
+                false -> case next.k == 2 and next.s == ")" of {
+                    true -> ok(next.p, h, bash_text@pack(bash_text@rev(bash_text@cons(t.s, acc))));
+                    false -> unexpected(next)
+                }
+            }
+        }
+    }
+}
+
+fn cond_tokens(src: string, pos: int64, h: int64, acc: List[string, mem(normal)]) -> { p: int64, h: int64, n: string, e: string } {
+    t: { k: int64, s: string, p: int64, e: string } <- tok(src, pos, h);
+    case t.e != "" of {
+        true -> bad(t.e);
+        false -> case t.k of {
+            0 -> bad("more");
+            3 -> cond_tokens(src, t.p, h, acc);
+            1 -> case t.s == "]]" of {
+                true -> ok(t.p, h, bash_text@pack(bash_text@l2("[[", bash_text@pack(bash_text@rev(acc)))));
+                false -> cond_tokens(src, t.p, h, bash_text@cons(concat("w", t.s), acc))
+            };
+            _: int64 -> cond_tokens(src, t.p, h, bash_text@cons(concat("o", t.s), acc))
+        }
+    }
+}
+
+// ---- simple commands and redirections -------------------------------------------------------
+
+fn is_redir_op(s: string) -> boolean {
+    s == "<" or s == ">" or s == ">>" or s == "<<" or s == "<<-" or s == "<<<" or s == "<&" or s == ">&" or s == "<>" or s == ">|" or s == "&>" or s == "&>>"
+}
+
+fn redirs(src: string, pos: int64, h: int64, acc: List[string, mem(normal)]) -> { p: int64, h: int64, n: string, e: string } {
+    r: { p: int64, h: int64, n: string, e: string } <- redir(src, pos, h);
+    case r.e != "" of {
+        true -> r;
+        false -> case r.n == "" of {
+            true -> ok(pos, h, bash_text@pack(bash_text@rev(acc)));
+            false -> redirs(src, r.p, r.h, bash_text@cons(r.n, acc))
+        }
+    }
+}
+
+// The redirection at pos, or a tree of "" when there is none there.
+fn redir(src: string, pos: int64, h: int64) -> { p: int64, h: int64, n: string, e: string } {
+    t: { k: int64, s: string, p: int64, e: string } <- tok(src, pos, h);
+    case t.e != "" of {
+        true -> bad(t.e);
+        false -> case t.k of {
+            1 -> case bash_text@is_num(t.s) and (is_at(src, t.p, length_bytes(src), 60) or is_at(src, t.p, length_bytes(src), 62)) of {
+                true -> redir_op(src, tok(src, t.p, h), h, t.s);
+                false -> ok(pos, h, "")
+            };
+            2 -> case is_redir_op(t.s) of {
+                true -> redir_op(src, t, h, "");
+                false -> ok(pos, h, "")
+            };
+            _: int64 -> ok(pos, h, "")
+        }
+    }
+}
+
+fn redir_op(src: string, t: { k: int64, s: string, p: int64, e: string }, h: int64, fd: string) -> { p: int64, h: int64, n: string, e: string } {
+    w: { k: int64, s: string, p: int64, e: string } <- tok(src, t.p, h);
+    case w.k == 1 of {
+        false -> unexpected(w);
+        true -> case t.s == "<<" or t.s == "<<-" of {
+            true -> here(src, w, h, fd, t.s == "<<-");
+            false -> ok(w.p, h, bash_text@pack(bash_text@l4(t.s, fd, w.s, "")))
+        }
+    }
+}
+
+fn unquoted(s: string, i: int64, n: int64, acc: string) -> string {
+    case i >= n of {
+        true -> acc;
+        false -> {
+            c: int64 <- at(s, i);
+            case c == 39 or c == 34 or c == 92 of {
+                true -> unquoted(s, i + 1, n, acc);
+                false -> unquoted(s, i + 1, n, concat(acc, bash_text@chr(c)))
+            }
+        }
+    }
+}
+
+// The newline that ends the line i is in, which is not inside a quotation; -1 for none.
+fn line_end(src: string, i: int64, n: int64) -> int64 {
+    case i >= n of {
+        true -> 0 - 1;
+        false -> case at(src, i) of {
+            10 -> i;
+            92 -> line_end(src, i + 2, n);
+            39 -> {
+                j: int64 <- bash_text@find(src, 39, i + 1);
+                case j < 0 of { true -> 0 - 1; false -> line_end(src, j + 1, n) }
+            };
+            34 -> {
+                j: int64 <- dq_end(src, i + 1, n);
+                case j < 0 of { true -> 0 - 1; false -> line_end(src, j, n) }
+            };
+            _: int64 -> line_end(src, i + 1, n)
+        }
+    }
+}
+
+fn strip_tabs(s: string, i: int64, n: int64) -> string {
+    case i < n of {
+        true -> case at(s, i) == 9 of {
+            true -> strip_tabs(s, i + 1, n);
+            false -> slice(s, i, n)
+        };
+        false -> ""
+    }
+}
+
+// The here document whose first line starts at i: its text, and in p where the text after
+// its last line starts.
+fn here_body(src: string, start: int64, i: int64, n: int64, delim: string, strip: boolean, acc: string) -> { p: int64, h: int64, n: string, e: string } {
+    case i >= n of {
+        true -> bad("more");
+        false -> {
+            stop: int64 <- line_stop(src, i, n);
+            raw: string <- slice(src, i, stop);
+            text: string <- case strip of { true -> strip_tabs(raw, 0, length_bytes(raw)); false -> raw };
+            case text == delim of {
+                true -> ok(case stop < n of { true -> stop + 1; false -> n }, 0, case strip of { true -> acc; false -> slice(src, start, i) });
+                false -> case stop >= n of {
+                    true -> bad("more");
+                    false -> here_body(src, start, stop + 1, n, delim, strip, case strip of { true -> concat(concat(acc, text), "\n"); false -> acc })
+                }
+            }
+        }
+    }
+}
+
+fn here(src: string, w: { k: int64, s: string, p: int64, e: string }, h: int64, fd: string, strip: boolean) -> { p: int64, h: int64, n: string, e: string } {
+    n: int64 <- length_bytes(src);
+    quoted: boolean <- bash_text@has(w.s, 39) or bash_text@has(w.s, 34) or bash_text@has(w.s, 92);
+    nl: int64 <- line_end(src, w.p, n);
+    case nl < 0 of {
+        true -> bad("more");
+        false -> {
+            start: int64 <- larger(nl + 1, h);
+            body: { p: int64, h: int64, n: string, e: string } <- here_body(src, start, start, n, unquoted(w.s, 0, length_bytes(w.s), ""), strip, "");
+            case body.e != "" of {
+                true -> body;
+                false -> ok(w.p, body.p, bash_text@pack(bash_text@l4("<<", fd, body.n, case quoted of { true -> "q"; false -> "" })))
+            }
+        }
+    }
+}
+
+fn is_assign(s: string) -> boolean {
+    n: int64 <- length_bytes(s);
+    e: int64 <- bash_text@name_end(s, 0);
+    case e > 0 and e < n of {
+        false -> false;
+        true -> at(s, e) == 61 or (at(s, e) == 43 and is_at(s, e + 1, n, 61))
+    }
+}
+
+fn simple(src: string, pos: int64, h: int64, b: int64) -> { p: int64, h: int64, n: string, e: string } {
+    start: int64 <- blanks(src, pos, length_bytes(src));
+    simple_more(src, pos, h, bash_text@dec(count_lines(src, b, start)), bash_text@nil(), bash_text@nil(), bash_text@nil())
+}
+
+fn simple_more(src: string, pos: int64, h: int64, line: string, as: List[string, mem(normal)], ws: List[string, mem(normal)], rs: List[string, mem(normal)]) -> { p: int64, h: int64, n: string, e: string } {
+    r: { p: int64, h: int64, n: string, e: string } <- redir(src, pos, h);
+    case r.e != "" of {
+        true -> r;
+        false -> case r.n != "" of {
+            true -> simple_more(src, r.p, r.h, line, as, ws, bash_text@cons(r.n, rs));
+            false -> {
+                t: { k: int64, s: string, p: int64, e: string } <- tok(src, pos, h);
+                case t.k == 1 of {
+                    true -> case bash_text@count(ws) == 0 and is_assign(t.s) of {
+                        true -> simple_more(src, t.p, h, line, bash_text@cons(t.s, as), ws, rs);
+                        false -> simple_more(src, t.p, h, line, as, bash_text@cons(t.s, ws), rs)
+                    };
+                    false -> case bash_text@count(ws) + bash_text@count(as) + bash_text@count(rs) == 0 of {
+                        true -> unexpected(t);
+                        false -> ok(pos, h, bash_text@pack(bash_text@l5("s", line, bash_text@pack(bash_text@rev(as)), bash_text@pack(bash_text@rev(ws)), bash_text@pack(bash_text@rev(rs)))))
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- a line ---------------------------------------------------------------------------------
+
+// The commands of the line that starts at pos (blank lines before it are passed over).
+fn line(src: string, pos: int64) -> { p: int64, h: int64, n: string, e: string } {
+    list(src, pos, 0, pos, true)
+}

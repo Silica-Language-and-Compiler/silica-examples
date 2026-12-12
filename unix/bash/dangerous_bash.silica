@@ -1,0 +1,481 @@
+// bash: a shell, in Silica.
+//
+//   silica run unix/bash                       type commands
+//   silica run unix/bash -- script.sh a b      run a script
+//   silica run unix/bash -- -c 'ls | wc -l'    run a line
+//
+// It reads what bash reads; see README.md for what is and is not here. The commands it starts
+// are, first of all, the ones in the folders beside this one: `ls` is unix/ls, `cd` goes
+// through unix/cd, `echo` is unix/echo. Silica cannot start a program, open a file or read
+// the environment by itself, so the workers of three extensions do: process (start and wait
+// for programs, pipes and files to connect them with, the environment, the current folder),
+// io (read and write) and path (what a path leads to, and the names in a folder).
+//
+// A worker answers with a message, later. So the shell cannot be written as functions that
+// call each other down to "start this program and give me its status". It is a machine with a
+// stack of frames instead, in one actor:
+//
+//   - a frame is a packed list of strings (bash_text); its first item names the function
+//     that runs it;
+//   - step/1 takes the top frame off and runs it; the frame does a little work, and may push
+//     frames: itself again in a later phase, with others above it to run first;
+//   - a frame that needs the operating system sends one request and marks the state as
+//     waiting. The actor then returns, and runs the next frame when the answer has come, with
+//     the answer in r. Only one request is ever out, so everything happens in order.
+//
+// `while read line; do ls "$line"; done < list` is thus a frame of the loop, under one for
+// the redirection, and above them at times one for the simple command, one for expanding its
+// words, one for finding `ls`, one for waiting for it.
+//
+// The modules: bash_parse makes trees of the text; bash_cmd runs trees; bash_exp expands
+// words; bash_builtin has the builtins. bash_word, bash_match, bash_arith, bash_cond and
+// bash_printf are their pure parts; bash_vars the variables and the state; bash_ask sends
+// the requests.
+module dangerous_bash;
+
+use io;
+use dangerous_io;
+use path_fs;
+use dangerous_path_fs;
+use process;
+use dangerous_process;
+use bash_text;
+use bash_vars;
+use bash_parse;
+use bash_ask;
+use bash_exp;
+use bash_cmd;
+use bash_builtin;
+
+fn at(s: string, i: int64) -> int64 {
+    bash_text@at(s, i)
+}
+
+// ---- the machine ----------------------------------------------------------------------------
+
+fn step(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    case st.k of {
+        []: List[string, mem(normal)] -> bash_vars@waiting(st);
+        [h: string, t: List[string, mem(normal)]] -> {
+            fs: List[string, mem(normal)] <- bash_text@unpack(h);
+            rest: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } <- { v: st.v, k: t, r: st.r, u: st.u, w: false };
+            case bash_text@nth(fs, 0) of {
+                "x" -> bash_cmd@run(fs, rest);
+                "E" -> bash_exp@word(fs, rest);
+                "EW" -> bash_exp@words(fs, rest);
+                "G" -> bash_exp@glob(fs, rest);
+                "AS" -> bash_exp@assigns(fs, rest);
+                "CS" -> bash_exp@subst(fs, rest);
+                "sc" -> bash_cmd@simple(fs, rest);
+                "seq" -> bash_cmd@seq(fs, rest);
+                "and" -> bash_cmd@and_or(fs, rest);
+                "if" -> bash_cmd@branch(fs, rest);
+                "wh" -> bash_cmd@while_loop(fs, rest);
+                "for0" -> bash_cmd@for_start(fs, rest);
+                "for" -> bash_cmd@for_loop(fs, rest);
+                "cfor" -> bash_cmd@c_for(fs, rest);
+                "case" -> bash_cmd@case_step(fs, rest);
+                "ne" -> bash_cmd@no_error_end(fs, rest);
+                "chk" -> bash_cmd@check(fs, rest);
+                "RS" -> bash_cmd@resolve(fs, rest);
+                "wt" -> bash_cmd@waited(fs, rest);
+                "RD" -> bash_cmd@redirect(fs, rest);
+                "RU" -> bash_cmd@restore(fs, rest);
+                "r1" -> bash_cmd@redirected(fs, rest);
+                "VR" -> bash_cmd@vars_restore(fs, rest);
+                "FE" -> bash_cmd@function_end(fs, rest);
+                "SE" -> bash_cmd@subshell_end(fs, rest);
+                "P" -> bash_cmd@pipeline(fs, rest);
+                "not" -> bash_cmd@negate(fs, rest);
+                "bg" -> bash_cmd@background(fs, rest);
+                "bg2" -> bash_cmd@background_shell(fs, rest);
+                "T" -> bash_cmd@text(fs, rest);
+                "W" -> bash_cmd@write(fs, rest);
+                "AR" -> bash_cmd@arith(fs, rest);
+                "ar1" -> bash_cmd@arith_done(fs, rest);
+                "nop" -> bash_cmd@nothing(fs, rest);
+                "B" -> bash_builtin@builtin(fs, rest);
+                "Q" -> bash_builtin@condition(fs, rest);
+                "CT" -> bash_builtin@brackets(fs, rest);
+                "xit" -> bash_vars@unwind(rest, "exit");
+                "R" -> reader(fs, rest);
+                "I" -> init(fs, rest);
+                _: string -> finish(fs, rest)
+            }
+        }
+    }
+}
+
+fn drive(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    case st.w of {
+        true -> st;
+        false -> drive(step(st))
+    }
+}
+
+fn flag(b: boolean) -> string {
+    case b of { true -> "1"; false -> "0" }
+}
+
+fn on_io(text: string, st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    r: { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string } <- io@decode(text);
+    drive({ v: st.v, k: st.k, r: bash_text@l5(flag(r.ok), bash_text@dec(r.value), r.error_name, r.error_text, r.body), u: st.u, w: false })
+}
+
+fn on_process(text: string, st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    r: { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string } <- process@decode(text);
+    drive({ v: st.v, k: st.k, r: bash_text@l5(flag(r.ok), bash_text@dec(r.value), r.error_name, r.error_text, r.body), u: st.u, w: false })
+}
+
+fn on_path(text: string, st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    r: { id: int64, op: atom, ok: boolean, error_code: int64, error_text: string, value: int64, body: string } <- path_fs@decode(text);
+    drive({ v: st.v, k: st.k, r: bash_text@l5(flag(r.ok), bash_text@dec(r.value), "", r.error_text, r.body), u: st.u, w: false })
+}
+
+fn too_large(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    drive({ v: st.v, k: st.k, r: bash_text@l5("0", "0", "OTHER", "answer too large", ""), u: st.u, w: false })
+}
+
+// An answer's bytes come from C, so they are external-danger-touched: they are re-created
+// here, in the handler that receives them, before anything reads them.
+fn machine(msg: (:io_reply, string) | (:path_reply, string) | (:process_reply, string), st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }) -> (:no_reply, { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }) {
+    case msg of {
+        (:io_reply, raw: string) -> {
+            sequence proc[transport]
+                rc: (:ok, string) | (:rejected, atom) <- recreate(raw, { max_bytes: 268435456 });
+                after: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } <- case rc of {
+                    (:ok, text: string) -> on_io(text, st);
+                    (:rejected, _why: atom) -> too_large(st)
+                }
+            produces
+                pure (:no_reply, after)
+            end
+        };
+        (:path_reply, raw: string) -> {
+            sequence proc[transport]
+                rc: (:ok, string) | (:rejected, atom) <- recreate(raw, { max_bytes: 268435456 });
+                after: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } <- case rc of {
+                    (:ok, text: string) -> on_path(text, st);
+                    (:rejected, _why: atom) -> too_large(st)
+                }
+            produces
+                pure (:no_reply, after)
+            end
+        };
+        (:process_reply, raw: string) -> {
+            sequence proc[transport]
+                rc: (:ok, string) | (:rejected, atom) <- recreate(raw, { max_bytes: 268435456 });
+                after: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } <- case rc of {
+                    (:ok, text: string) -> on_process(text, st);
+                    (:rejected, _why: atom) -> too_large(st)
+                }
+            produces
+                pure (:no_reply, after)
+            end
+        }
+    }
+}
+
+// ---- the end --------------------------------------------------------------------------------
+
+fn stop(code: int64) -> boolean {
+    sequence proc[concurrency]
+        r: boolean <- cast_exit(code)
+    produces
+        pure r
+    end
+}
+
+// The frame at the bottom of the stack: runs the trap for EXIT, once, then ends the program.
+fn finish(_fs: List[string, mem(normal)], st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    trap: string <- bash_vars@getv(st, ".trap");
+    case trap == "" of {
+        false -> bash_vars@push(bash_vars@push(bash_vars@unwind(bash_vars@setv(st, ".trap", ""), ""), bash_text@l1("end")), bash_text@l5("T", trap, "0", "e", "0"));
+        true -> {
+            _: boolean <- stop(bash_vars@code(st));
+            bash_vars@waiting(st)
+        }
+    }
+}
+
+// ---- reading commands -----------------------------------------------------------------------
+
+// Whether text is whole commands: "", "more", or what is wrong with it.
+fn whole(text: string, pos: int64) -> string {
+    p: { p: int64, h: int64, n: string, e: string } <- bash_parse@line(text, pos);
+    case p.e != "" of {
+        true -> p.e;
+        false -> case p.n == "" of {
+            true -> "";
+            false -> whole(text, p.p)
+        }
+    }
+}
+
+fn base_name(path: string, i: int64) -> string {
+    j: int64 <- bash_text@find(path, 47, i);
+    case j < 0 or j + 1 >= length_bytes(path) of {
+        true -> bash_text@from(path, i);
+        false -> base_name(path, j + 1)
+    }
+}
+
+// $PS1 or $PS2 with its backslash escapes replaced.
+fn prompt(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, s: string, i: int64, n: int64, acc: string) -> string {
+    home: string <- bash_vars@getv(st, "HOME");
+    here: string <- bash_vars@getv(st, "PWD");
+    short: string <- case home != "" and (here == home or starts_with(here, concat(home, "/"))) of {
+        true -> concat("~", bash_text@from(here, length_bytes(home)));
+        false -> here
+    };
+    host: string <- bash_vars@getv(st, "HOSTNAME");
+    dot: int64 <- bash_text@find(host, 46, 0);
+    case i >= n of {
+        true -> acc;
+        false -> case at(s, i) == 92 and i + 1 < n of {
+            false -> prompt(st, s, i + 1, n, concat(acc, bash_text@slice(s, i, i + 1)));
+            true -> prompt(st, s, i + 2, n, concat(acc, case bash_text@slice(s, i + 1, i + 2) of {
+                "u" -> bash_vars@getv(st, "USER");
+                "h" -> case dot < 0 of { true -> host; false -> bash_text@slice(host, 0, dot) };
+                "H" -> host;
+                "w" -> short;
+                "W" -> case here == home of { true -> "~"; false -> base_name(here, 0) };
+                "$" -> case bash_vars@getv(st, ".euid") == "0" of { true -> "#"; false -> "$" };
+                "s" -> "bash";
+                "v" -> "silica";
+                "n" -> "\n";
+                "e" -> "\x1b";
+                "[" -> "";
+                "]" -> "";
+                "\\" -> "\\";
+                _: string -> bash_text@slice(s, i, i + 2)
+            }))
+        }
+    }
+}
+
+// R so_far phase line: reads commands from standard input, a line at a time, until the lines
+// make whole commands; then runs them.
+fn reader(fs: List[string, mem(normal)], st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    held: string <- bash_text@nth(fs, 1);
+    line: int64 <- bash_text@num(bash_text@nth(fs, 3));
+    inter: boolean <- bash_vars@getv(st, ".inter") == "1";
+    ps: string <- case held == "" of { true -> bash_vars@getv(st, "PS1"); false -> bash_vars@getv(st, "PS2") };
+    ask: string <- concat(bash_vars@fd_get(bash_vars@getv(st, ".fds"), "0"), " 10 1048576");
+    case bash_text@nth(fs, 2) of {
+        "" -> case st.u == "exit" of {
+            true -> st;
+            false -> case inter of {
+                true -> bash_vars@push(bash_vars@push(bash_vars@unwind(st, ""), bash_text@l4("R", held, "p", bash_text@dec(line))), bash_text@l3("W", "2", prompt(st, ps, 0, length_bytes(ps), "")));
+                false -> bash_ask@sys(bash_vars@unwind(st, ""), bash_text@l4("R", held, "r", bash_text@dec(line)), :read_until, ask)
+            }
+        };
+        "p" -> bash_ask@sys(st, bash_text@l4("R", held, "r", bash_text@dec(line)), :read_until, ask);
+        _: string -> {
+            got: string <- bash_text@nth(process@fields(bash_text@nth(st.r, 4)), 0);
+            all: string <- concat(held, got);
+            state: string <- whole(all, 0);
+            next: int64 <- line + bash_parse@count_lines(all, 0, length_bytes(all));
+            case bash_text@nth(st.r, 0) != "1" or got == "" of {
+                true -> {
+                    ended: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } <- case held == "" of {
+                        true -> st;
+                        false -> bash_vars@fail(bash_vars@setv(st, ".base", bash_text@dec(line)), "syntax error: unexpected end of file", 2)
+                    };
+                    case inter of {
+                        true -> bash_vars@push(ended, bash_text@l3("W", "2", "exit\n"));
+                        false -> ended
+                    }
+                };
+                false -> case state of {
+                    "" -> bash_vars@push(bash_vars@push(st, bash_text@l4("R", "", "", bash_text@dec(next))), bash_text@l5("T", all, "0", "i", bash_text@dec(line)));
+                    "more" -> bash_vars@push(st, bash_text@l4("R", all, "", bash_text@dec(line)));
+                    _: string -> bash_vars@push(bash_vars@fail(bash_vars@setv(bash_vars@setv(st, ".base", bash_text@dec(line)), ".line", "0"), state, 2), bash_text@l4("R", "", "", bash_text@dec(next)))
+                }
+            }
+        }
+    }
+}
+
+// ---- the start ------------------------------------------------------------------------------
+
+fn import(vs: List[string, mem(normal)], entries: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case entries of {
+        []: List[string, mem(normal)] -> vs;
+        [h: string, t: List[string, mem(normal)]] -> {
+            eq: int64 <- bash_text@find(h, 61, 0);
+            case eq > 0 and bash_text@is_name(bash_text@slice(h, 0, eq)) of {
+                true -> import(bash_vars@put(vs, bash_text@slice(h, 0, eq), "x", bash_text@from(h, eq + 1)), t);
+                false -> import(vs, t)
+            }
+        }
+    }
+}
+
+fn up(path: string) -> string {
+    bash_text@slice(path, 0, last_slash(path, 0, 0 - 1))
+}
+
+fn last_slash(path: string, i: int64, found: int64) -> int64 {
+    j: int64 <- bash_text@find(path, 47, i);
+    case j < 0 of {
+        true -> case found < 0 of { true -> 0; false -> found };
+        false -> last_slash(path, j + 1, j)
+    }
+}
+
+// The folder that holds the other commands: this program is <folder>/bash/.silica-build/bash/bash.
+fn unix_of(exe: string) -> string {
+    build: string <- up(up(exe));
+    case ends_with(build, "/.silica-build") of {
+        true -> up(up(build));
+        false -> ""
+    }
+}
+
+fn default(vs: List[string, mem(normal)], name: string, fl: string, value: string) -> List[string, mem(normal)] {
+    case bash_vars@isset(vs, name) of {
+        true -> vs;
+        false -> bash_vars@put(vs, name, fl, value)
+    }
+}
+
+fn trim_slash(s: string) -> string {
+    case length_bytes(s) > 1 and ends_with(s, "/") of {
+        true -> trim_slash(bash_text@slice(s, 0, length_bytes(s) - 1));
+        false -> s
+    }
+}
+
+fn letters_only(s: string, i: int64, n: int64) -> boolean {
+    case i >= n of {
+        true -> n > 1;
+        false -> case bash_text@has("ceuxfaslivr", at(s, i)) of {
+            true -> letters_only(s, i + 1, n);
+            false -> false
+        }
+    }
+}
+
+fn option_letters(s: string, i: int64, n: int64, acc: string) -> string {
+    case i >= n of {
+        true -> acc;
+        false -> option_letters(s, i + 1, n, case bash_text@has("euxfav", at(s, i)) of { true -> concat(acc, bash_text@slice(s, i, i + 1)); false -> acc })
+    }
+}
+
+// The command line: gives "c" and the command, "f" and the script, "s" for standard input, or
+// "v" for --version; then the option letters, then the arguments left.
+fn command_line(args: List[string, mem(normal)], opts: string, mode: string) -> List[string, mem(normal)] {
+    h: string <- bash_text@nth(args, 0);
+    t: List[string, mem(normal)] <- bash_text@drop(args, 1);
+    case bash_text@count(args) == 0 of {
+        true -> bash_text@l2(case mode == "c" of { true -> "c"; false -> "s" }, opts);
+        false -> case mode == "c" of {
+            true -> bash_text@cons("c", bash_text@cons(opts, args));
+            false -> case h == "--version" of {
+                true -> bash_text@l2("v", opts);
+                false -> case h == "--" or h == "-" of {
+                    true -> bash_text@cons(case bash_text@count(t) == 0 of { true -> "s"; false -> "f" }, bash_text@cons(opts, t));
+                    false -> case starts_with(h, "--") of {
+                        true -> command_line(t, opts, mode);
+                        false -> case (starts_with(h, "-") or starts_with(h, "+")) and letters_only(h, 1, length_bytes(h)) of {
+                            true -> command_line(t, case starts_with(h, "-") of { true -> option_letters(h, 1, length_bytes(h), opts); false -> opts }, case bash_text@has(h, 99) of { true -> "c"; false -> case bash_text@has(h, 115) of { true -> "S"; false -> case bash_text@has(h, 105) of { true -> "I"; false -> mode } } });
+                            false -> case mode == "S" of {
+                                true -> bash_text@cons("s", bash_text@cons(opts, args));
+                                false -> bash_text@cons("f", bash_text@cons(opts, args))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// I phase: asks the system for what the shell starts with, one thing at a time, then pushes
+// the frames that run the script, the command, or standard input.
+fn init(fs: List[string, mem(normal)], st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    ok: boolean <- bash_text@nth(st.r, 0) == "1";
+    value: string <- bash_text@nth(st.r, 1);
+    body: string <- bash_text@nth(st.r, 4);
+    case bash_text@nth(fs, 1) of {
+        "pid" -> bash_ask@sys(bash_vars@setv(st, "$", value), bash_text@l2("I", "environ"), :environ, "");
+        "environ" -> bash_ask@sys(bash_vars@vars(st, import(st.v, process@fields(body))), bash_text@l2("I", "exe"), :exe, "");
+        "exe" -> {
+            exe: string <- case ok of { true -> process@text(body); false -> "" };
+            given: string <- bash_vars@getv(st, "SILICA_UNIX");
+            bash_ask@file(bash_vars@setv(bash_vars@setv(st, ".exe", exe), ".unix", case given == "" of { true -> unix_of(exe); false -> given }), bash_text@l2("I", "stdin"), :stdin, 0, 0, "")
+        };
+        "stdin" -> {
+            d: { kind: atom, dev: int64, inode: int64, size: int64, position: int64, append: boolean, terminal: boolean } <- io@description(body);
+            bash_ask@sys(bash_vars@setv(bash_vars@setv(st, ".fds", concat("0=", case ok of { true -> value; false -> "-1" })), ".tty", flag(ok and d.terminal)), bash_text@l2("I", "out"), :dup, "1")
+        };
+        "out" -> bash_ask@sys(bash_vars@setv(st, ".fds", concat(concat(bash_vars@getv(st, ".fds"), " 1="), case ok of { true -> value; false -> "-1" })), bash_text@l2("I", "err"), :dup, "2");
+        "err" -> bash_ask@sys(bash_vars@setv(st, ".fds", concat(concat(bash_vars@getv(st, ".fds"), " 2="), case ok of { true -> value; false -> "-1" })), bash_text@l2("I", "ids"), :ids, "");
+        "ids" -> {
+            who: { uid: int64, euid: int64, gid: int64, egid: int64 } <- process@ids(body);
+            bash_ask@sys(bash_vars@setv(bash_vars@setv(bash_vars@setv(bash_vars@setv(st, ".euid", bash_text@dec(who.euid)), ".egid", bash_text@dec(who.egid)), "UID", bash_text@dec(who.uid)), "EUID", bash_text@dec(who.euid)), bash_text@l2("I", "cwd"), :cwd, "")
+        };
+        "cwd" -> start(bash_vars@vars(st, default(st.v, "PWD", "x", case ok of { true -> process@text(body); false -> "/" })));
+        "" -> st;
+        _: string -> bash_ask@sys(st, bash_text@l2("I", ""), :signal, bash_text@nth(fs, 1))
+    }
+}
+
+fn start(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    line: List[string, mem(normal)] <- command_line(bash_text@unpack(bash_vars@getv(st, ".args")), "", "");
+    mode: string <- bash_text@nth(line, 0);
+    rest: List[string, mem(normal)] <- bash_text@drop(line, 2);
+    tmp: string <- bash_vars@getv(st, "TMPDIR");
+    level: string <- bash_text@dec(bash_text@num(bash_vars@getv(st, "SHLVL")) + 1);
+    vs: List[string, mem(normal)] <- default(default(default(default(default(bash_vars@set(bash_vars@set(bash_vars@set(bash_vars@set(bash_vars@set(bash_vars@put(bash_vars@unset(st.v, ".args"), "SHLVL", "x", level), ".opts", bash_text@nth(line, 1)), ".tmp", case tmp == "" of { true -> "/tmp"; false -> trim_slash(tmp) }), "?", "0"), ".depth", "0"), ".noerr", "0"), "PATH", "x", "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"), "PS1", "", "\\s-\\v\\$ "), "PS2", "", "> "), "OPTIND", "", "1"), "BASH_VERSION", "", "0.1.0(1)-silica");
+    ready: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } <- bash_vars@push(bash_vars@vars(st, vs), bash_text@l1("end"));
+    inter: boolean <- mode == "s" and bash_vars@getv(st, ".tty") == "1";
+    case mode of {
+        "v" -> bash_vars@push(bash_vars@status(ready, 0), bash_text@l3("W", "1", "bash (silica-examples) 0.1, a shell written in Silica\n"));
+        "c" -> bash_vars@push(bash_vars@vars(ready, bash_vars@set(bash_vars@set(ready.v, "0", case bash_text@count(rest) > 1 of { true -> bash_text@nth(rest, 1); false -> "bash" }), "@", bash_text@pack(bash_text@drop(rest, 2)))), bash_text@l5("T", bash_text@nth(rest, 0), "0", "m", "1"));
+        "f" -> bash_vars@push(bash_vars@vars(ready, bash_vars@set(bash_vars@set(ready.v, "0", bash_text@nth(rest, 0)), "@", bash_text@pack(bash_text@drop(rest, 1)))), bash_text@l2("B", bash_text@pack(bash_text@l2(".main", bash_text@nth(rest, 0)))));
+        _: string -> {
+            reading: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } <- bash_vars@push(bash_vars@vars(ready, bash_vars@set(bash_vars@set(bash_vars@set(ready.v, "0", "bash"), "@", bash_text@pack(rest)), ".inter", flag(inter))), bash_text@l4("R", "", "", "1"));
+            case inter of {
+                false -> reading;
+                true -> bash_vars@push(bash_vars@push(bash_vars@push(reading, bash_text@l2("I", "TSTP ignore")), bash_text@l2("I", "QUIT ignore")), bash_text@l2("I", "INT ignore"))
+            }
+        }
+    }
+}
+
+// If an actor fails, its report goes to standard error and the program ends with status 70.
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[device_io, concurrency]
+        _w: atom <- println_stderr(report);
+        _e: boolean <- cast_exit(70)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+fn first_state(args: List[string, mem(normal)]) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    { v: bash_text@l1(concat(".args=;", bash_text@pack(args))), k: bash_text@l1(bash_text@pack(bash_text@l2("I", "pid"))), r: bash_text@nil(), u: "", w: true }
+}
+
+fn main() -> int64 {
+    sequence proc[device_io, concurrency]
+        args: List[string, mem(normal)] <- program_args();
+        rep: actor_ref <- spawn(0, reporter, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _r: atom <- register_failure_reporter(rep);
+        _w1: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_process@worker, :dangerous_process_worker, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _w2: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_path_fs@worker, :dangerous_path_worker, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _w3: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_io@worker, :dangerous_io_worker, stack_policy(0, :keep_high_water), state_policy(:keep_state_area));
+        m: actor_ref <- spawn(first_state(args), machine, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _a: boolean <- process@request(:pid, m, 1, "");
+        code: int64 <- wait_for_exit()
+    produces
+        pure code
+    end
+}

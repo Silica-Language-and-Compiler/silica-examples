@@ -1,0 +1,645 @@
+// bash_exp: the frames that expand words. See bash_word for the marks in an expanded word,
+// and dangerous_bash for how frames run.
+//
+//   E mode word at so_far quoted pending a b    one word; gives the marked text
+//   EW words fields phase                        the words of a command; gives its fields
+//   G fields done folders phase folder           file name patterns; gives the paths
+//   AS items kind pairs phase name append        NAME=word; kind "perm" assigns, "temp" gives
+//                                                the pairs
+//   CS text phase write read text_so_far         $(text); gives its output
+//
+// The modes of E: "f" for a command's word, which is split in fields; "s" and "v" for one
+// string (a "v" is the value of an assignment); "p" for a pattern; "h" for a here document and
+// "a" for arithmetic, where single and double quotes are ordinary characters.
+module bash_exp;
+
+use io;
+use path_fs;
+use process;
+use bash_text;
+use bash_vars;
+use bash_word;
+use bash_match;
+use bash_arith;
+use bash_parse;
+use bash_ask;
+
+export word/2;
+export words/2;
+export glob/2;
+export assigns/2;
+export subst/2;
+
+fn at(s: string, i: int64) -> int64 {
+    bash_text@at(s, i)
+}
+
+fn is_at(s: string, i: int64, n: int64, b: int64) -> boolean {
+    case i < n of {
+        true -> at(s, i) == b;
+        false -> false
+    }
+}
+
+fn flag(b: boolean) -> string {
+    case b of { true -> "1"; false -> "0" }
+}
+
+fn e_frame(mode: string, w: string, i: int64, acc: string, dq: boolean, pend: string) -> List[string, mem(normal)] {
+    bash_text@l6("E", mode, w, bash_text@dec(i), acc, concat(flag(dq), pend))
+}
+
+// A frame that goes on with the word at i when what is pushed above it has given its result.
+fn later(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, mode: string, w: string, i: int64, acc: string, dq: boolean, pend: string, a: string) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    bash_vars@push(st, bash_text@app(e_frame(mode, w, i, acc, dq, pend), bash_text@l1(a)))
+}
+
+fn sub(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, mode: string, w: string, dq: boolean) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    bash_vars@push(st, e_frame(mode, w, 0, "", dq, ""))
+}
+
+// An error in an expansion: the command is given up.
+fn give_up(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, message: string) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    bash_vars@unwind(bash_vars@fail(st, message, 1), "err")
+}
+
+// ---- one word -------------------------------------------------------------------------------
+
+fn word(fs: List[string, mem(normal)], st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    mode: string <- bash_text@nth(fs, 1);
+    w: string <- bash_text@nth(fs, 2);
+    i: int64 <- bash_text@num(bash_text@nth(fs, 3));
+    acc: string <- bash_text@nth(fs, 4);
+    dq: boolean <- starts_with(bash_text@nth(fs, 5), "1");
+    pend: string <- bash_text@from(bash_text@nth(fs, 5), 1);
+    got: string <- bash_text@nth(st.r, 0);
+    case st.u != "" of {
+        true -> st;
+        false -> case pend of {
+            "" -> scan(st, mode, w, i, acc, dq);
+            "cs" -> scan(st, mode, w, i, concat(acc, value_text(st, mode, dq, got)), dq);
+            "raw" -> scan(st, mode, w, i, concat(acc, got), dq);
+            "ar" -> {
+                a: { v: List[string, mem(normal)], n: int64, p: int64, e: string } <- bash_arith@eval(st.v, bash_match@unmark(got));
+                case a.e != "" of {
+                    true -> give_up(st, a.e);
+                    false -> scan(bash_vars@vars(st, a.v), mode, w, i, concat(acc, value_text(st, mode, dq, bash_text@dec(a.n))), dq)
+                }
+            };
+            _: string -> operated(st, fs, got)
+        }
+    }
+}
+
+fn is_plain(c: int64, dq: boolean, here: boolean) -> boolean {
+    case dq of {
+        true -> not (c == 92 or c == 36 or c == 96 or (c == 34 and not here));
+        false -> not (c == 92 or c == 39 or c == 34 or c == 36 or c == 96 or c == 126 or (c >= 1 and c <= 4))
+    }
+}
+
+fn plain_end(w: string, i: int64, n: int64, dq: boolean, here: boolean) -> int64 {
+    case i >= n of {
+        true -> i;
+        false -> case is_plain(at(w, i), dq, here) of {
+            true -> plain_end(w, i + 1, n, dq, here);
+            false -> i
+        }
+    }
+}
+
+fn scan(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, mode: string, w: string, i: int64, acc: string, dq: boolean) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    n: int64 <- length_bytes(w);
+    here: boolean <- mode == "h" or mode == "a";
+    case i >= n of {
+        true -> bash_vars@ret(st, bash_text@l1(acc));
+        false -> {
+            c: int64 <- at(w, i);
+            case is_plain(c, dq, here) of {
+                true -> {
+                    stop: int64 <- plain_end(w, i + 1, n, dq, here);
+                    scan(st, mode, w, stop, concat(acc, case dq of { true -> bash_word@quote(bash_text@slice(w, i, stop)); false -> bash_text@slice(w, i, stop) }), dq)
+                };
+                false -> case dq of {
+                    true -> quoted(st, mode, w, i, acc, c);
+                    false -> bare(st, mode, w, i, acc, c)
+                }
+            }
+        }
+    }
+}
+
+// The character c at i is special inside double quotes (or a here document).
+fn quoted(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, mode: string, w: string, i: int64, acc: string, c: int64) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    n: int64 <- length_bytes(w);
+    here: boolean <- mode == "h" or mode == "a";
+    case c of {
+        34 -> scan(st, mode, w, i + 1, concat(acc, "\x03"), false);
+        92 -> case i + 1 >= n of {
+            true -> scan(st, mode, w, i + 1, concat(acc, "\x01\\"), true);
+            false -> {
+                d: int64 <- at(w, i + 1);
+                case d == 10 of {
+                    true -> scan(st, mode, w, i + 2, acc, true);
+                    false -> case d == 36 or d == 96 or d == 92 or (d == 34 and not here) of {
+                        true -> scan(st, mode, w, i + 2, concat(acc, bash_word@quote(bash_text@chr(d))), true);
+                        false -> scan(st, mode, w, i + 1, concat(acc, "\x01\\"), true)
+                    }
+                }
+            }
+        };
+        36 -> dollar(st, mode, w, i, acc, true);
+        _: int64 -> backtick(st, mode, w, i, acc, true)
+    }
+}
+
+// The character c at i is special outside quotes.
+fn bare(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, mode: string, w: string, i: int64, acc: string, c: int64) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    n: int64 <- length_bytes(w);
+    case c of {
+        92 -> case i + 1 >= n of {
+            true -> scan(st, mode, w, i + 1, concat(acc, "\x01\\"), false);
+            false -> case at(w, i + 1) == 10 of {
+                true -> scan(st, mode, w, i + 2, acc, false);
+                false -> scan(st, mode, w, i + 2, concat(concat(acc, "\x01"), bash_text@slice(w, i + 1, i + 2)), false)
+            }
+        };
+        39 -> {
+            j: int64 <- bash_text@find(w, 39, i + 1);
+            stop: int64 <- case j < 0 of { true -> n; false -> j };
+            scan(st, mode, w, stop + 1, concat(concat(acc, bash_word@quote(bash_text@slice(w, i + 1, stop))), "\x03"), false)
+        };
+        34 -> scan(st, mode, w, i + 1, acc, true);
+        36 -> case is_at(w, i + 1, n, 39) of {
+            true -> {
+                stop: int64 <- bash_parse@ansi_end(w, i + 2, n);
+                to: int64 <- case stop < 0 of { true -> n + 1; false -> stop };
+                scan(st, mode, w, to, concat(concat(acc, bash_word@quote(bash_word@ansi(bash_text@slice(w, i + 2, to - 1)))), "\x03"), false)
+            };
+            false -> dollar(st, mode, w, i, acc, false)
+        };
+        96 -> backtick(st, mode, w, i, acc, false);
+        126 -> tilde(st, mode, w, i, acc);
+        _: int64 -> scan(st, mode, w, i + 1, concat(concat(acc, "\x01"), bash_text@chr(c)), false)
+    }
+}
+
+fn tilde(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, mode: string, w: string, i: int64, acc: string) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    n: int64 <- length_bytes(w);
+    slash: int64 <- bash_text@find(w, 47, i);
+    colon: int64 <- case mode == "v" of { true -> bash_text@find(w, 58, i); false -> 0 - 1 };
+    stop: int64 <- case slash < 0 of {
+        true -> case colon < 0 of { true -> n; false -> colon };
+        false -> case colon >= 0 and colon < slash of { true -> colon; false -> slash }
+    };
+    name: string <- bash_text@slice(w, i + 1, stop);
+    var: string <- case name of {
+        "" -> "HOME";
+        "+" -> "PWD";
+        "-" -> "OLDPWD";
+        _: string -> ""
+    };
+    at_start: boolean <- i == 0 or (mode == "v" and at(w, i - 1) == 58);
+    case at_start and var != "" and bash_vars@isset(st.v, var) and mode != "h" and mode != "a" of {
+        true -> scan(st, mode, w, stop, concat(acc, bash_word@quote(bash_vars@get(st.v, var))), false);
+        false -> scan(st, mode, w, i + 1, concat(acc, "~"), false)
+    }
+}
+
+// The value of an expansion as it goes into the word.
+fn value_text(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, mode: string, dq: boolean, value: string) -> string {
+    case dq of {
+        true -> bash_word@quote(value);
+        false -> case mode == "f" of {
+            true -> bash_word@split(value, bash_word@ifs_of(st.v));
+            false -> bash_word@raw(value)
+        }
+    }
+}
+
+fn unslash(s: string, i: int64, n: int64, acc: string) -> string {
+    case i >= n of {
+        true -> acc;
+        false -> case at(s, i) == 92 and i + 1 < n and (at(s, i + 1) == 96 or at(s, i + 1) == 92 or at(s, i + 1) == 36) of {
+            true -> unslash(s, i + 2, n, concat(acc, bash_text@slice(s, i + 1, i + 2)));
+            false -> unslash(s, i + 1, n, concat(acc, bash_text@slice(s, i, i + 1)))
+        }
+    }
+}
+
+fn backtick(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, mode: string, w: string, i: int64, acc: string, dq: boolean) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    n: int64 <- length_bytes(w);
+    stop: int64 <- bash_parse@bq_end(w, i + 1, n);
+    to: int64 <- case stop < 0 of { true -> n + 1; false -> stop };
+    inner: string <- bash_text@slice(w, i + 1, to - 1);
+    bash_vars@push(later(st, mode, w, to, acc, dq, "cs", ""), bash_text@l2("CS", unslash(inner, 0, length_bytes(inner), "")))
+}
+
+fn is_special_name(c: int64) -> boolean {
+    c == 64 or c == 42 or c == 35 or c == 63 or c == 36 or c == 33 or c == 45
+}
+
+// i is at a "$".
+fn dollar(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, mode: string, w: string, i: int64, acc: string, dq: boolean) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    n: int64 <- length_bytes(w);
+    d: int64 <- case i + 1 < n of { true -> at(w, i + 1); false -> 0 };
+    case d == 40 or d == 123 of {
+        true -> {
+            stop: int64 <- bash_parse@dollar_end(w, i, n);
+            to: int64 <- case stop < 0 of { true -> n + 1; false -> stop };
+            case d == 123 of {
+                true -> braces(st, e_frame(mode, w, to, acc, dq, ""), bash_text@slice(w, i + 2, to - 1));
+                false -> case is_at(w, i + 2, n, 40) and is_at(w, to - 2, n, 41) of {
+                    true -> sub(later(st, mode, w, to, acc, dq, "ar", ""), "a", bash_text@slice(w, i + 3, to - 2), true);
+                    false -> bash_vars@push(later(st, mode, w, to, acc, dq, "cs", ""), bash_text@l2("CS", bash_text@slice(w, i + 2, to - 1)))
+                }
+            }
+        };
+        false -> case bash_text@is_name_start(d) of {
+            true -> {
+                stop: int64 <- bash_text@name_end(w, i + 1);
+                param_put(st, e_frame(mode, w, stop, acc, dq, ""), bash_text@slice(w, i + 1, stop))
+            };
+            false -> case bash_text@is_digit(d) or is_special_name(d) of {
+                true -> param_put(st, e_frame(mode, w, i + 2, acc, dq, ""), bash_text@slice(w, i + 1, i + 2));
+                false -> scan(st, mode, w, i + 1, concat(acc, case dq of { true -> "$"; false -> "$" }), dq)
+            }
+        }
+    }
+}
+
+// Goes on with the word of frame f, with text added to what it has so far.
+fn go_on(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, f: List[string, mem(normal)], text: string) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    scan(st, bash_text@nth(f, 1), bash_text@nth(f, 2), bash_text@num(bash_text@nth(f, 3)), concat(bash_text@nth(f, 4), text), starts_with(bash_text@nth(f, 5), "1"))
+}
+
+fn f_mode(f: List[string, mem(normal)]) -> string {
+    bash_text@nth(f, 1)
+}
+
+fn f_dq(f: List[string, mem(normal)]) -> boolean {
+    starts_with(bash_text@nth(f, 5), "1")
+}
+
+fn quote_each(ps: List[string, mem(normal)], acc: string) -> string {
+    case ps of {
+        []: List[string, mem(normal)] -> acc;
+        [h: string, t: List[string, mem(normal)]] -> quote_each(t, concat(concat(concat(acc, case acc == "" of { true -> ""; false -> "\x02" }), bash_word@quote(h)), "\x03"))
+    }
+}
+
+fn split_each(ps: List[string, mem(normal)], ifs: string, acc: string) -> string {
+    case ps of {
+        []: List[string, mem(normal)] -> acc;
+        [h: string, t: List[string, mem(normal)]] -> split_each(t, ifs, concat(concat(acc, "\x02"), bash_word@split(h, ifs)))
+    }
+}
+
+// The value of the parameter of that name, added to the word of frame f.
+fn param_put(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, f: List[string, mem(normal)], name: string) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    mode: string <- f_mode(f);
+    dq: boolean <- f_dq(f);
+    ifs: string <- bash_word@ifs_of(st.v);
+    case name == "@" or name == "*" of {
+        true -> {
+            ps: List[string, mem(normal)] <- bash_text@unpack(bash_vars@get(st.v, "@"));
+            case mode == "f" of {
+                false -> go_on(st, f, value_text(st, mode, dq, bash_text@join(ps, " ")));
+                true -> case dq of {
+                    true -> case name == "@" of {
+                        true -> go_on(st, f, case bash_text@count(ps) == 0 of { true -> "\x04"; false -> quote_each(ps, "") });
+                        false -> go_on(st, f, bash_word@quote(bash_text@join(ps, bash_text@slice(ifs, 0, case ifs == "" of { true -> 0; false -> 1 }))))
+                    };
+                    false -> go_on(st, f, concat(split_each(ps, ifs, ""), "\x02"))
+                }
+            }
+        };
+        false -> case bash_vars@opt(st, 117) and not bash_word@param_set(st.v, name) of {
+            true -> unbound(st, name);
+            false -> go_on(st, f, value_text(st, mode, dq, bash_word@param_get(st.v, name)))
+        }
+    }
+}
+
+fn unbound(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, name: string) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    bash_vars@unwind(bash_vars@fail(st, concat(name, ": unbound variable"), case bash_vars@getv(st, ".inter") == "1" of { true -> 1; false -> 127 }), case bash_vars@getv(st, ".inter") == "1" of { true -> "err"; false -> "exit" })
+}
+
+// ${inner}, in the word of frame f.
+fn braces(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, f: List[string, mem(normal)], inner: string) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    p: List[string, mem(normal)] <- bash_word@param(inner);
+    name: string <- bash_text@nth(p, 0);
+    op: string <- bash_text@nth(p, 1);
+    arg: string <- bash_text@nth(p, 2);
+    mode: string <- f_mode(f);
+    dq: boolean <- f_dq(f);
+    set: boolean <- bash_word@param_set(st.v, name);
+    value: string <- bash_word@param_get(st.v, name);
+    wait: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } <- bash_vars@push(st, bash_text@app(bash_text@l6("E", mode, bash_text@nth(f, 2), bash_text@nth(f, 3), bash_text@nth(f, 4), concat(flag(dq), "po")), bash_text@l2(name, op)));
+    case op of {
+        "bad" -> give_up(st, concat(concat("${", inner), "}: bad substitution"));
+        "" -> param_put(st, f, name);
+        "len" -> go_on(st, f, case name == "@" or name == "*" of {
+            true -> bash_word@param_get(st.v, "#");
+            false -> bash_text@dec(length_chars(value))
+        });
+        "ind" -> go_on(st, f, value_text(st, mode, dq, bash_word@param_get(st.v, value)));
+        ":-" -> case set and value != "" of {
+            true -> go_on(st, f, value_text(st, mode, dq, value));
+            false -> sub(bash_vars@push(st, bash_text@app(bash_text@l6("E", mode, bash_text@nth(f, 2), bash_text@nth(f, 3), bash_text@nth(f, 4), concat(flag(dq), "raw")), bash_text@l1(""))), mode, arg, dq)
+        };
+        "-" -> case set of {
+            true -> go_on(st, f, value_text(st, mode, dq, value));
+            false -> sub(bash_vars@push(st, bash_text@app(bash_text@l6("E", mode, bash_text@nth(f, 2), bash_text@nth(f, 3), bash_text@nth(f, 4), concat(flag(dq), "raw")), bash_text@l1(""))), mode, arg, dq)
+        };
+        ":+" -> case set and value != "" of {
+            false -> go_on(st, f, "");
+            true -> sub(bash_vars@push(st, bash_text@app(bash_text@l6("E", mode, bash_text@nth(f, 2), bash_text@nth(f, 3), bash_text@nth(f, 4), concat(flag(dq), "raw")), bash_text@l1(""))), mode, arg, dq)
+        };
+        "+" -> case set of {
+            false -> go_on(st, f, "");
+            true -> sub(bash_vars@push(st, bash_text@app(bash_text@l6("E", mode, bash_text@nth(f, 2), bash_text@nth(f, 3), bash_text@nth(f, 4), concat(flag(dq), "raw")), bash_text@l1(""))), mode, arg, dq)
+        };
+        ":=" -> case set and value != "" of {
+            true -> go_on(st, f, value_text(st, mode, dq, value));
+            false -> sub(wait, "s", arg, false)
+        };
+        "=" -> case set of {
+            true -> go_on(st, f, value_text(st, mode, dq, value));
+            false -> sub(wait, "s", arg, false)
+        };
+        ":?" -> case set and value != "" of {
+            true -> go_on(st, f, value_text(st, mode, dq, value));
+            false -> sub(wait, "s", arg, false)
+        };
+        "?" -> case set of {
+            true -> go_on(st, f, value_text(st, mode, dq, value));
+            false -> sub(wait, "s", arg, false)
+        };
+        "^" -> go_on(st, f, value_text(st, mode, dq, bash_word@upper(value, false)));
+        "^^" -> go_on(st, f, value_text(st, mode, dq, bash_word@upper(value, true)));
+        "," -> go_on(st, f, value_text(st, mode, dq, bash_word@lower(value, false)));
+        ",," -> go_on(st, f, value_text(st, mode, dq, bash_word@lower(value, true)));
+        ":" -> {
+            colon: int64 <- bash_text@find(arg, 58, 0);
+            off: { v: List[string, mem(normal)], n: int64, p: int64, e: string } <- bash_arith@eval(st.v, case colon < 0 of { true -> arg; false -> bash_text@slice(arg, 0, colon) });
+            len: { v: List[string, mem(normal)], n: int64, p: int64, e: string } <- bash_arith@eval(st.v, case colon < 0 of { true -> "0"; false -> bash_text@from(arg, colon + 1) });
+            case off.e != "" or len.e != "" of {
+                true -> give_up(st, concat(off.e, len.e));
+                false -> case name == "@" or name == "*" of {
+                    true -> some_params(st, f, off.n, colon >= 0, len.n);
+                    false -> go_on(st, f, value_text(st, mode, dq, bash_word@chars(value, off.n, (colon >= 0, len.n))))
+                }
+            }
+        };
+        _: string -> case bash_vars@opt(st, 117) and not set of {
+            true -> unbound(st, name);
+            false -> sub(wait, "p", arg, false)
+        }
+    }
+}
+
+fn take(xs: List[string, mem(normal)], n: int64, acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case xs of {
+        []: List[string, mem(normal)] -> bash_text@rev(acc);
+        [h: string, t: List[string, mem(normal)]] -> case n <= 0 of {
+            true -> bash_text@rev(acc);
+            false -> take(t, n - 1, bash_text@cons(h, acc))
+        }
+    }
+}
+
+// ${@:offset:length}: the parameters from that one on; number 0 is $0.
+fn some_params(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, f: List[string, mem(normal)], offset: int64, has_len: boolean, len: int64) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    all: List[string, mem(normal)] <- bash_text@cons(bash_vars@getv(st, "0"), bash_text@unpack(bash_vars@getv(st, "@")));
+    from: List[string, mem(normal)] <- bash_text@drop(all, case offset < 0 of { true -> bash_text@count(all) + offset; false -> case offset == 0 of { true -> 0; false -> offset } });
+    some: List[string, mem(normal)] <- case has_len of { true -> take(from, len, bash_text@nil()); false -> from };
+    case f_dq(f) and f_mode(f) == "f" of {
+        true -> go_on(st, f, case bash_text@count(some) == 0 of { true -> "\x04"; false -> quote_each(some, "") });
+        false -> go_on(st, f, value_text(st, f_mode(f), f_dq(f), bash_text@join(some, " ")))
+    }
+}
+
+// The first "/" of a pattern that is not quoted, or -1.
+fn bare_slash(s: string, i: int64, n: int64) -> int64 {
+    case i >= n of {
+        true -> 0 - 1;
+        false -> case at(s, i) of {
+            1 -> bare_slash(s, i + 2, n);
+            47 -> i;
+            _: int64 -> bare_slash(s, i + 1, n)
+        }
+    }
+}
+
+// The operator's word has been expanded to got: applies the operator of the waiting frame fs.
+fn operated(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, fs: List[string, mem(normal)], got: string) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    name: string <- bash_text@nth(fs, 6);
+    op: string <- bash_text@nth(fs, 7);
+    mode: string <- f_mode(fs);
+    dq: boolean <- f_dq(fs);
+    value: string <- bash_word@param_get(st.v, name);
+    slash: int64 <- bare_slash(got, 0, length_bytes(got));
+    pat: string <- case slash < 0 of { true -> got; false -> bash_text@slice(got, 0, slash) };
+    with: string <- case slash < 0 of { true -> ""; false -> bash_match@unmark(bash_text@from(got, slash + 1)) };
+    case op of {
+        "=" -> assigned(bash_vars@assign(st, name, bash_match@unmark(got)), fs, bash_match@unmark(got));
+        ":=" -> assigned(bash_vars@assign(st, name, bash_match@unmark(got)), fs, bash_match@unmark(got));
+        "?" -> unset_error(st, name, bash_match@unmark(got));
+        ":?" -> unset_error(st, name, bash_match@unmark(got));
+        "#" -> go_on(st, fs, value_text(st, mode, dq, bash_match@strip_prefix(got, value, false)));
+        "##" -> go_on(st, fs, value_text(st, mode, dq, bash_match@strip_prefix(got, value, true)));
+        "%" -> go_on(st, fs, value_text(st, mode, dq, bash_match@strip_suffix(got, value, false)));
+        "%%" -> go_on(st, fs, value_text(st, mode, dq, bash_match@strip_suffix(got, value, true)));
+        "/" -> go_on(st, fs, value_text(st, mode, dq, bash_match@replace(pat, value, with, "")));
+        _: string -> go_on(st, fs, value_text(st, mode, dq, bash_match@replace(pat, value, with, bash_text@from(op, 1))))
+    }
+}
+
+fn assigned(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, fs: List[string, mem(normal)], value: string) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    case st.u != "" of {
+        true -> st;
+        false -> go_on(st, fs, value_text(st, f_mode(fs), f_dq(fs), value))
+    }
+}
+
+fn unset_error(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, name: string, message: string) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    bash_vars@unwind(bash_vars@fail(st, concat(concat(name, ": "), case message == "" of { true -> "parameter null or not set"; false -> message }), case bash_vars@getv(st, ".inter") == "1" of { true -> 1; false -> 127 }), case bash_vars@getv(st, ".inter") == "1" of { true -> "err"; false -> "exit" })
+}
+
+// ---- the words of a command -----------------------------------------------------------------
+
+fn unmark_all(fs: List[string, mem(normal)], acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case fs of {
+        []: List[string, mem(normal)] -> bash_text@rev(acc);
+        [h: string, t: List[string, mem(normal)]] -> unmark_all(t, bash_text@cons(bash_match@unmark(h), acc))
+    }
+}
+
+fn any_glob(fs: List[string, mem(normal)]) -> boolean {
+    case fs of {
+        []: List[string, mem(normal)] -> false;
+        [h: string, t: List[string, mem(normal)]] -> case bash_match@has_glob(h) of {
+            true -> true;
+            false -> any_glob(t)
+        }
+    }
+}
+
+fn words(fs: List[string, mem(normal)], st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    ws: List[string, mem(normal)] <- bash_text@unpack(bash_text@nth(fs, 1));
+    acc: List[string, mem(normal)] <- bash_text@unpack(bash_text@nth(fs, 2));
+    case st.u != "" of {
+        true -> st;
+        false -> case bash_text@nth(fs, 3) of {
+            "1" -> {
+                got: List[string, mem(normal)] <- bash_word@fields(bash_text@nth(st.r, 0));
+                case bash_vars@opt(st, 102) or not any_glob(got) of {
+                    true -> words_from(st, ws, bash_text@app(acc, unmark_all(got, bash_text@nil())));
+                    false -> bash_vars@push(bash_vars@push(st, bash_text@l4("EW", bash_text@pack(ws), bash_text@pack(acc), "2")), bash_text@l6("G", bash_text@pack(got), "", "", "", ""))
+                }
+            };
+            "2" -> words_from(st, ws, bash_text@app(acc, st.r));
+            _: string -> words_from(st, ws, acc)
+        }
+    }
+}
+
+// A word of "export", "local" and the like that assigns is not split: NAME=$value is one word.
+fn is_declaration(acc: List[string, mem(normal)], w: string) -> boolean {
+    name: string <- bash_text@nth(acc, 0);
+    stop: int64 <- bash_text@name_end(w, 0);
+    (name == "export" or name == "local" or name == "readonly" or name == "declare" or name == "typeset") and stop > 0 and is_at(w, stop, length_bytes(w), 61)
+}
+
+fn words_from(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, ws: List[string, mem(normal)], acc: List[string, mem(normal)]) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    case ws of {
+        []: List[string, mem(normal)] -> bash_vars@ret(st, acc);
+        [h: string, t: List[string, mem(normal)]] -> word_from(st, h, t, acc)
+    }
+}
+
+fn word_from(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, w: string, more: List[string, mem(normal)], acc: List[string, mem(normal)]) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    alts: List[string, mem(normal)] <- case bash_text@has(w, 123) of { true -> bash_word@braces(w); false -> bash_text@nil() };
+    case bash_text@count(alts) > 1 of {
+        true -> words_from(st, bash_text@app(alts, more), acc);
+        false -> sub(bash_vars@push(st, bash_text@l4("EW", bash_text@pack(more), bash_text@pack(acc), "1")), case is_declaration(acc, w) of { true -> "v"; false -> "f" }, w, false)
+    }
+}
+
+fn glob(fs: List[string, mem(normal)], st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    todo: List[string, mem(normal)] <- bash_text@unpack(bash_text@nth(fs, 1));
+    done: List[string, mem(normal)] <- bash_text@rev(bash_text@unpack(bash_text@nth(fs, 2)));
+    cache: List[string, mem(normal)] <- bash_text@unpack(bash_text@nth(fs, 3));
+    case bash_text@nth(fs, 4) == "1" of {
+        false -> glob_from(st, todo, done, cache);
+        true -> {
+            dir: string <- bash_text@nth(fs, 5);
+            entry: string <- case bash_text@nth(st.r, 0) == "1" of {
+                true -> bash_text@pack(bash_text@l3(dir, "1", bash_text@pack(path_fs@names(bash_text@nth(st.r, 4)))));
+                false -> bash_text@pack(bash_text@l3(dir, "0", ""))
+            };
+            glob_from(st, todo, done, bash_text@cons(entry, cache))
+        }
+    }
+}
+
+// done is kept last first.
+fn glob_from(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, todo: List[string, mem(normal)], done: List[string, mem(normal)], cache: List[string, mem(normal)]) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    case todo of {
+        []: List[string, mem(normal)] -> bash_vars@ret(st, bash_text@rev(done));
+        [h: string, t: List[string, mem(normal)]] -> case bash_match@has_glob(h) of {
+            false -> glob_from(st, t, bash_text@cons(bash_match@unmark(h), done), cache);
+            true -> {
+                g: List[string, mem(normal)] <- bash_match@glob(h, cache);
+                case bash_text@nth(g, 0) == "need" of {
+                    true -> bash_ask@path(st, bash_text@l6("G", bash_text@pack(todo), bash_text@pack(bash_text@rev(done)), bash_text@pack(cache), "1", bash_text@nth(g, 1)), :list, bash_text@nth(g, 1));
+                    false -> case bash_text@count(g) == 1 of {
+                        true -> glob_from(st, t, bash_text@cons(bash_match@unmark(h), done), cache);
+                        false -> glob_from(st, t, bash_text@app(bash_text@rev(bash_text@drop(g, 1)), done), cache)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- assignments ----------------------------------------------------------------------------
+
+fn assigns(fs: List[string, mem(normal)], st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    items: List[string, mem(normal)] <- bash_text@unpack(bash_text@nth(fs, 1));
+    kind: string <- bash_text@nth(fs, 2);
+    acc: List[string, mem(normal)] <- bash_text@unpack(bash_text@nth(fs, 3));
+    case st.u != "" of {
+        true -> st;
+        false -> case bash_text@nth(fs, 4) == "1" of {
+            false -> assigns_from(st, items, kind, acc);
+            true -> {
+                name: string <- bash_text@nth(fs, 5);
+                got: string <- bash_match@unmark(bash_text@nth(st.r, 0));
+                value: string <- case bash_text@nth(fs, 6) == "1" of { true -> concat(bash_vars@getv(st, name), got); false -> got };
+                case kind == "perm" of {
+                    true -> assigns_next(bash_vars@assign(st, name, value), items, kind, acc);
+                    false -> assigns_from(st, items, kind, bash_text@app(acc, bash_text@l1(concat(concat(name, "="), value))))
+                }
+            }
+        }
+    }
+}
+
+fn assigns_next(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, items: List[string, mem(normal)], kind: string, acc: List[string, mem(normal)]) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    case st.u != "" of {
+        true -> st;
+        false -> assigns_from(st, items, kind, acc)
+    }
+}
+
+fn assigns_from(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, items: List[string, mem(normal)], kind: string, acc: List[string, mem(normal)]) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    case items of {
+        []: List[string, mem(normal)] -> bash_vars@ret(st, acc);
+        [h: string, t: List[string, mem(normal)]] -> {
+            eq: int64 <- bash_text@find(h, 61, 0);
+            plus: boolean <- at(h, eq - 1) == 43;
+            name: string <- bash_text@slice(h, 0, case plus of { true -> eq - 1; false -> eq });
+            sub(bash_vars@push(st, bash_text@cons("AS", bash_text@l6(bash_text@pack(t), kind, bash_text@pack(acc), "1", name, flag(plus)))), "v", bash_text@from(h, eq + 1), false)
+        }
+    }
+}
+
+// ---- command substitution -------------------------------------------------------------------
+
+fn strip_newlines(s: string, n: int64) -> string {
+    case n > 0 of {
+        false -> "";
+        true -> case at(s, n - 1) == 10 of {
+            true -> strip_newlines(s, n - 1);
+            false -> bash_text@slice(s, 0, n)
+        }
+    }
+}
+
+fn subst(fs: List[string, mem(normal)], st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    src: string <- bash_text@nth(fs, 1);
+    w: string <- bash_text@nth(fs, 3);
+    r: string <- bash_text@nth(fs, 4);
+    held: string <- bash_text@nth(fs, 5);
+    ok: boolean <- bash_text@nth(st.r, 0) == "1";
+    case bash_text@nth(fs, 2) of {
+        "" -> bash_ask@sys(st, bash_text@l3("CS", src, "1"), :temp, bash_vars@getv(st, ".tmp"));
+        "1" -> case ok of {
+            false -> bash_vars@ret(bash_vars@fail(st, concat("cannot make a file for command substitution: ", bash_text@nth(st.r, 3)), 1), bash_text@l1(""));
+            true -> {
+                ends: List[string, mem(normal)] <- process@fields(bash_text@nth(st.r, 4));
+                inner: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } <- bash_vars@push(bash_vars@push(st, bash_text@l5("CS", src, "2", bash_text@nth(ends, 0), bash_text@nth(ends, 1))), bash_text@l3("SE", bash_text@pack(st.v), bash_vars@getv(st, "PWD")));
+                bash_vars@push(bash_vars@setv(bash_vars@setv(inner, ".fds", bash_vars@fd_set(bash_vars@getv(st, ".fds"), "1", bash_text@nth(ends, 0))), ".sub", "1"), bash_text@l5("T", src, "0", "c", bash_text@dec(bash_text@num(bash_vars@getv(st, ".base")) + bash_text@num(bash_vars@getv(st, ".line")))))
+            }
+        };
+        "2" -> bash_ask@sys(st, bash_text@l5("CS", src, "3", w, r), :close, w);
+        "3" -> bash_ask@file(st, bash_text@l6("CS", src, "4", w, r, held), :read, bash_text@num(r), 1048576, "");
+        "4" -> case ok and bash_text@num(bash_text@nth(st.r, 1)) > 0 of {
+            true -> bash_ask@file(st, bash_text@l6("CS", src, "4", w, r, concat(held, io@text(bash_text@nth(st.r, 4)))), :read, bash_text@num(r), 1048576, "");
+            false -> bash_ask@sys(st, bash_text@l6("CS", src, "5", w, r, held), :close, r)
+        };
+        _: string -> bash_vars@ret(bash_vars@setv(st, ".cs", "1"), bash_text@l1(strip_newlines(held, length_bytes(held))))
+    }
+}

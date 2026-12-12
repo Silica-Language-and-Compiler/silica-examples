@@ -1,0 +1,451 @@
+// bash_match: shell patterns ("*.txt", "[a-z]?") against strings, and against file names. Pure.
+//
+// A pattern here is what bash_word makes of a word: a character that was quoted, and so stands
+// for itself, has the byte 1 before it. Bytes 2, 3 and 4 are marks of bash_word that mean
+// nothing in a pattern.
+module bash_match;
+
+use bash_text;
+
+export match/2;
+export unmark/1;
+export has_glob/1;
+export glob/2;
+export strip_prefix/3;
+export strip_suffix/3;
+export replace/4;
+
+fn at(s: string, i: int64) -> int64 {
+    bash_text@at(s, i)
+}
+
+fn is_at(s: string, i: int64, n: int64, b: int64) -> boolean {
+    case i < n of {
+        true -> at(s, i) == b;
+        false -> false
+    }
+}
+
+// The pattern as the text it would be if nothing in it were special.
+fn unmark(s: string) -> string {
+    case bash_text@has(s, 1) or bash_text@has(s, 3) or bash_text@has(s, 4) of {
+        false -> s;
+        true -> unmark_from(s, 0, 0, length_bytes(s), "")
+    }
+}
+
+// from is where the bytes not yet copied start.
+fn unmark_from(s: string, from: int64, i: int64, n: int64, acc: string) -> string {
+    case i >= n of {
+        true -> concat(acc, bash_text@slice(s, from, n));
+        false -> {
+            c: int64 <- at(s, i);
+            case c == 1 of {
+                true -> unmark_from(s, i + 1, i + 2, n, concat(acc, bash_text@slice(s, from, i)));
+                false -> case c == 3 or c == 4 of {
+                    true -> unmark_from(s, i + 1, i + 1, n, concat(acc, bash_text@slice(s, from, i)));
+                    false -> unmark_from(s, from, i + 1, n, acc)
+                }
+            }
+        }
+    }
+}
+
+// Whether the pattern has a "*", "?" or "[" that is not quoted.
+fn has_glob(s: string) -> boolean {
+    has_glob_from(s, 0, length_bytes(s))
+}
+
+fn has_glob_from(s: string, i: int64, n: int64) -> boolean {
+    case i >= n of {
+        true -> false;
+        false -> {
+            c: int64 <- at(s, i);
+            case c == 1 or c == 92 of {
+                true -> has_glob_from(s, i + 2, n);
+                false -> case c == 42 or c == 63 or c == 91 of {
+                    true -> true;
+                    false -> has_glob_from(s, i + 1, n)
+                }
+            }
+        }
+    }
+}
+
+// ---- matching -------------------------------------------------------------------------------
+
+fn char_len(s: string, j: int64, n: int64) -> int64 {
+    c: int64 <- at(s, j);
+    len: int64 <- case c < 192 of {
+        true -> 1;
+        false -> case c < 224 of {
+            true -> 2;
+            false -> case c < 240 of { true -> 3; false -> 4 }
+        }
+    };
+    case j + len > n of { true -> 1; false -> len }
+}
+
+fn match(p: string, s: string) -> boolean {
+    m(p, 0, length_bytes(p), s, 0, length_bytes(s))
+}
+
+fn m(p: string, i: int64, pn: int64, s: string, j: int64, sn: int64) -> boolean {
+    case i >= pn of {
+        true -> j >= sn;
+        false -> {
+            c: int64 <- at(p, i);
+            case c of {
+                42 -> case i + 1 >= pn of {
+                    true -> true;
+                    false -> star(p, i + 1, pn, s, j, sn)
+                };
+                63 -> case j < sn of {
+                    true -> m(p, i + 1, pn, s, j + char_len(s, j, sn), sn);
+                    false -> false
+                };
+                91 -> {
+                    close: int64 <- bracket_end(p, i, pn);
+                    case close < 0 of {
+                        true -> literal(p, i, i + 1, pn, s, j, sn);
+                        false -> case j < sn of {
+                            true -> case in_set(p, i + 1, close, at(s, j)) of {
+                                true -> m(p, close + 1, pn, s, j + 1, sn);
+                                false -> false
+                            };
+                            false -> false
+                        }
+                    }
+                };
+                1 -> literal(p, i + 1, i + 2, pn, s, j, sn);
+                92 -> case i + 1 < pn of {
+                    true -> literal(p, i + 1, i + 2, pn, s, j, sn);
+                    false -> literal(p, i, i + 1, pn, s, j, sn)
+                };
+                3 -> m(p, i + 1, pn, s, j, sn);
+                4 -> m(p, i + 1, pn, s, j, sn);
+                _: int64 -> literal(p, i, i + 1, pn, s, j, sn)
+            }
+        }
+    }
+}
+
+// The byte of the pattern at k must be the next of the string; the pattern goes on at next.
+fn literal(p: string, k: int64, next: int64, pn: int64, s: string, j: int64, sn: int64) -> boolean {
+    case k < pn and j < sn of {
+        false -> false;
+        true -> case at(p, k) == at(s, j) of {
+            true -> m(p, next, pn, s, j + 1, sn);
+            false -> false
+        }
+    }
+}
+
+fn star(p: string, i: int64, pn: int64, s: string, j: int64, sn: int64) -> boolean {
+    case m(p, i, pn, s, j, sn) of {
+        true -> true;
+        false -> case j < sn of {
+            true -> star(p, i, pn, s, j + 1, sn);
+            false -> false
+        }
+    }
+}
+
+// i is at a "[". The index of the "]" that closes it, or -1.
+fn bracket_end(p: string, i: int64, pn: int64) -> int64 {
+    k: int64 <- case is_at(p, i + 1, pn, 33) or is_at(p, i + 1, pn, 94) of { true -> i + 2; false -> i + 1 };
+    bracket_scan(p, case is_at(p, k, pn, 93) of { true -> k + 1; false -> k }, pn)
+}
+
+fn bracket_scan(p: string, k: int64, pn: int64) -> int64 {
+    case k >= pn of {
+        true -> 0 - 1;
+        false -> case at(p, k) of {
+            93 -> k;
+            1 -> bracket_scan(p, k + 2, pn);
+            91 -> case is_at(p, k + 1, pn, 58) of {
+                true -> {
+                    stop: int64 <- class_end(p, k + 2, pn);
+                    case stop < 0 of {
+                        true -> bracket_scan(p, k + 1, pn);
+                        false -> bracket_scan(p, stop + 2, pn)
+                    }
+                };
+                false -> bracket_scan(p, k + 1, pn)
+            };
+            _: int64 -> bracket_scan(p, k + 1, pn)
+        }
+    }
+}
+
+// The index of the ":" of the ":]" at or after k, or -1.
+fn class_end(p: string, k: int64, pn: int64) -> int64 {
+    j: int64 <- bash_text@find(p, 58, k);
+    case j < 0 of {
+        true -> 0 - 1;
+        false -> case is_at(p, j + 1, pn, 93) of {
+            true -> j;
+            false -> 0 - 1
+        }
+    }
+}
+
+fn in_set(p: string, k: int64, close: int64, ch: int64) -> boolean {
+    case at(p, k) == 33 or at(p, k) == 94 of {
+        true -> not set_has(p, k + 1, close, ch);
+        false -> set_has(p, k, close, ch)
+    }
+}
+
+fn in_class(name: string, c: int64) -> boolean {
+    upper: boolean <- c >= 65 and c <= 90;
+    lower: boolean <- c >= 97 and c <= 122;
+    digit: boolean <- c >= 48 and c <= 57;
+    case name of {
+        "alpha" -> upper or lower;
+        "digit" -> digit;
+        "alnum" -> upper or lower or digit;
+        "upper" -> upper;
+        "lower" -> lower;
+        "space" -> c == 32 or (c >= 9 and c <= 13);
+        "blank" -> c == 32 or c == 9;
+        "punct" -> (c >= 33 and c <= 47) or (c >= 58 and c <= 64) or (c >= 91 and c <= 96) or (c >= 123 and c <= 126);
+        "xdigit" -> digit or (c >= 65 and c <= 70) or (c >= 97 and c <= 102);
+        "print" -> c >= 32 and c <= 126;
+        "graph" -> c >= 33 and c <= 126;
+        "cntrl" -> c < 32 or c == 127;
+        _: string -> false
+    }
+}
+
+fn set_has(p: string, k: int64, close: int64, ch: int64) -> boolean {
+    case k >= close of {
+        true -> false;
+        false -> {
+            c: int64 <- at(p, k);
+            case c == 91 and is_at(p, k + 1, close, 58) and class_end(p, k + 2, close + 1) > 0 of {
+                true -> {
+                    stop: int64 <- class_end(p, k + 2, close + 1);
+                    case in_class(bash_text@slice(p, k + 2, stop), ch) of {
+                        true -> true;
+                        false -> set_has(p, stop + 2, close, ch)
+                    }
+                };
+                false -> {
+                    lo_at: int64 <- case c == 1 of { true -> k + 1; false -> k };
+                    lo: int64 <- at(p, lo_at);
+                    case is_at(p, lo_at + 1, close, 45) and lo_at + 2 < close of {
+                        true -> {
+                            hi_at: int64 <- case at(p, lo_at + 2) == 1 of { true -> lo_at + 3; false -> lo_at + 2 };
+                            case ch >= lo and ch <= at(p, hi_at) of {
+                                true -> true;
+                                false -> set_has(p, hi_at + 1, close, ch)
+                            }
+                        };
+                        false -> case ch == lo of {
+                            true -> true;
+                            false -> set_has(p, lo_at + 1, close, ch)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- parts of a value -----------------------------------------------------------------------
+
+// The length of the prefix of s that the pattern matches: the shortest or the longest; -1
+// when none does.
+fn prefix_len(p: string, s: string, k: int64, n: int64, longest: boolean) -> int64 {
+    case k < 0 or k > n of {
+        true -> 0 - 1;
+        false -> case match(p, bash_text@slice(s, 0, k)) of {
+            true -> k;
+            false -> prefix_len(p, s, case longest of { true -> k - 1; false -> k + 1 }, n, longest)
+        }
+    }
+}
+
+// s without the prefix that the pattern matches (${s#p}, ${s##p}).
+fn strip_prefix(p: string, s: string, longest: boolean) -> string {
+    n: int64 <- length_bytes(s);
+    k: int64 <- prefix_len(p, s, case longest of { true -> n; false -> 0 }, n, longest);
+    case k < 0 of {
+        true -> s;
+        false -> bash_text@from(s, k)
+    }
+}
+
+fn suffix_at(p: string, s: string, k: int64, n: int64, longest: boolean) -> int64 {
+    case k < 0 or k > n of {
+        true -> 0 - 1;
+        false -> case match(p, bash_text@slice(s, k, n)) of {
+            true -> k;
+            false -> suffix_at(p, s, case longest of { true -> k + 1; false -> k - 1 }, n, longest)
+        }
+    }
+}
+
+// s without the suffix that the pattern matches (${s%p}, ${s%%p}).
+fn strip_suffix(p: string, s: string, longest: boolean) -> string {
+    n: int64 <- length_bytes(s);
+    k: int64 <- suffix_at(p, s, case longest of { true -> 0; false -> n }, n, longest);
+    case k < 0 of {
+        true -> s;
+        false -> bash_text@slice(s, 0, k)
+    }
+}
+
+// The longest match of the pattern that starts at i: where it ends, or -1.
+fn match_end(p: string, s: string, i: int64, k: int64) -> int64 {
+    case k < i of {
+        true -> 0 - 1;
+        false -> case match(p, bash_text@slice(s, i, k)) of {
+            true -> k;
+            false -> match_end(p, s, i, k - 1)
+        }
+    }
+}
+
+fn replace_from(p: string, s: string, with: string, all: boolean, i: int64, n: int64, acc: string) -> string {
+    case i > n of {
+        true -> acc;
+        false -> {
+            stop: int64 <- match_end(p, s, i, n);
+            case stop < 0 or (stop == i and i == n and acc != "") of {
+                true -> case i >= n of {
+                    true -> acc;
+                    false -> replace_from(p, s, with, all, i + 1, n, concat(acc, bash_text@slice(s, i, i + 1)))
+                };
+                false -> case all and stop > i of {
+                    true -> replace_from(p, s, with, all, stop, n, concat(acc, with));
+                    false -> concat(concat(acc, with), bash_text@from(s, case stop > i of { true -> stop; false -> i }))
+                }
+            }
+        }
+    }
+}
+
+// ${s/p/with}: how is "" for the first match, "/" for every one, "#" for one at the start,
+// "%" for one at the end.
+fn replace(p: string, s: string, with: string, how: string) -> string {
+    n: int64 <- length_bytes(s);
+    case how of {
+        "#" -> {
+            k: int64 <- prefix_len(p, s, n, n, true);
+            case k < 0 of { true -> s; false -> concat(with, bash_text@from(s, k)) }
+        };
+        "%" -> {
+            k: int64 <- suffix_at(p, s, 0, n, true);
+            case k < 0 of { true -> s; false -> concat(bash_text@slice(s, 0, k), with) }
+        };
+        _: string -> case p == "" of {
+            true -> s;
+            false -> replace_from(p, s, with, how == "/", 0, n, "")
+        }
+    }
+}
+
+// ---- file names -----------------------------------------------------------------------------
+//
+// glob/2 cannot read a folder itself: it is given the folders read so far, each a packed list
+// of path, "1" when it could be read, and its packed names in order. It answers "ok" and the
+// paths that match (none: nothing matches), or "need" and the folder it has to be given next.
+
+fn split(s: string, i: int64, n: int64, acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    j: int64 <- bash_text@find(s, 47, i);
+    case j < 0 of {
+        true -> bash_text@rev(bash_text@cons(bash_text@slice(s, i, n), acc));
+        false -> split(s, j + 1, n, bash_text@cons(bash_text@slice(s, i, j), acc))
+    }
+}
+
+fn lookup(cache: List[string, mem(normal)], key: string) -> string {
+    case cache of {
+        []: List[string, mem(normal)] -> "";
+        [h: string, t: List[string, mem(normal)]] -> case starts_with(h, key) of {
+            true -> h;
+            false -> lookup(t, key)
+        }
+    }
+}
+
+fn under(dir: string, name: string) -> string {
+    case dir == "" or ends_with(dir, "/") of {
+        true -> concat(dir, name);
+        false -> concat(concat(dir, "/"), name)
+    }
+}
+
+fn dot_ok(c: string, name: string) -> boolean {
+    case starts_with(name, ".") of {
+        false -> true;
+        true -> starts_with(c, ".") or starts_with(c, "\x01.")
+    }
+}
+
+fn keep(names: List[string, mem(normal)], c: string, dir: string, acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case names of {
+        []: List[string, mem(normal)] -> acc;
+        [h: string, t: List[string, mem(normal)]] -> case dot_ok(c, h) and match(c, h) of {
+            true -> keep(t, c, dir, bash_text@cons(under(dir, h), acc));
+            false -> keep(t, c, dir, acc)
+        }
+    }
+}
+
+// The entries of every folder in dirs that match c, last first in acc; or "need".
+fn expand(dirs: List[string, mem(normal)], c: string, cache: List[string, mem(normal)], acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case dirs of {
+        []: List[string, mem(normal)] -> bash_text@cons("ok", bash_text@rev(acc));
+        [h: string, t: List[string, mem(normal)]] -> {
+            dir: string <- case h == "" of { true -> "."; false -> h };
+            e: string <- lookup(cache, bash_text@pack(bash_text@l1(dir)));
+            case e == "" of {
+                true -> bash_text@l2("need", dir);
+                false -> case c == "" of {
+                    true -> expand(t, c, cache, case bash_text@nth(bash_text@unpack(e), 1) == "1" of { true -> bash_text@cons(concat(h, "/"), acc); false -> acc });
+                    false -> expand(t, c, cache, keep(bash_text@unpack(bash_text@nth(bash_text@unpack(e), 2)), c, h, acc))
+                }
+            }
+        }
+    }
+}
+
+fn append_all(dirs: List[string, mem(normal)], name: string, acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case dirs of {
+        []: List[string, mem(normal)] -> bash_text@rev(acc);
+        [h: string, t: List[string, mem(normal)]] -> append_all(t, name, bash_text@cons(under(h, name), acc))
+    }
+}
+
+fn walk(comps: List[string, mem(normal)], dirs: List[string, mem(normal)], cache: List[string, mem(normal)], seen: boolean) -> List[string, mem(normal)] {
+    case comps of {
+        []: List[string, mem(normal)] -> bash_text@cons("ok", dirs);
+        [c: string, rest: List[string, mem(normal)]] -> {
+            plain: string <- unmark(c);
+            case c == "" and (bash_text@count(rest) > 0 or not seen) of {
+                true -> walk(rest, dirs, cache, seen);
+                false -> case (not has_glob(c)) and c != "" and ((not seen) or plain == "." or plain == "..") of {
+                    true -> walk(rest, append_all(dirs, plain, bash_text@nil()), cache, seen);
+                    false -> {
+                        found: List[string, mem(normal)] <- expand(dirs, c, cache, bash_text@nil());
+                        case bash_text@nth(found, 0) == "need" of {
+                            true -> found;
+                            false -> case bash_text@count(found) == 1 of {
+                                true -> found;
+                                false -> walk(rest, bash_text@drop(found, 1), cache, true)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn glob(pat: string, cache: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    n: int64 <- length_bytes(pat);
+    walk(split(pat, 0, n, bash_text@nil()), bash_text@l1(case starts_with(pat, "/") of { true -> "/"; false -> "" }), cache, false)
+}

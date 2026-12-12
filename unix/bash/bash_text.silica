@@ -1,0 +1,410 @@
+// bash_text: bytes, numbers and lists of strings, for every other module of unix/bash. Pure.
+//
+// Nearly everything the shell handles is a string or a list of strings. A list is also kept as
+// one string, packed: each item written <decimal length>:<bytes>. A syntax tree is a packed list
+// whose items may be packed lists themselves, and so is a frame of the machine in bash_run.
+module bash_text;
+
+export at/2;
+export slice/3;
+export from/2;
+export chr/1;
+export dec/1;
+export num/1;
+export is_num/1;
+export nil/0;
+export cons/2;
+export rev/1;
+export app/2;
+export nth/2;
+export count/1;
+export drop/2;
+export l1/1;
+export l2/2;
+export l3/3;
+export l4/4;
+export l5/5;
+export l6/6;
+export pack/1;
+export unpack/1;
+export find/3;
+export join/2;
+export is_digit/1;
+export is_name_start/1;
+export is_name_char/1;
+export name_end/2;
+export is_name/1;
+export has/2;
+export less/2;
+export repeat/2;
+export put_nth/3;
+export sq/1;
+
+fn at(s: string, i: int64) -> int64 {
+    sequence proc[transport]
+        b: int64 <- byte_at(s, i)
+    produces
+        pure b
+    end
+}
+
+fn slice(s: string, start: int64, stop: int64) -> string {
+    sequence proc[mem(normal), transport]
+        out: string <- byte_slice(s, start, stop)
+    produces
+        pure out
+    end
+}
+
+// s from start to its end.
+fn from(s: string, start: int64) -> string {
+    slice(s, start, length_bytes(s))
+}
+
+fn chr(b: int64) -> string {
+    sequence proc[mem(normal), transport]
+        xs: List[int64, mem(normal)] <- [b];
+        out: string <- bytes_of(xs)
+    produces
+        pure out
+    end
+}
+
+// ---- numbers --------------------------------------------------------------------------------
+
+fn digit_text(d: int64) -> string {
+    case d of {
+        0 -> "0"; 1 -> "1"; 2 -> "2"; 3 -> "3"; 4 -> "4";
+        5 -> "5"; 6 -> "6"; 7 -> "7"; 8 -> "8";
+        _: int64 -> "9"
+    }
+}
+
+fn dec_of(n: int64, acc: string) -> string {
+    case n < 10 of {
+        true -> concat(digit_text(n), acc);
+        false -> dec_of(n / 10, concat(digit_text(n % 10), acc))
+    }
+}
+
+fn dec(n: int64) -> string {
+    case n < 0 of {
+        true -> case n == 0 - 9223372036854775807 - 1 of {
+            true -> "-9223372036854775808";
+            false -> concat("-", dec_of(0 - n, ""))
+        };
+        false -> dec_of(n, "")
+    }
+}
+
+fn is_digit(b: int64) -> boolean {
+    b >= 48 and b <= 57
+}
+
+fn digits(s: string, i: int64, n: int64, acc: int64) -> int64 {
+    case i >= n of {
+        true -> acc;
+        false -> {
+            b: int64 <- at(s, i);
+            case is_digit(b) of {
+                true -> digits(s, i + 1, n, acc * 10 + (b - 48));
+                false -> acc
+            }
+        }
+    }
+}
+
+// The decimal number that s starts with, after an optional sign; 0 when there is none.
+fn num(s: string) -> int64 {
+    n: int64 <- length_bytes(s);
+    case n == 0 of {
+        true -> 0;
+        false -> case at(s, 0) of {
+            45 -> 0 - digits(s, 1, n, 0);
+            43 -> digits(s, 1, n, 0);
+            _: int64 -> digits(s, 0, n, 0)
+        }
+    }
+}
+
+fn all_digits(s: string, i: int64, n: int64) -> boolean {
+    case i >= n of {
+        true -> true;
+        false -> case is_digit(at(s, i)) of {
+            true -> all_digits(s, i + 1, n);
+            false -> false
+        }
+    }
+}
+
+// A decimal number, with an optional sign, and nothing else.
+fn is_num(s: string) -> boolean {
+    n: int64 <- length_bytes(s);
+    case n == 0 of {
+        true -> false;
+        false -> {
+            b: int64 <- at(s, 0);
+            case b == 45 or b == 43 of {
+                true -> n > 1 and all_digits(s, 1, n);
+                false -> all_digits(s, 0, n)
+            }
+        }
+    }
+}
+
+// ---- names ----------------------------------------------------------------------------------
+
+fn is_name_start(b: int64) -> boolean {
+    (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or b == 95
+}
+
+fn is_name_char(b: int64) -> boolean {
+    is_name_start(b) or is_digit(b)
+}
+
+fn name_scan(s: string, i: int64, n: int64) -> int64 {
+    case i >= n of {
+        true -> i;
+        false -> case is_name_char(at(s, i)) of {
+            true -> name_scan(s, i + 1, n);
+            false -> i
+        }
+    }
+}
+
+// Where the name that starts at i ends; i when no name starts there.
+fn name_end(s: string, i: int64) -> int64 {
+    n: int64 <- length_bytes(s);
+    case i < n of {
+        true -> case is_name_start(at(s, i)) of {
+            true -> name_scan(s, i + 1, n);
+            false -> i
+        };
+        false -> i
+    }
+}
+
+fn is_name(s: string) -> boolean {
+    n: int64 <- length_bytes(s);
+    n > 0 and name_end(s, 0) == n
+}
+
+// ---- strings --------------------------------------------------------------------------------
+
+// The index of byte b in s at or after i, or -1.
+fn find(s: string, b: int64, i: int64) -> int64 {
+    find_to(s, b, i, length_bytes(s))
+}
+
+fn find_to(s: string, b: int64, i: int64, n: int64) -> int64 {
+    case i >= n of {
+        true -> 0 - 1;
+        false -> case at(s, i) == b of {
+            true -> i;
+            false -> find_to(s, b, i + 1, n)
+        }
+    }
+}
+
+// Whether the byte b is in s.
+fn has(s: string, b: int64) -> boolean {
+    find(s, b, 0) >= 0
+}
+
+fn less_at(a: string, b: string, i: int64, na: int64, nb: int64) -> boolean {
+    case i >= na or i >= nb of {
+        true -> na < nb;
+        false -> {
+            x: int64 <- at(a, i);
+            y: int64 <- at(b, i);
+            case x == y of {
+                true -> less_at(a, b, i + 1, na, nb);
+                false -> x < y
+            }
+        }
+    }
+}
+
+// a sorts before b, byte by byte.
+fn less(a: string, b: string) -> boolean {
+    less_at(a, b, 0, length_bytes(a), length_bytes(b))
+}
+
+fn repeat(s: string, n: int64) -> string {
+    case n <= 0 of {
+        true -> "";
+        false -> concat(s, repeat(s, n - 1))
+    }
+}
+
+// ---- lists ----------------------------------------------------------------------------------
+
+fn nil() -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        xs: List[string, mem(normal)] <- empty[string, mem(normal)]()
+    produces
+        pure xs
+    end
+}
+
+fn cons(x: string, xs: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        more: List[string, mem(normal)] <- prepend[string, mem(normal)](x, xs)
+    produces
+        pure more
+    end
+}
+
+fn rev_onto(xs: List[string, mem(normal)], acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case xs of {
+        []: List[string, mem(normal)] -> acc;
+        [h: string, t: List[string, mem(normal)]] -> rev_onto(t, cons(h, acc))
+    }
+}
+
+fn rev(xs: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    rev_onto(xs, nil())
+}
+
+// xs and then ys.
+fn app(xs: List[string, mem(normal)], ys: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case ys of {
+        []: List[string, mem(normal)] -> xs;
+        [_h: string, _t: List[string, mem(normal)]] -> rev_onto(rev(xs), ys)
+    }
+}
+
+// The item at index i, from 0; "" when there is none.
+fn nth(xs: List[string, mem(normal)], i: int64) -> string {
+    case xs of {
+        []: List[string, mem(normal)] -> "";
+        [h: string, t: List[string, mem(normal)]] -> case i <= 0 of {
+            true -> h;
+            false -> nth(t, i - 1)
+        }
+    }
+}
+
+fn count_from(xs: List[string, mem(normal)], acc: int64) -> int64 {
+    case xs of {
+        []: List[string, mem(normal)] -> acc;
+        [_h: string, t: List[string, mem(normal)]] -> count_from(t, acc + 1)
+    }
+}
+
+fn count(xs: List[string, mem(normal)]) -> int64 {
+    count_from(xs, 0)
+}
+
+// xs without its first n items.
+fn drop(xs: List[string, mem(normal)], n: int64) -> List[string, mem(normal)] {
+    case n <= 0 of {
+        true -> xs;
+        false -> case xs of {
+            []: List[string, mem(normal)] -> xs;
+            [_h: string, t: List[string, mem(normal)]] -> drop(t, n - 1)
+        }
+    }
+}
+
+fn l1(a: string) -> List[string, mem(normal)] {
+    cons(a, nil())
+}
+
+fn l2(a: string, b: string) -> List[string, mem(normal)] {
+    cons(a, l1(b))
+}
+
+fn l3(a: string, b: string, c: string) -> List[string, mem(normal)] {
+    cons(a, l2(b, c))
+}
+
+fn l4(a: string, b: string, c: string, d: string) -> List[string, mem(normal)] {
+    cons(a, l3(b, c, d))
+}
+
+fn l5(a: string, b: string, c: string, d: string, e: string) -> List[string, mem(normal)] {
+    cons(a, l4(b, c, d, e))
+}
+
+fn l6(a: string, b: string, c: string, d: string, e: string, f: string) -> List[string, mem(normal)] {
+    cons(a, l5(b, c, d, e, f))
+}
+
+fn join_onto(xs: List[string, mem(normal)], sep: string, acc: string) -> string {
+    case xs of {
+        []: List[string, mem(normal)] -> acc;
+        [h: string, t: List[string, mem(normal)]] -> join_onto(t, sep, concat(concat(acc, sep), h))
+    }
+}
+
+fn join(xs: List[string, mem(normal)], sep: string) -> string {
+    case xs of {
+        []: List[string, mem(normal)] -> "";
+        [h: string, t: List[string, mem(normal)]] -> join_onto(t, sep, h)
+    }
+}
+
+// ---- packed lists ---------------------------------------------------------------------------
+
+fn pack_onto(xs: List[string, mem(normal)], acc: string) -> string {
+    case xs of {
+        []: List[string, mem(normal)] -> acc;
+        [h: string, t: List[string, mem(normal)]] -> pack_onto(t, concat(concat(concat(acc, dec(length_bytes(h))), ":"), h))
+    }
+}
+
+fn pack(xs: List[string, mem(normal)]) -> string {
+    pack_onto(xs, "")
+}
+
+fn unpack_from(s: string, pos: int64, n: int64, acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case pos >= n of {
+        true -> rev(acc);
+        false -> {
+            colon: int64 <- find_to(s, 58, pos, n);
+            case colon < 0 of {
+                true -> rev(acc);
+                false -> {
+                    len: int64 <- digits(s, pos, colon, 0);
+                    stop: int64 <- colon + 1 + len;
+                    case stop > n of {
+                        true -> rev(acc);
+                        false -> unpack_from(s, stop, n, cons(slice(s, colon + 1, stop), acc))
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn unpack(s: string) -> List[string, mem(normal)] {
+    unpack_from(s, 0, length_bytes(s), nil())
+}
+
+// xs with the item at index i replaced; a list that is too short is made longer with "".
+fn put_nth(xs: List[string, mem(normal)], i: int64, x: string) -> List[string, mem(normal)] {
+    case xs of {
+        []: List[string, mem(normal)] -> case i <= 0 of {
+            true -> l1(x);
+            false -> cons("", put_nth(xs, i - 1, x))
+        };
+        [h: string, t: List[string, mem(normal)]] -> case i <= 0 of {
+            true -> cons(x, t);
+            false -> cons(h, put_nth(t, i - 1, x))
+        }
+    }
+}
+
+fn sq_from(s: string, i: int64, n: int64, acc: string) -> string {
+    j: int64 <- find(s, 39, i);
+    case j < 0 of {
+        true -> concat(acc, slice(s, i, n));
+        false -> sq_from(s, j + 1, n, concat(concat(acc, slice(s, i, j)), "'\\''"))
+    }
+}
+
+// s between single quotes, for the shell to read back.
+fn sq(s: string) -> string {
+    concat(concat("'", sq_from(s, 0, length_bytes(s), "")), "'")
+}

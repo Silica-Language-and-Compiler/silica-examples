@@ -1,0 +1,452 @@
+// bash_arith: the arithmetic of $(( )), (( )) and "let". Pure.
+//
+// eval/2 is given the variables and an expression, in which every "$" has been expanded
+// already. It gives { v, n, p, e }: the variables after any assignment in it, its value, and
+// an error ("" for none). All of C's operators are here, with "**" and bash's "base#digits".
+// A variable's value is read as an expression in turn.
+module bash_arith;
+
+use bash_text;
+use bash_vars;
+
+export eval/2;
+
+fn at(s: string, i: int64) -> int64 {
+    bash_text@at(s, i)
+}
+
+fn is_at(s: string, i: int64, n: int64, b: int64) -> boolean {
+    case i < n of {
+        true -> at(s, i) == b;
+        false -> false
+    }
+}
+
+fn good(vs: List[string, mem(normal)], value: int64, p: int64) -> { v: List[string, mem(normal)], n: int64, p: int64, e: string } {
+    { v: vs, n: value, p: p, e: "" }
+}
+
+fn bad(vs: List[string, mem(normal)], message: string) -> { v: List[string, mem(normal)], n: int64, p: int64, e: string } {
+    { v: vs, n: 0, p: 0, e: message }
+}
+
+fn skip(s: string, i: int64, n: int64) -> int64 {
+    case i < n of {
+        false -> i;
+        true -> {
+            c: int64 <- at(s, i);
+            case c == 32 or c == 9 or c == 10 of {
+                true -> skip(s, i + 1, n);
+                false -> i
+            }
+        }
+    }
+}
+
+fn token_error(vs: List[string, mem(normal)], s: string, i: int64, n: int64, what: string) -> { v: List[string, mem(normal)], n: int64, p: int64, e: string } {
+    bad(vs, concat(concat(concat(concat(s, ": "), what), " (error token is \""), concat(bash_text@slice(s, i, n), "\")")))
+}
+
+// ---- operators ------------------------------------------------------------------------------
+
+fn bits(a: int64, b: int64, op: string) -> int64 {
+    x: uint64 <- to_uint64(a);
+    y: uint64 <- to_uint64(b);
+    r: uint64 <- case op of {
+        "&" -> x band y;
+        "|" -> x bor y;
+        _: string -> x bxor y
+    };
+    to_int64(r)
+}
+
+fn shift_left(a: int64, b: int64) -> int64 {
+    x: uint64 <- to_uint64(a);
+    r: uint64 <- x shl (b % 64);
+    to_int64(r)
+}
+
+fn power(a: int64, b: int64, acc: int64) -> int64 {
+    case b <= 0 of {
+        true -> acc;
+        false -> power(a, b - 1, acc * a)
+    }
+}
+
+fn truth(b: boolean) -> int64 {
+    case b of { true -> 1; false -> 0 }
+}
+
+fn apply(op: string, a: int64, b: int64) -> int64 {
+    case op of {
+        "+" -> a + b;
+        "-" -> a - b;
+        "*" -> a * b;
+        "/" -> case b == 0 of { true -> 0; false -> a / b };
+        "%" -> case b == 0 of { true -> 0; false -> a % b };
+        "**" -> power(a, b, 1);
+        "<<" -> shift_left(a, b);
+        ">>" -> a sar (b % 64);
+        "<" -> truth(a < b);
+        "<=" -> truth(a <= b);
+        ">" -> truth(a > b);
+        ">=" -> truth(a >= b);
+        "==" -> truth(a == b);
+        "!=" -> truth(a != b);
+        "&&" -> truth(a != 0 and b != 0);
+        "||" -> truth(a != 0 or b != 0);
+        _: string -> bits(a, b, op)
+    }
+}
+
+// The operator of that level at i, or "". Level 1 is the loosest, "||".
+fn op_at(s: string, i: int64, n: int64, level: int64) -> string {
+    case i >= n of {
+        true -> "";
+        false -> {
+            c: int64 <- at(s, i);
+            d: int64 <- case i + 1 < n of { true -> at(s, i + 1); false -> 0 };
+            e: int64 <- case i + 2 < n of { true -> at(s, i + 2); false -> 0 };
+            case level of {
+                1 -> case c == 124 and d == 124 of { true -> "||"; false -> "" };
+                2 -> case c == 38 and d == 38 of { true -> "&&"; false -> "" };
+                3 -> case c == 124 and d != 124 and d != 61 of { true -> "|"; false -> "" };
+                4 -> case c == 94 and d != 61 of { true -> "^"; false -> "" };
+                5 -> case c == 38 and d != 38 and d != 61 of { true -> "&"; false -> "" };
+                6 -> case d == 61 and (c == 61 or c == 33) of {
+                    true -> case c == 61 of { true -> "=="; false -> "!=" };
+                    false -> ""
+                };
+                7 -> case c == 60 and d != 60 of {
+                    true -> case d == 61 of { true -> "<="; false -> "<" };
+                    false -> case c == 62 and d != 62 of {
+                        true -> case d == 61 of { true -> ">="; false -> ">" };
+                        false -> ""
+                    }
+                };
+                8 -> case c == 60 and d == 60 and e != 61 of {
+                    true -> "<<";
+                    false -> case c == 62 and d == 62 and e != 61 of { true -> ">>"; false -> "" }
+                };
+                9 -> case (c == 43 or c == 45) and d != 61 of {
+                    true -> case c == 43 of { true -> "+"; false -> "-" };
+                    false -> ""
+                };
+                _: int64 -> case c == 42 and d != 42 and d != 61 of {
+                    true -> "*";
+                    false -> case (c == 47 or c == 37) and d != 61 of {
+                        true -> case c == 47 of { true -> "/"; false -> "%" };
+                        false -> ""
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The assignment operator at i: "=", "+=" and so on; or "".
+fn assign_op(s: string, i: int64, n: int64) -> string {
+    case i >= n of {
+        true -> "";
+        false -> {
+            c: int64 <- at(s, i);
+            case c == 61 of {
+                true -> case is_at(s, i + 1, n, 61) of { true -> ""; false -> "=" };
+                false -> case is_at(s, i + 1, n, 61) and (c == 43 or c == 45 or c == 42 or c == 47 or c == 37 or c == 38 or c == 124 or c == 94) of {
+                    true -> bash_text@slice(s, i, i + 2);
+                    false -> case is_at(s, i + 2, n, 61) and ((c == 60 and is_at(s, i + 1, n, 60)) or (c == 62 and is_at(s, i + 1, n, 62))) of {
+                        true -> bash_text@slice(s, i, i + 3);
+                        false -> ""
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- values ---------------------------------------------------------------------------------
+
+fn digit_value(c: int64) -> int64 {
+    case c >= 48 and c <= 57 of {
+        true -> c - 48;
+        false -> case c >= 97 and c <= 122 of {
+            true -> c - 87;
+            false -> case c >= 65 and c <= 90 of { true -> c - 29; false -> 99 }
+        }
+    }
+}
+
+// Digits of that base from i: the value, and in p where they end.
+fn number(vs: List[string, mem(normal)], s: string, i: int64, n: int64, base: int64, acc: int64) -> { v: List[string, mem(normal)], n: int64, p: int64, e: string } {
+    case i >= n of {
+        true -> good(vs, acc, i);
+        false -> {
+            c: int64 <- at(s, i);
+            d: int64 <- case base <= 36 and c >= 65 and c <= 90 of { true -> c - 55; false -> digit_value(c) };
+            case d < base of {
+                true -> number(vs, s, i + 1, n, base, acc * base + d);
+                false -> good(vs, acc, i)
+            }
+        }
+    }
+}
+
+fn literal(vs: List[string, mem(normal)], s: string, i: int64, n: int64) -> { v: List[string, mem(normal)], n: int64, p: int64, e: string } {
+    case at(s, i) == 48 and (is_at(s, i + 1, n, 120) or is_at(s, i + 1, n, 88)) of {
+        true -> number(vs, s, i + 2, n, 16, 0);
+        false -> case at(s, i) == 48 of {
+            true -> number(vs, s, i, n, 8, 0);
+            false -> {
+                d: { v: List[string, mem(normal)], n: int64, p: int64, e: string } <- number(vs, s, i, n, 10, 0);
+                case is_at(s, d.p, n, 35) of {
+                    true -> number(vs, s, d.p + 1, n, d.n, 0);
+                    false -> d
+                }
+            }
+        }
+    }
+}
+
+// The value of a variable: its text as an expression. depth stops a variable that names itself.
+fn value_of(vs: List[string, mem(normal)], name: string, depth: int64) -> int64 {
+    text: string <- bash_vars@get(vs, name);
+    case text == "" or depth > 16 of {
+        true -> 0;
+        false -> case bash_text@is_num(text) and not (starts_with(text, "0") and length_bytes(text) > 1) of {
+            true -> bash_text@num(text);
+            false -> comma(vs, text, 0, length_bytes(text), false, depth + 1).n
+        }
+    }
+}
+
+fn primary(vs: List[string, mem(normal)], s: string, at0: int64, n: int64, ev: boolean, depth: int64) -> { v: List[string, mem(normal)], n: int64, p: int64, e: string } {
+    i: int64 <- skip(s, at0, n);
+    case i >= n of {
+        true -> token_error(vs, s, i, n, "syntax error: operand expected");
+        false -> {
+            c: int64 <- at(s, i);
+            case c == 40 of {
+                true -> {
+                    inner: { v: List[string, mem(normal)], n: int64, p: int64, e: string } <- comma(vs, s, i + 1, n, ev, depth);
+                    case inner.e != "" of {
+                        true -> inner;
+                        false -> {
+                            close: int64 <- skip(s, inner.p, n);
+                            case is_at(s, close, n, 41) of {
+                                true -> good(inner.v, inner.n, close + 1);
+                                false -> token_error(vs, s, close, n, "syntax error: missing `)'")
+                            }
+                        }
+                    }
+                };
+                false -> case bash_text@is_digit(c) of {
+                    true -> literal(vs, s, i, n);
+                    false -> {
+                        stop: int64 <- bash_text@name_end(s, i);
+                        case stop == i of {
+                            true -> token_error(vs, s, i, n, "syntax error: operand expected");
+                            false -> {
+                                name: string <- bash_text@slice(s, i, stop);
+                                now: int64 <- value_of(vs, name, depth);
+                                after: int64 <- skip(s, stop, n);
+                                step: int64 <- case is_at(s, after, n, 43) and is_at(s, after + 1, n, 43) of {
+                                    true -> 1;
+                                    false -> case is_at(s, after, n, 45) and is_at(s, after + 1, n, 45) of { true -> 0 - 1; false -> 0 }
+                                };
+                                case step == 0 of {
+                                    true -> good(vs, now, stop);
+                                    false -> good(case ev of { true -> bash_vars@set(vs, name, bash_text@dec(now + step)); false -> vs }, now, after + 2)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn unary(vs: List[string, mem(normal)], s: string, at0: int64, n: int64, ev: boolean, depth: int64) -> { v: List[string, mem(normal)], n: int64, p: int64, e: string } {
+    i: int64 <- skip(s, at0, n);
+    c: int64 <- case i < n of { true -> at(s, i); false -> 0 };
+    case c == 33 and not is_at(s, i + 1, n, 61) of {
+        true -> {
+            r: { v: List[string, mem(normal)], n: int64, p: int64, e: string } <- unary(vs, s, i + 1, n, ev, depth);
+            case r.e != "" of { true -> r; false -> good(r.v, truth(r.n == 0), r.p) }
+        };
+        false -> case c == 126 of {
+            true -> {
+                r: { v: List[string, mem(normal)], n: int64, p: int64, e: string } <- unary(vs, s, i + 1, n, ev, depth);
+                case r.e != "" of { true -> r; false -> good(r.v, 0 - r.n - 1, r.p) }
+            };
+            false -> case (c == 43 or c == 45) and is_at(s, i + 1, n, c) of {
+                true -> {
+                    start: int64 <- skip(s, i + 2, n);
+                    stop: int64 <- bash_text@name_end(s, start);
+                    name: string <- bash_text@slice(s, start, stop);
+                    now: int64 <- value_of(vs, name, depth) + (case c == 43 of { true -> 1; false -> 0 - 1 });
+                    case stop == start of {
+                        true -> token_error(vs, s, start, n, "syntax error: operand expected");
+                        false -> good(case ev of { true -> bash_vars@set(vs, name, bash_text@dec(now)); false -> vs }, now, stop)
+                    }
+                };
+                false -> case c == 43 or c == 45 of {
+                    true -> {
+                        r: { v: List[string, mem(normal)], n: int64, p: int64, e: string } <- unary(vs, s, i + 1, n, ev, depth);
+                        case r.e != "" of { true -> r; false -> good(r.v, case c == 45 of { true -> 0 - r.n; false -> r.n }, r.p) }
+                    };
+                    false -> primary(vs, s, i, n, ev, depth)
+                }
+            }
+        }
+    }
+}
+
+fn powers(vs: List[string, mem(normal)], s: string, i: int64, n: int64, ev: boolean, depth: int64) -> { v: List[string, mem(normal)], n: int64, p: int64, e: string } {
+    l: { v: List[string, mem(normal)], n: int64, p: int64, e: string } <- unary(vs, s, i, n, ev, depth);
+    case l.e != "" of {
+        true -> l;
+        false -> {
+            j: int64 <- skip(s, l.p, n);
+            case is_at(s, j, n, 42) and is_at(s, j + 1, n, 42) of {
+                false -> l;
+                true -> {
+                    r: { v: List[string, mem(normal)], n: int64, p: int64, e: string } <- powers(l.v, s, j + 2, n, ev, depth);
+                    case r.e != "" of {
+                        true -> r;
+                        false -> case r.n < 0 of {
+                            true -> bad(vs, concat(s, ": exponent less than 0"));
+                            false -> good(r.v, power(l.n, r.n, 1), r.p)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn binary(vs: List[string, mem(normal)], s: string, i: int64, n: int64, ev: boolean, depth: int64, level: int64) -> { v: List[string, mem(normal)], n: int64, p: int64, e: string } {
+    case level > 10 of {
+        true -> powers(vs, s, i, n, ev, depth);
+        false -> {
+            l: { v: List[string, mem(normal)], n: int64, p: int64, e: string } <- binary(vs, s, i, n, ev, depth, level + 1);
+            case l.e != "" of {
+                true -> l;
+                false -> binary_more(l, s, n, ev, depth, level)
+            }
+        }
+    }
+}
+
+fn binary_more(l: { v: List[string, mem(normal)], n: int64, p: int64, e: string }, s: string, n: int64, ev: boolean, depth: int64, level: int64) -> { v: List[string, mem(normal)], n: int64, p: int64, e: string } {
+    j: int64 <- skip(s, l.p, n);
+    op: string <- op_at(s, j, n, level);
+    case op == "" of {
+        true -> l;
+        false -> {
+            go: boolean <- case op of {
+                "||" -> ev and l.n == 0;
+                "&&" -> ev and l.n != 0;
+                _: string -> ev
+            };
+            r: { v: List[string, mem(normal)], n: int64, p: int64, e: string } <- binary(l.v, s, j + length_bytes(op), n, go, depth, level + 1);
+            case r.e != "" of {
+                true -> r;
+                false -> case go and r.n == 0 and (op == "/" or op == "%") of {
+                    true -> token_error(l.v, s, j + 1, n, "division by 0");
+                    false -> binary_more(good(r.v, apply(op, l.n, r.n), r.p), s, n, ev, depth, level)
+                }
+            }
+        }
+    }
+}
+
+fn ternary(vs: List[string, mem(normal)], s: string, i: int64, n: int64, ev: boolean, depth: int64) -> { v: List[string, mem(normal)], n: int64, p: int64, e: string } {
+    c: { v: List[string, mem(normal)], n: int64, p: int64, e: string } <- binary(vs, s, i, n, ev, depth, 1);
+    case c.e != "" of {
+        true -> c;
+        false -> {
+            q: int64 <- skip(s, c.p, n);
+            case is_at(s, q, n, 63) of {
+                false -> c;
+                true -> {
+                    a: { v: List[string, mem(normal)], n: int64, p: int64, e: string } <- assign(c.v, s, q + 1, n, ev and c.n != 0, depth);
+                    case a.e != "" of {
+                        true -> a;
+                        false -> {
+                            colon: int64 <- skip(s, a.p, n);
+                            case is_at(s, colon, n, 58) of {
+                                false -> token_error(vs, s, colon, n, "`:' expected for conditional expression");
+                                true -> {
+                                    b: { v: List[string, mem(normal)], n: int64, p: int64, e: string } <- assign(a.v, s, colon + 1, n, ev and c.n == 0, depth);
+                                    case b.e != "" of {
+                                        true -> b;
+                                        false -> good(b.v, case c.n != 0 of { true -> a.n; false -> b.n }, b.p)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn assign(vs: List[string, mem(normal)], s: string, at0: int64, n: int64, ev: boolean, depth: int64) -> { v: List[string, mem(normal)], n: int64, p: int64, e: string } {
+    i: int64 <- skip(s, at0, n);
+    stop: int64 <- bash_text@name_end(s, i);
+    eq: int64 <- skip(s, stop, n);
+    op: string <- case stop > i of { true -> assign_op(s, eq, n); false -> "" };
+    case op == "" of {
+        true -> ternary(vs, s, i, n, ev, depth);
+        false -> {
+            name: string <- bash_text@slice(s, i, stop);
+            r: { v: List[string, mem(normal)], n: int64, p: int64, e: string } <- assign(vs, s, eq + length_bytes(op), n, ev, depth);
+            case r.e != "" of {
+                true -> r;
+                false -> {
+                    how: string <- bash_text@slice(op, 0, length_bytes(op) - 1);
+                    case ev and r.n == 0 and (how == "/" or how == "%") of {
+                        true -> token_error(vs, s, eq, n, "division by 0");
+                        false -> {
+                            value: int64 <- case how == "" of { true -> r.n; false -> apply(how, value_of(r.v, name, depth), r.n) };
+                            good(case ev of { true -> bash_vars@set(r.v, name, bash_text@dec(value)); false -> r.v }, value, r.p)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn comma(vs: List[string, mem(normal)], s: string, i: int64, n: int64, ev: boolean, depth: int64) -> { v: List[string, mem(normal)], n: int64, p: int64, e: string } {
+    a: { v: List[string, mem(normal)], n: int64, p: int64, e: string } <- assign(vs, s, i, n, ev, depth);
+    case a.e != "" of {
+        true -> a;
+        false -> {
+            j: int64 <- skip(s, a.p, n);
+            case is_at(s, j, n, 44) of {
+                true -> comma(a.v, s, j + 1, n, ev, depth);
+                false -> a
+            }
+        }
+    }
+}
+
+fn eval(vs: List[string, mem(normal)], text: string) -> { v: List[string, mem(normal)], n: int64, p: int64, e: string } {
+    n: int64 <- length_bytes(text);
+    case skip(text, 0, n) >= n of {
+        true -> good(vs, 0, n);
+        false -> {
+            r: { v: List[string, mem(normal)], n: int64, p: int64, e: string } <- comma(vs, text, 0, n, true, 0);
+            case r.e != "" of {
+                true -> r;
+                false -> case skip(text, r.p, n) < n of {
+                    true -> token_error(vs, text, skip(text, r.p, n), n, "syntax error in expression");
+                    false -> r
+                }
+            }
+        }
+    }
+}

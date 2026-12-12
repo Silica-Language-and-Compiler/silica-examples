@@ -1,0 +1,368 @@
+// bash_printf: the text that the builtin printf writes. Pure.
+//
+// format/1 is given printf's arguments, the format first. It gives the output, the status, and
+// a message for standard error ("" for none).
+module bash_printf;
+
+use bash_text;
+use bash_word;
+
+export format/1;
+export unescape/1;
+
+fn at(s: string, i: int64) -> int64 {
+    bash_text@at(s, i)
+}
+
+fn is_at(s: string, i: int64, n: int64, b: int64) -> boolean {
+    case i < n of {
+        true -> at(s, i) == b;
+        false -> false
+    }
+}
+
+// Backslash escapes as echo -e and %b take them: "\0NNN" is octal. The byte 0 and then "c"
+// marks where "\c" was.
+fn unescape(s: string) -> string {
+    case bash_text@has(s, 92) of {
+        false -> s;
+        true -> unescape_from(s, 0, length_bytes(s), "")
+    }
+}
+
+fn octal(s: string, i: int64, n: int64, left: int64, acc: int64) -> (int64, int64) {
+    c: int64 <- case i < n of { true -> at(s, i); false -> 0 };
+    case left > 0 and c >= 48 and c <= 55 of {
+        true -> octal(s, i + 1, n, left - 1, acc * 8 + (c - 48));
+        false -> (acc, i)
+    }
+}
+
+fn unescape_from(s: string, i: int64, n: int64, acc: string) -> string {
+    case i >= n of {
+        true -> acc;
+        false -> case at(s, i) == 92 and i + 1 < n of {
+            false -> unescape_from(s, i + 1, n, concat(acc, bash_text@slice(s, i, i + 1)));
+            true -> {
+                d: int64 <- at(s, i + 1);
+                case d == 99 of {
+                    true -> acc;
+                    false -> case d == 48 of {
+                        true -> {
+                            v: (int64, int64) <- octal(s, i + 2, n, 3, 0);
+                            (value: int64, stop: int64) <- v;
+                            unescape_from(s, stop, n, concat(acc, bash_text@chr(value % 256)))
+                        };
+                        false -> case d >= 49 and d <= 55 of {
+                            true -> {
+                                v: (int64, int64) <- octal(s, i + 1, n, 3, 0);
+                                (value: int64, stop: int64) <- v;
+                                unescape_from(s, stop, n, concat(acc, bash_text@chr(value % 256)))
+                            };
+                            false -> {
+                                stop: int64 <- case d == 120 of { true -> hex_stop(s, i + 2, n, 2); false -> i + 2 };
+                                unescape_from(s, stop, n, concat(acc, bash_word@ansi(bash_text@slice(s, i, stop))))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn hex_stop(s: string, i: int64, n: int64, left: int64) -> int64 {
+    c: int64 <- case i < n of { true -> at(s, i); false -> 0 };
+    case left > 0 and (bash_text@is_digit(c) or (c >= 97 and c <= 102) or (c >= 65 and c <= 70)) of {
+        true -> hex_stop(s, i + 1, n, left - 1);
+        false -> i
+    }
+}
+
+// ---- numbers --------------------------------------------------------------------------------
+
+fn hex_digit(d: int64, upper: boolean) -> string {
+    case d < 10 of {
+        true -> bash_text@chr(48 + d);
+        false -> bash_text@chr(case upper of { true -> 55; false -> 87 } + d)
+    }
+}
+
+fn in_base(n: int64, base: int64, upper: boolean, acc: string) -> string {
+    case n < base of {
+        true -> concat(hex_digit(n, upper), acc);
+        false -> in_base(n / base, base, upper, concat(hex_digit(n % base, upper), acc))
+    }
+}
+
+fn digit_of(c: int64) -> int64 {
+    case c >= 48 and c <= 57 of {
+        true -> c - 48;
+        false -> case c >= 97 and c <= 102 of {
+            true -> c - 87;
+            false -> case c >= 65 and c <= 70 of { true -> c - 55; false -> 99 }
+        }
+    }
+}
+
+fn parse_base(s: string, i: int64, n: int64, base: int64, acc: int64) -> (int64, boolean) {
+    case i >= n of {
+        true -> (acc, true);
+        false -> {
+            d: int64 <- digit_of(at(s, i));
+            case d < base of {
+                true -> parse_base(s, i + 1, n, base, acc * base + d);
+                false -> (acc, false)
+            }
+        }
+    }
+}
+
+// The number an argument stands for, and whether all of it was one.
+fn number(s: string) -> (int64, boolean) {
+    n: int64 <- length_bytes(s);
+    case n == 0 of {
+        true -> (0, true);
+        false -> case at(s, 0) == 39 or at(s, 0) == 34 of {
+            true -> (case n > 1 of { true -> at(s, 1); false -> 0 }, true);
+            false -> case at(s, 0) == 45 of {
+                true -> {
+                    v: (int64, boolean) <- number(bash_text@from(s, 1));
+                    (value: int64, ok: boolean) <- v;
+                    (0 - value, ok and n > 1)
+                };
+                false -> case at(s, 0) == 43 of {
+                    true -> number(bash_text@from(s, 1));
+                    false -> case n > 2 and at(s, 0) == 48 and (at(s, 1) == 120 or at(s, 1) == 88) of {
+                        true -> parse_base(s, 2, n, 16, 0);
+                        false -> case n > 1 and at(s, 0) == 48 of {
+                            true -> parse_base(s, 1, n, 8, 0);
+                            false -> parse_base(s, 0, n, 10, 0)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn power10(k: int64) -> int64 {
+    case k <= 0 of {
+        true -> 1;
+        false -> 10 * power10(k - 1)
+    }
+}
+
+// The digits of s after its point, as a number of exactly k digits, rounded.
+fn fraction(s: string, i: int64, n: int64, k: int64, acc: int64) -> int64 {
+    case k == 0 of {
+        true -> case i < n and bash_text@is_digit(at(s, i)) and at(s, i) >= 53 of { true -> acc + 1; false -> acc };
+        false -> case i < n and bash_text@is_digit(at(s, i)) of {
+            true -> fraction(s, i + 1, n, k - 1, acc * 10 + (at(s, i) - 48));
+            false -> fraction(s, i, n, k - 1, acc * 10)
+        }
+    }
+}
+
+// A decimal number with prec digits after the point.
+fn fixed(s: string, prec: int64) -> string {
+    neg: boolean <- starts_with(s, "-");
+    t: string <- case neg or starts_with(s, "+") of { true -> bash_text@from(s, 1); false -> s };
+    n: int64 <- length_bytes(t);
+    dot: int64 <- bash_text@find(t, 46, 0);
+    whole: int64 <- bash_text@num(case dot < 0 of { true -> t; false -> bash_text@slice(t, 0, dot) });
+    frac: int64 <- case dot < 0 of { true -> 0; false -> fraction(t, dot + 1, n, prec, 0) };
+    carry: boolean <- frac >= power10(prec);
+    w: string <- bash_text@dec(case carry of { true -> whole + 1; false -> whole });
+    f: string <- bash_text@dec(case carry of { true -> frac - power10(prec); false -> frac });
+    concat(concat(case neg of { true -> "-"; false -> "" }, w), case prec == 0 of {
+        true -> "";
+        false -> concat(concat(".", bash_text@repeat("0", prec - length_bytes(f))), f)
+    })
+}
+
+// ---- one directive --------------------------------------------------------------------------
+
+fn pad(text: string, width: int64, left: boolean, zero: boolean) -> string {
+    gap: int64 <- width - length_chars(text);
+    case gap <= 0 of {
+        true -> text;
+        false -> case left of {
+            true -> concat(text, bash_text@repeat(" ", gap));
+            false -> case zero of {
+                true -> case starts_with(text, "-") or starts_with(text, "+") of {
+                    true -> concat(concat(bash_text@slice(text, 0, 1), bash_text@repeat("0", gap)), bash_text@from(text, 1));
+                    false -> concat(bash_text@repeat("0", gap), text)
+                };
+                false -> concat(bash_text@repeat(" ", gap), text)
+            }
+        }
+    }
+}
+
+// The text for one conversion: conv is its letter, flags the characters between % and the
+// width, prec -1 when there is none.
+fn convert(conv: int64, flags: string, width: int64, prec: int64, arg: string) -> string {
+    left: boolean <- bash_text@has(flags, 45);
+    v: (int64, boolean) <- number(arg);
+    (value: int64, _ok: boolean) <- v;
+    sign: string <- case value >= 0 and bash_text@has(flags, 43) of { true -> "+"; false -> case value >= 0 and bash_text@has(flags, 32) of { true -> " "; false -> "" } };
+    magnitude: int64 <- case value < 0 of { true -> 0 - value; false -> value };
+    digits: string <- case conv of {
+        120 -> concat(case bash_text@has(flags, 35) and value != 0 of { true -> "0x"; false -> "" }, in_base(magnitude, 16, false, ""));
+        88 -> concat(case bash_text@has(flags, 35) and value != 0 of { true -> "0X"; false -> "" }, in_base(magnitude, 16, true, ""));
+        111 -> concat(case bash_text@has(flags, 35) of { true -> "0"; false -> "" }, in_base(magnitude, 8, false, ""));
+        _: int64 -> bash_text@dec(magnitude)
+    };
+    precise: string <- case prec > length_bytes(digits) of { true -> concat(bash_text@repeat("0", prec - length_bytes(digits)), digits); false -> digits };
+    case conv of {
+        115 -> pad(case prec >= 0 and prec < length_bytes(arg) of { true -> bash_text@slice(arg, 0, prec); false -> arg }, width, left, false);
+        98 -> {
+            text: string <- unescape(arg);
+            pad(case prec >= 0 and prec < length_bytes(text) of { true -> bash_text@slice(text, 0, prec); false -> text }, width, left, false)
+        };
+        99 -> pad(bash_text@slice(arg, 0, case length_bytes(arg) > 0 of { true -> 1; false -> 0 }), width, left, false);
+        102 -> pad(concat(case starts_with(arg, "-") of { true -> ""; false -> sign }, fixed(case arg == "" of { true -> "0"; false -> arg }, case prec < 0 of { true -> 6; false -> prec })), width, left, bash_text@has(flags, 48));
+        _: int64 -> pad(concat(case value < 0 of { true -> "-"; false -> sign }, precise), width, left, bash_text@has(flags, 48) and prec < 0)
+    }
+}
+
+fn is_flag(c: int64) -> boolean {
+    c == 45 or c == 43 or c == 32 or c == 35 or c == 48
+}
+
+fn flags_end(f: string, i: int64, n: int64) -> int64 {
+    case i < n of {
+        true -> case is_flag(at(f, i)) of {
+            true -> flags_end(f, i + 1, n);
+            false -> i
+        };
+        false -> i
+    }
+}
+
+fn digits_end(f: string, i: int64, n: int64) -> int64 {
+    case i < n of {
+        true -> case bash_text@is_digit(at(f, i)) of {
+            true -> digits_end(f, i + 1, n);
+            false -> i
+        };
+        false -> i
+    }
+}
+
+// ---- the format -----------------------------------------------------------------------------
+//
+// The state while one pass over the format runs: out is the output so far, args what is left
+// of the arguments, used whether the pass took any, bad a message.
+
+fn pass(f: string, i: int64, n: int64, st: { out: string, args: List[string, mem(normal)], used: boolean, bad: string, stop: boolean }) -> { out: string, args: List[string, mem(normal)], used: boolean, bad: string, stop: boolean } {
+    case i >= n of {
+        true -> st;
+        false -> {
+            c: int64 <- at(f, i);
+            case c == 37 of {
+                true -> directive(f, i + 1, n, st);
+                false -> case c == 92 of {
+                    true -> {
+                        stop: int64 <- escape_end(f, i, n);
+                        case is_at(f, i + 1, n, 99) of {
+                            true -> { out: st.out, args: st.args, used: st.used, bad: st.bad, stop: true };
+                            false -> pass(f, stop, n, { out: concat(st.out, escape_text(bash_text@slice(f, i, stop))), args: st.args, used: st.used, bad: st.bad, stop: false })
+                        }
+                    };
+                    false -> {
+                        stop: int64 <- plain_end(f, i + 1, n);
+                        pass(f, stop, n, { out: concat(st.out, bash_text@slice(f, i, stop)), args: st.args, used: st.used, bad: st.bad, stop: false })
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn plain_end(f: string, i: int64, n: int64) -> int64 {
+    case i >= n of {
+        true -> i;
+        false -> case at(f, i) == 37 or at(f, i) == 92 of {
+            true -> i;
+            false -> plain_end(f, i + 1, n)
+        }
+    }
+}
+
+// In a format, "\NNN" is octal without the 0 that %b wants.
+fn escape_end(f: string, i: int64, n: int64) -> int64 {
+    d: int64 <- case i + 1 < n of { true -> at(f, i + 1); false -> 0 };
+    case d >= 48 and d <= 55 of {
+        true -> {
+            v: (int64, int64) <- octal(f, i + 1, n, 3, 0);
+            (_value: int64, stop: int64) <- v;
+            stop
+        };
+        false -> case d == 120 of {
+            true -> hex_stop(f, i + 2, n, 2);
+            false -> case i + 1 < n of { true -> i + 2; false -> i + 1 }
+        }
+    }
+}
+
+fn escape_text(e: string) -> string {
+    case length_bytes(e) < 2 of {
+        true -> e;
+        false -> bash_word@ansi(e)
+    }
+}
+
+fn first(args: List[string, mem(normal)]) -> string {
+    bash_text@nth(args, 0)
+}
+
+fn directive(f: string, i: int64, n: int64, st: { out: string, args: List[string, mem(normal)], used: boolean, bad: string, stop: boolean }) -> { out: string, args: List[string, mem(normal)], used: boolean, bad: string, stop: boolean } {
+    fe: int64 <- flags_end(f, i, n);
+    star: boolean <- is_at(f, fe, n, 42);
+    we: int64 <- case star of { true -> fe + 1; false -> digits_end(f, fe, n) };
+    args1: List[string, mem(normal)] <- case star of { true -> bash_text@drop(st.args, 1); false -> st.args };
+    width0: int64 <- case star of { true -> bash_text@num(first(st.args)); false -> bash_text@num(bash_text@slice(f, fe, we)) };
+    dot: boolean <- is_at(f, we, n, 46);
+    pstar: boolean <- dot and is_at(f, we + 1, n, 42);
+    pe: int64 <- case dot of { true -> case pstar of { true -> we + 2; false -> digits_end(f, we + 1, n) }; false -> we };
+    args2: List[string, mem(normal)] <- case pstar of { true -> bash_text@drop(args1, 1); false -> args1 };
+    prec: int64 <- case dot of { true -> case pstar of { true -> bash_text@num(first(args1)); false -> bash_text@num(bash_text@slice(f, we + 1, pe)) }; false -> 0 - 1 };
+    flags: string <- concat(bash_text@slice(f, i, fe), case width0 < 0 of { true -> "-"; false -> "" });
+    width: int64 <- case width0 < 0 of { true -> 0 - width0; false -> width0 };
+    conv: int64 <- case pe < n of { true -> at(f, pe); false -> 0 };
+    arg: string <- first(args2);
+    v: (int64, boolean) <- number(arg);
+    (_value: int64, numeric: boolean) <- v;
+    case conv of {
+        37 -> pass(f, pe + 1, n, { out: concat(st.out, "%"), args: st.args, used: st.used, bad: st.bad, stop: false });
+        0 -> { out: st.out, args: st.args, used: st.used, bad: "`%': missing format character", stop: true };
+        _: int64 -> case bash_text@has("diouxXcsbfeEgGq", conv) of {
+            false -> { out: st.out, args: st.args, used: st.used, bad: concat(concat("`", bash_text@chr(conv)), "': invalid format character"), stop: true };
+            true -> {
+                kind: int64 <- case conv == 105 or conv == 117 of { true -> 100; false -> case conv == 101 or conv == 69 or conv == 103 or conv == 71 of { true -> 102; false -> case conv == 113 of { true -> 115; false -> conv } } };
+                wrong: boolean <- (kind == 100 or kind == 120 or kind == 88 or kind == 111) and not numeric;
+                text: string <- convert(kind, flags, width, prec, arg);
+                case kind == 98 and contains(arg, "\\c") of {
+                    true -> { out: concat(st.out, text), args: bash_text@drop(args2, 1), used: true, bad: st.bad, stop: true };
+                    false -> pass(f, pe + 1, n, { out: concat(st.out, text), args: bash_text@drop(args2, 1), used: true, bad: case wrong of { true -> concat(arg, ": invalid number"); false -> st.bad }, stop: false })
+                }
+            }
+        }
+    }
+}
+
+fn passes(f: string, n: int64, st: { out: string, args: List[string, mem(normal)], used: boolean, bad: string, stop: boolean }) -> { out: string, args: List[string, mem(normal)], used: boolean, bad: string, stop: boolean } {
+    after: { out: string, args: List[string, mem(normal)], used: boolean, bad: string, stop: boolean } <- pass(f, 0, n, { out: st.out, args: st.args, used: false, bad: st.bad, stop: false });
+    case after.stop or (not after.used) or bash_text@count(after.args) == 0 of {
+        true -> after;
+        false -> passes(f, n, after)
+    }
+}
+
+fn format(args: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    f: string <- bash_text@nth(args, 0);
+    r: { out: string, args: List[string, mem(normal)], used: boolean, bad: string, stop: boolean } <- passes(f, length_bytes(f), { out: "", args: bash_text@drop(args, 1), used: false, bad: "", stop: false });
+    bash_text@l3(r.out, case r.bad == "" of { true -> "0"; false -> "1" }, r.bad)
+}
