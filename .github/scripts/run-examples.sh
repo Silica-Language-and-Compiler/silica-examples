@@ -6,7 +6,12 @@
 #
 # An example is a folder with a .silica file directly in it: a top-level folder, or a folder
 # one level down in a top-level folder that groups examples (unix/ls), so a new example is
-# picked up without changing this script or the workflow. For each example:
+# picked up without changing this script or the workflow.
+#
+# An example that cannot run everywhere has a file named platforms, with the platforms it runs on
+# (as `silica version` names them), one to a line; # starts a comment. Elsewhere it is skipped.
+#
+# For each example:
 #
 #   0. If the folder has a ci-setup.sh, it runs first, with bash from the repository root, and
 #      must exit 0. Add one when the build needs something first. Extensions need none:
@@ -78,6 +83,27 @@ else
   done
 fi
 [ ${#examples[@]} -gt 0 ] || { echo "error: no examples found in $root" >&2; exit 1; }
+
+platform="$(silica version 2>/dev/null | awk '/^platform:/ {print $2}')"
+
+# Whether the example runs on this platform: yes, unless its platforms file leaves it out.
+runs_here() {
+  [ -f "$1/platforms" ] || return 0
+  sed 's/#.*//; s/[[:space:]]//g' "$1/platforms" | grep -qxF -- "$platform"
+}
+
+summary_rows=""
+wanted=("${examples[@]}")
+examples=()
+for example in "${wanted[@]}"; do
+  if runs_here "$example"; then
+    examples+=("$example")
+  else
+    echo "SKIP  $example does not run on $platform"
+    summary_rows="$summary_rows| \`$example\` | ⏭️ not for this platform | |"$'\n'
+  fi
+done
+[ ${#examples[@]} -gt 0 ] || { echo "Nothing to run on $platform."; exit 0; }
 
 # run_limited <seconds> <log> <command...>
 # Runs the command in its own process group with its output appended to <log>. When the command
@@ -158,7 +184,6 @@ done
 wait "${workers[@]}"
 echo
 
-summary_rows=""
 failures=()
 
 for example in "${examples[@]}"; do

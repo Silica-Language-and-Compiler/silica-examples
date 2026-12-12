@@ -1,0 +1,199 @@
+// Linear regression on the GPU: learns four weights from a million rows by gradient descent.
+//
+//   $ silica run gpu/linear-regression
+//
+// The rows, the weights and everything in between stay on the GPU. What comes back is the loss
+// after every few steps, 4 bytes, and the weights at the end, 16. See README.md.
+module dangerous_linear_regression;
+
+use gpu;
+use dangerous_gpu;
+use training;
+
+fn say(s: string) -> atom {
+    sequence proc[device_io]
+        o: atom <- println(s)
+    produces
+        pure o
+    end
+}
+
+fn say_number(label: string, v: float32) -> atom {
+    sequence proc[device_io]
+        _: atom <- print(label);
+        _: atom <- print_float32(v);
+        o: atom <- println("")
+    produces
+        pure o
+    end
+}
+
+fn finish(code: int64) -> boolean {
+    sequence proc[concurrency]
+        r: boolean <- cast_exit(code)
+    produces
+        pure r
+    end
+}
+
+fn give_up(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }) -> boolean {
+    _: atom <- say(concat(concat(atom_name(r.op), " failed: "), r.error_text));
+    finish(1)
+}
+
+// ---- the steps ------------------------------------------------------------------------------
+
+// Asks for the buffers, all with the id 1, and then for the library. The worker answers in order.
+fn ask_buffers(me: actor_ref, sizes: List[int64, mem(normal)]) -> boolean {
+    case sizes of {
+        []: List[int64, mem(normal)] -> gpu@compile(me, 2, training@source(), :safe);
+        [n: int64, t: List[int64, mem(normal)]] -> {
+            _: boolean <- gpu@new_buffer(me, 1, n * 4);
+            ask_buffers(me, t)
+        }
+    }
+}
+
+fn tell_device(info: string) -> boolean {
+    _: atom <- say(concat("device: ", gpu@device_of(info).name));
+    _: atom <- say(concat("rows:   ", gpu@decimal(training@rows())));
+    true
+}
+
+fn tell_loss(steps: int64, data: string) -> atom {
+    _: atom <- say(concat("steps:  ", gpu@decimal(steps)));
+    say_number("  loss: ", gpu@f32_at(data, 0) / 1000000.0)
+}
+
+fn train_more(me: actor_ref, s: { handles: List[int64, mem(normal)], steps: int64, gpu_time: int64 }) -> boolean {
+    case s.steps == 40 of {
+        true -> gpu@read(me, 7, training@weights(s.handles), 0, 16);
+        false -> gpu@run(me, 5, training@steps(5, s.handles))
+    }
+}
+
+fn tell_weights(data: string, gpu_time: int64) -> boolean {
+    _1: atom <- say_number("weight a:  ", gpu@f32_at(data, 0));
+    _2: atom <- say_number("weight b:  ", gpu@f32_at(data, 1));
+    _3: atom <- say_number("weight c:  ", gpu@f32_at(data, 2));
+    _4: atom <- say_number("intercept: ", gpu@f32_at(data, 3));
+    _5: atom <- say(concat(concat("GPU time:  ", gpu@decimal(gpu_time / 1000000)), " ms"));
+    finish(0)
+}
+
+// Each reply asks for what comes next.
+fn go_on(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }, me: actor_ref, s: { handles: List[int64, mem(normal)], steps: int64, gpu_time: int64 }) -> boolean {
+    case r.id of {
+        0 -> tell_device(r.info);
+        1 -> true;
+        2 -> gpu@kernel(me, 3, r.value, "make_data");
+        3 -> gpu@run(me, 4, training@prepare(r.value, s.handles));
+        4 -> train_more(me, s);
+        5 -> gpu@read(me, 6, training@loss(s.handles), 0, 4);
+        6 -> {
+            _: atom <- tell_loss(s.steps, r.data);
+            train_more(me, s)
+        };
+        _: int64 -> tell_weights(r.data, s.gpu_time)
+    }
+}
+
+// ---- the trainer ----------------------------------------------------------------------------
+
+fn added(hs: List[int64, mem(normal)], h: int64) -> List[int64, mem(normal)] {
+    sequence proc[mem(normal)]
+        none: List[int64, mem(normal)] <- empty[int64, mem(normal)]();
+        last: List[int64, mem(normal)] <- prepend[int64, mem(normal)](h, none)
+    produces
+        pure put_before(hs, last)
+    end
+}
+
+fn put_before(hs: List[int64, mem(normal)], last: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
+    case hs of {
+        []: List[int64, mem(normal)] -> last;
+        [h: int64, t: List[int64, mem(normal)]] -> {
+            sequence proc[mem(normal)]
+                rest: List[int64, mem(normal)] <- put_before(t, last);
+                all: List[int64, mem(normal)] <- prepend[int64, mem(normal)](h, rest)
+            produces
+                pure all
+            end
+        }
+    }
+}
+
+// What is kept of a reply: a buffer's handle, or the time a run took.
+fn kept(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }, s: { handles: List[int64, mem(normal)], steps: int64, gpu_time: int64 }) -> { handles: List[int64, mem(normal)], steps: int64, gpu_time: int64 } {
+    case r.id of {
+        1 -> { handles: added(s.handles, r.value), steps: s.steps, gpu_time: s.gpu_time };
+        4 -> { handles: s.handles, steps: s.steps, gpu_time: s.gpu_time + r.value };
+        5 -> { handles: s.handles, steps: s.steps + 5, gpu_time: s.gpu_time + r.value };
+        _: int64 -> s
+    }
+}
+
+fn on_reply(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }, me: actor_ref, s: { handles: List[int64, mem(normal)], steps: int64, gpu_time: int64 }) -> { handles: List[int64, mem(normal)], steps: int64, gpu_time: int64 } {
+    s2: { handles: List[int64, mem(normal)], steps: int64, gpu_time: int64 } <- kept(r, s);
+    _: boolean <- case r.ok of {
+        true -> go_on(r, me, s2);
+        false -> give_up(r)
+    };
+    s2
+}
+
+fn trainer(msg: (:gpu_reply, string), s: { handles: List[int64, mem(normal)], steps: int64, gpu_time: int64 }) -> (:no_reply, { handles: List[int64, mem(normal)], steps: int64, gpu_time: int64 }) {
+    case msg of {
+        (:gpu_reply, raw: string) -> {
+            sequence proc[transport, concurrency]
+                me: actor_ref <- self();
+                rc: (:ok, string) | (:rejected, atom) <- recreate(raw, { max_bytes: 65536 });
+                s2: { handles: List[int64, mem(normal)], steps: int64, gpu_time: int64 } <- case rc of {
+                    (:ok, text: string) -> on_reply(gpu@decode(text), me, s);
+                    (:rejected, _why: atom) -> {
+                        _: boolean <- finish(1);
+                        s
+                    }
+                }
+            produces
+                pure (:no_reply, s2)
+            end
+        }
+    }
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[device_io, concurrency]
+        _: atom <- println_stderr(report);
+        _: boolean <- cast_exit(1)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn no_handles() -> List[int64, mem(normal)] {
+    sequence proc[mem(normal)]
+        none: List[int64, mem(normal)] <- empty[int64, mem(normal)]()
+    produces
+        pure none
+    end
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        rep: actor_ref <- spawn(0, reporter, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _: atom <- register_failure_reporter(rep);
+        _w: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_gpu@worker, :dangerous_gpu_worker, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        s: { handles: List[int64, mem(normal)], steps: int64, gpu_time: int64 } <- { handles: no_handles(), steps: 0, gpu_time: 0 };
+        me: actor_ref <- spawn(s, trainer, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _: boolean <- gpu@device_info(me, 0);
+        _: boolean <- ask_buffers(me, training@sizes());
+        code: int64 <- wait_for_exit()
+    produces
+        pure code
+    end
+}

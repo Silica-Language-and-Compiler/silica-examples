@@ -1,0 +1,101 @@
+// training: what the GPU is told to do, as commands for gpu@run. It is pure: it only writes the
+// commands down, and dangerous_linear_regression sends them.
+//
+// The data is a matrix x of rows() rows and columns() columns, and a y for each row. The model is
+// y = x times w, and training looks for the w with the smallest mean squared error.
+module training;
+
+use gpu;
+
+export rows/0;
+export columns/0;
+export source/0;
+export sizes/0;
+export handle/2;
+export weights/1;
+export loss/1;
+export prepare/2;
+export steps/2;
+
+fn rows() -> int64 {
+    1000000
+}
+
+// Three features, and a column of ones whose weight is the intercept.
+fn columns() -> int64 {
+    4
+}
+
+// The kernel that makes the data, one thread for each row: features between -1 and 1, and
+// y = 2.5 a - 1.25 b + 0.75 c + 4, give or take up to a half.
+fn source() -> string {
+    "#include <metal_stdlib>\nusing namespace metal;\nstatic float dice(uint n) {\n  n ^= n >> 16; n *= 0x85ebca6bu; n ^= n >> 13; n *= 0xc2b2ae35u; n ^= n >> 16;\n  return float(n >> 8) / 8388608.0f - 1.0f;\n}\nkernel void make_data(device packed_float4 *x [[buffer(0)]], device float *y [[buffer(1)]], uint row [[thread_position_in_grid]]) {\n  float4 r = float4(dice(row * 4 + 1), dice(row * 4 + 2), dice(row * 4 + 3), 1);\n  x[row] = r;\n  y[row] = dot(r, float4(2.5, -1.25, 0.75, 4)) + 0.5f * dice(row * 4 + 4);\n}\n"
+}
+
+// ---- the buffers ----------------------------------------------------------------------------
+
+// How many float32 each buffer holds, in the order the functions below number them.
+fn sizes() -> List[int64, mem(normal)] {
+    sequence proc[mem(normal)]
+        n: int64 <- rows();
+        d: int64 <- columns();
+        all: List[int64, mem(normal)] <- [n * d, n * d, n, d, n, n, d, 1]
+    produces
+        pure all
+    end
+}
+
+// Number i of the handles; 0, which is no handle, when there are not so many.
+fn handle(hs: List[int64, mem(normal)], i: int64) -> int64 {
+    case hs of {
+        []: List[int64, mem(normal)] -> 0;
+        [h: int64, t: List[int64, mem(normal)]] -> case i == 0 of {
+            true -> h;
+            false -> handle(t, i - 1)
+        }
+    }
+}
+
+fn x(hs: List[int64, mem(normal)]) -> int64 { handle(hs, 0) }
+fn x_turned(hs: List[int64, mem(normal)]) -> int64 { handle(hs, 1) }
+fn y(hs: List[int64, mem(normal)]) -> int64 { handle(hs, 2) }
+fn weights(hs: List[int64, mem(normal)]) -> int64 { handle(hs, 3) }
+fn guesses(hs: List[int64, mem(normal)]) -> int64 { handle(hs, 4) }
+fn misses(hs: List[int64, mem(normal)]) -> int64 { handle(hs, 5) }
+fn gradient(hs: List[int64, mem(normal)]) -> int64 { handle(hs, 6) }
+fn loss(hs: List[int64, mem(normal)]) -> int64 { handle(hs, 7) }
+
+// ---- the commands ---------------------------------------------------------------------------
+
+// Makes the data, turns x on its side for the gradient, and starts from weights of 0.
+fn prepare(make_data: int64, hs: List[int64, mem(normal)]) -> string {
+    made: string <- gpu@dispatch(make_data, rows(), concat(gpu@bind_buffer(0, x(hs), 0), gpu@bind_buffer(1, y(hs), 0)));
+    turned: string <- gpu@transpose(rows(), columns(), x(hs), x_turned(hs));
+    concat(concat(made, turned), gpu@fill_f32(weights(hs), 0, columns(), 0.0))
+}
+
+// misses = x times w - y
+fn measure(hs: List[int64, mem(normal)]) -> string {
+    concat(gpu@matmul(rows(), columns(), 1, x(hs), weights(hs), guesses(hs)), gpu@zip(:sub, rows(), guesses(hs), y(hs), misses(hs)))
+}
+
+// One step down the slope of the mean squared error, which is 2 / rows times (x turned) times
+// misses. The learning rate is 0.5, so the two make 1 / rows.
+fn one_step(hs: List[int64, mem(normal)]) -> string {
+    sloped: string <- gpu@matmul(columns(), rows(), 1, x_turned(hs), misses(hs), gradient(hs));
+    moved: string <- gpu@axpy(columns(), 0.0 - 0.000001, gradient(hs), weights(hs), weights(hs));
+    concat(concat(measure(hs), sloped), moved)
+}
+
+fn repeated(n: int64, command: string, acc: string) -> string {
+    case n == 0 of {
+        true -> acc;
+        false -> repeated(n - 1, command, concat(acc, command))
+    }
+}
+
+// n steps, and then the sum of the squared misses in loss: all of it one run.
+fn steps(n: int64, hs: List[int64, mem(normal)]) -> string {
+    trained: string <- repeated(n, one_step(hs), "");
+    concat(concat(trained, measure(hs)), gpu@dot(rows(), misses(hs), misses(hs), loss(hs)))
+}

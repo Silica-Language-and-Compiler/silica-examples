@@ -1,0 +1,3 @@
+# The platforms this example runs on; .github/scripts/run-examples.sh skips it on others.
+# extension-gpu is made on Metal, which only macOS has.
+macos-applesilicon

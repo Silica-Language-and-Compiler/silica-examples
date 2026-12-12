@@ -18,6 +18,9 @@ Small, runnable programs written in [Silica](https://github.com/Silica-Language-
 | [`route-planner`](route-planner/) | Dijkstra shortest paths and Prim's minimum spanning tree over a European road network, using the standard library's weighted graph and Brodal–Okasaki priority queue |
 | [`sensor-telemetry`](sensor-telemetry/) | Timer-driven sensor actors send `wire_etf`-encoded readings over the `(:udp)` carrier to a collector that prints a live min/max/mean dashboard |
 | [`parallel-wordcount`](parallel-wordcount/) | Map-reduce word count: one mapper actor pinned to each CPU core, merged by a reducer into totals and a top-10 list |
+| [`gpu/housing-prices`](gpu/housing-prices/) | A neural network that learns California house prices from a Kaggle dataset on a Mac's GPU: a CSV parser, a held-out test set, and backpropagation with Adam from matrix products and Metal kernels. macOS only |
+| [`gpu/linear-regression`](gpu/linear-regression/) | Gradient descent over a million rows on a Mac's GPU, through the `gpu` extension: a Metal kernel that makes the data, and matrix products joined into runs, with only the loss and the weights read back. macOS only |
+| [`gpu/mnist`](gpu/mnist/) | Handwritten digit recognition on a Mac's GPU: a neural network with softmax, trained in mini-batches on images that go from file to GPU without passing through Silica, and that draws the digits it reads. Downloads its images first. macOS only |
 | [`unix/bash`](unix/bash/) | A shell rewritten from scratch: pipelines, `if`/`while`/`for`/`case`, functions, here documents, `$( )`, `$(( ))`, `${x%.*}` and globs, as a machine with an explicit stack in one actor. It runs the other `unix` commands: `ls` is `unix/ls`, and `cd` asks `unix/cd` |
 | [`unix/cat`](unix/cat/) | `cat` rewritten from scratch with every GNU option: binary-safe, streaming in 64 KiB chunks, with the `-n`, `-b`, `-s`, `-E`, `-T` and `-v` formatting in Silica |
 | [`unix/cd`](unix/cd/) | `cd` rewritten from scratch: `-L`, `-P`, `-`, `CDPATH` and logical `..`, with a small bash and zsh function that moves the shell to the folder the Silica program finds |
@@ -109,6 +112,13 @@ $ python3 ml-linear-regression/csv_to_sildat.py
 $ silica run ml-linear-regression
 ```
 
+`gpu/mnist` learns from images that are not in this repository, so download them first:
+
+```console
+$ gpu/mnist/get_data.sh
+$ silica run gpu/mnist
+```
+
 `read-log-file` reads a text log through the same kind of backing. `silica sildat` packs the log; `--capacity` is the size in the program's `(:backing)` link:
 
 ```console
@@ -134,6 +144,8 @@ Each pull request builds, runs and checks every example on macOS (Apple Silicon)
 2. `silica run <folder>` exits with status 0 or 2 (`:ok`) within 3 minutes.
 
 If the example uses an extension, run `silica install <name>` in its folder and commit the `silica.bom` that this creates: every build installs what it lists. `ext/` folders are not committed. See [`unix/ls/silica.bom`](unix/ls/silica.bom). To try a local build of an extension, `silica install` its zip in the example's folder, and `git checkout` the `silica.bom` when you are done.
+
+If the example does not run on every platform, name those it does in a file called `platforms`, as [`gpu/linear-regression/platforms`](gpu/linear-regression/platforms) does. It is skipped on the others.
 
 If the build needs anything else first, add a `ci-setup.sh`. It runs before step 1, with `bash` from the repository root, and it must exit 0.
 

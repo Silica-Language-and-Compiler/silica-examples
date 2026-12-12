@@ -1,0 +1,227 @@
+// network: the neural network, as commands for gpu@run. It is pure: it only writes the commands
+// down, and dangerous_mnist sends them.
+//
+// For the n digits of a batch in a matrix x (n rows, inputs() columns: 784 pixels, and a 1 that lets
+// every hidden unit have a bias):
+//
+//     hidden = relu(x times w1)         n rows, width() columns
+//     scores = hidden times w2          n rows, 10 columns: how much the digit looks like each
+module network;
+
+use gpu;
+
+export source/0;
+export kernels/0;
+export sizes/0;
+export batches/0;
+export prepare/1;
+export learn/3;
+export test/1;
+export right/1;
+export shown/1;
+
+fn inputs() -> int64 { 785 }
+fn width() -> int64 { 128 }
+fn digits() -> int64 { 10 }
+
+// How many digits there are to learn from and to test on, and how many make a batch.
+fn train_count() -> int64 { 60000 }
+fn test_count() -> int64 { 10000 }
+fn batch_size() -> int64 { 100 }
+
+// The batches of an epoch, in which every digit comes up once.
+fn batches() -> int64 {
+    train_count() / batch_size()
+}
+
+// ---- the kernels ----------------------------------------------------------------------------
+
+// Batch says which digits a batch has: row r is number ((first + r) * stride + start) % count. With a
+// stride that shares no factor with count, an epoch takes every digit once, in a mixed order.
+fn preamble() -> string {
+    "#include <metal_stdlib>\nusing namespace metal;\nconstant int INPUTS = 785, PIXELS = 784, DIGITS = 10;\nstruct Batch { int first, stride, start, count; };\nstatic int place(Batch b, uint row) { return int((ulong(b.first + int(row)) * b.stride + b.start) % b.count); }\n"
+}
+
+// One thread for each number of x: a pixel, from 0 to 1, of a digit of the batch, or the one at the
+// end of the row.
+fn read_images_kernel() -> string {
+    "kernel void read_images(device const uchar *images [[buffer(0)]], device float *x [[buffer(1)]], constant Batch &batch [[buffer(2)]], uint2 p [[thread_position_in_grid]]) {\n  x[p.y * INPUTS + p.x] = int(p.x) == PIXELS ? 1.0f : images[place(batch, p.y) * PIXELS + p.x] / 255.0f;\n}\n"
+}
+
+// One thread for each digit of the batch: turns its ten scores into chances (softmax), and those into
+// misses: the chances, less 1 for the right digit. That is the slope of the loss, cross entropy.
+// Keeps the best guess, and counts those that are right.
+fn judge_kernel() -> string {
+    "kernel void judge(device const uchar *labels [[buffer(0)]], device const float *scores [[buffer(1)]], constant Batch &batch [[buffer(2)]], device float *misses [[buffer(3)]], device int *guesses [[buffer(4)]], device atomic_int *right [[buffer(5)]], uint row [[thread_position_in_grid]]) {\n  device const float *from = scores + row * DIGITS;\n  int label = labels[place(batch, row)], best = 0;\n  for (int d = 1; d < DIGITS; d++) if (from[d] > from[best]) best = d;\n  float sum = 0;\n  for (int d = 0; d < DIGITS; d++) sum += exp(from[d] - from[best]);\n  for (int d = 0; d < DIGITS; d++) misses[row * DIGITS + d] = exp(from[d] - from[best]) / sum - (d == label ? 1.0f : 0.0f);\n  guesses[row] = best;\n  if (best == label) atomic_fetch_add_explicit(right, 1, memory_order_relaxed);\n}\n"
+}
+
+// Random weights between -size and size, the same in every run.
+fn start_weights_kernel() -> string {
+    "kernel void start_weights(device float *w [[buffer(0)]], constant float &size [[buffer(1)]], uint i [[thread_position_in_grid]]) {\n  uint n = i + 1;\n  n ^= n >> 16; n *= 0x85ebca6bu; n ^= n >> 13; n *= 0xc2b2ae35u; n ^= n >> 16;\n  w[i] = size * (float(n >> 8) / 8388608.0f - 1.0f);\n}\n"
+}
+
+// Adam (Kingma and Ba, 2014): moves each weight against its gradient, by a step that follows how
+// large and how steady its gradients have been. step counts batches, from 1, and the learning rate
+// falls as it goes up.
+fn adam_kernel() -> string {
+    "kernel void adam(device float *w [[buffer(0)]], device float2 *moments [[buffer(1)]], device const float *gradient [[buffer(2)]], constant int &step [[buffer(3)]], constant int &rows [[buffer(4)]], uint i [[thread_position_in_grid]]) {\n  float g = gradient[i] / rows, rate = 0.002f / (1 + step / 1000.0f);\n  float2 m = float2(0.9f, 0.999f) * moments[i] + float2(0.1f * g, 0.001f * g * g);\n  moments[i] = m;\n  float2 steady = m / (1 - float2(pow(0.9f, float(step)), pow(0.999f, float(step))));\n  w[i] -= rate * steady.x / (sqrt(steady.y) + 1e-8f);\n}\n"
+}
+
+// A single thread: the first three digits of the test and the first one that was guessed wrong, each
+// as its guess, its label and its picture.
+fn show_kernel() -> string {
+    "kernel void show(device const uchar *images [[buffer(0)]], device const uchar *labels [[buffer(1)]], device const int *guesses [[buffer(2)]], device int *shown [[buffer(3)]], constant int &count [[buffer(4)]], uint i [[thread_position_in_grid]]) {\n  int wrong = 0;\n  while (wrong < count - 1 && guesses[wrong] == labels[wrong]) wrong++;\n  device uchar *pictures = (device uchar *)(shown + 8);\n  for (int k = 0; k < 4; k++) {\n    int from = k < 3 ? k : wrong;\n    shown[k * 2] = guesses[from];\n    shown[k * 2 + 1] = labels[from];\n    for (int p = 0; p < PIXELS; p++) pictures[k * PIXELS + p] = images[from * PIXELS + p];\n  }\n}\n"
+}
+
+fn source() -> string {
+    data: string <- concat(preamble(), concat(read_images_kernel(), judge_kernel()));
+    concat(data, concat(start_weights_kernel(), concat(adam_kernel(), show_kernel())))
+}
+
+// ---- the handles ----------------------------------------------------------------------------
+
+// The program keeps one list of handles: the four files, then the buffers of sizes(), then the
+// kernels of kernels(). The functions below say which is which.
+fn kernels() -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        all: List[string, mem(normal)] <- ["read_images", "judge", "start_weights", "adam", "show"]
+    produces
+        pure all
+    end
+}
+
+// How many 4-byte numbers each buffer holds. Those that the test uses as well have room for it.
+fn sizes() -> List[int64, mem(normal)] {
+    sequence proc[mem(normal)]
+        t: int64 <- test_count();
+        b: int64 <- batch_size();
+        i: int64 <- inputs();
+        w: int64 <- width();
+        d: int64 <- digits();
+        all: List[int64, mem(normal)] <- [t * i, b * i, t * w, b * w, t * d, t * d, b * w, t, i * w, w * d, w * d, i * w * 2, w * d * 2, i * w, w * d, 2, 792]
+    produces
+        pure all
+    end
+}
+
+fn handle(hs: List[int64, mem(normal)], i: int64) -> int64 {
+    case hs of {
+        []: List[int64, mem(normal)] -> 0;
+        [h: int64, t: List[int64, mem(normal)]] -> case i == 0 of {
+            true -> h;
+            false -> handle(t, i - 1)
+        }
+    }
+}
+
+fn train_images(hs: List[int64, mem(normal)]) -> int64 { handle(hs, 0) }
+fn train_labels(hs: List[int64, mem(normal)]) -> int64 { handle(hs, 1) }
+fn test_images(hs: List[int64, mem(normal)]) -> int64 { handle(hs, 2) }
+fn test_labels(hs: List[int64, mem(normal)]) -> int64 { handle(hs, 3) }
+fn x(hs: List[int64, mem(normal)]) -> int64 { handle(hs, 4) }
+fn x_turned(hs: List[int64, mem(normal)]) -> int64 { handle(hs, 5) }
+fn hidden(hs: List[int64, mem(normal)]) -> int64 { handle(hs, 6) }
+fn hidden_turned(hs: List[int64, mem(normal)]) -> int64 { handle(hs, 7) }
+fn scores(hs: List[int64, mem(normal)]) -> int64 { handle(hs, 8) }
+fn misses(hs: List[int64, mem(normal)]) -> int64 { handle(hs, 9) }
+fn blame(hs: List[int64, mem(normal)]) -> int64 { handle(hs, 10) }
+fn guesses(hs: List[int64, mem(normal)]) -> int64 { handle(hs, 11) }
+fn w1(hs: List[int64, mem(normal)]) -> int64 { handle(hs, 12) }
+fn w2(hs: List[int64, mem(normal)]) -> int64 { handle(hs, 13) }
+fn w2_turned(hs: List[int64, mem(normal)]) -> int64 { handle(hs, 14) }
+fn moments1(hs: List[int64, mem(normal)]) -> int64 { handle(hs, 15) }
+fn moments2(hs: List[int64, mem(normal)]) -> int64 { handle(hs, 16) }
+fn gradient1(hs: List[int64, mem(normal)]) -> int64 { handle(hs, 17) }
+fn gradient2(hs: List[int64, mem(normal)]) -> int64 { handle(hs, 18) }
+fn right(hs: List[int64, mem(normal)]) -> int64 { handle(hs, 19) }
+fn shown(hs: List[int64, mem(normal)]) -> int64 { handle(hs, 20) }
+
+fn kernel_number(hs: List[int64, mem(normal)], i: int64) -> int64 {
+    handle(hs, 21 + i)
+}
+
+// ---- commands -------------------------------------------------------------------------------
+
+fn both(a: string, b: string) -> string {
+    concat(a, b)
+}
+
+fn buffers2(a: int64, b: int64) -> string {
+    both(gpu@bind_buffer(0, a, 0), gpu@bind_buffer(1, b, 0))
+}
+
+fn buffers3(a: int64, b: int64, c: int64) -> string {
+    both(buffers2(a, b), gpu@bind_buffer(2, c, 0))
+}
+
+// Before the first batch: where the weights start, and the counts of right guesses.
+fn prepare(hs: List[int64, mem(normal)]) -> string {
+    first: string <- gpu@dispatch(kernel_number(hs, 2), inputs() * width(), both(gpu@bind_buffer(0, w1(hs), 0), gpu@bind_f32(1, 0.08)));
+    second: string <- gpu@dispatch(kernel_number(hs, 2), width() * digits(), both(gpu@bind_buffer(0, w2(hs), 0), gpu@bind_f32(1, 0.2)));
+    both(both(first, second), gpu@fill_i32(right(hs), 0, 2, 0))
+}
+
+fn batch_bytes(first: int64, stride: int64, start: int64, count: int64) -> string {
+    sequence proc[mem(normal)]
+        all: List[int64, mem(normal)] <- [first, stride, start, count]
+    produces
+        pure gpu@i32_bytes(all)
+    end
+}
+
+// The network itself: n digits, which batch tells, to scores, guesses and misses. slot is where
+// right counts the right ones: 0 in training, 1 in the test.
+fn guess(hs: List[int64, mem(normal)], n: int64, images: int64, labels: int64, batch: string, slot: int64) -> string {
+    data: string <- gpu@dispatch_2d(kernel_number(hs, 0), inputs(), n, both(buffers2(images, x(hs)), gpu@bind_bytes(2, batch)));
+    summed: string <- both(gpu@matmul(n, inputs(), width(), x(hs), w1(hs), hidden(hs)), gpu@map(:relu, n * width(), hidden(hs), hidden(hs)));
+    scored: string <- gpu@matmul(n, width(), digits(), hidden(hs), w2(hs), scores(hs));
+    both(both(data, summed), both(scored, judged(hs, n, labels, batch, slot)))
+}
+
+fn judged(hs: List[int64, mem(normal)], n: int64, labels: int64, batch: string, slot: int64) -> string {
+    given: string <- both(buffers2(labels, scores(hs)), gpu@bind_bytes(2, batch));
+    made: string <- both(gpu@bind_buffer(3, misses(hs), 0), both(gpu@bind_buffer(4, guesses(hs), 0), gpu@bind_buffer(5, right(hs), slot * 4)));
+    gpu@dispatch(kernel_number(hs, 1), n, both(given, made))
+}
+
+// The gradients, from the last layer to the first. A hidden unit that relu made 0 takes no blame:
+// sign(hidden) is 0 there and 1 elsewhere.
+fn slopes(hs: List[int64, mem(normal)], n: int64) -> string {
+    last: string <- both(gpu@transpose(n, width(), hidden(hs), hidden_turned(hs)), gpu@matmul(width(), n, digits(), hidden_turned(hs), misses(hs), gradient2(hs)));
+    back: string <- both(gpu@transpose(width(), digits(), w2(hs), w2_turned(hs)), gpu@matmul(n, digits(), width(), misses(hs), w2_turned(hs), blame(hs)));
+    switched: string <- both(gpu@map(:sign, n * width(), hidden(hs), hidden(hs)), gpu@zip(:mul, n * width(), blame(hs), hidden(hs), blame(hs)));
+    first: string <- both(gpu@transpose(n, inputs(), x(hs), x_turned(hs)), gpu@matmul(inputs(), n, width(), x_turned(hs), blame(hs), gradient1(hs)));
+    both(both(last, back), both(switched, first))
+}
+
+fn adjust(hs: List[int64, mem(normal)], w: int64, m: int64, g: int64, count: int64, step: int64) -> string {
+    gpu@dispatch(kernel_number(hs, 3), count, both(buffers3(w, m, g), both(gpu@bind_i32(3, step), gpu@bind_i32(4, batch_size()))))
+}
+
+// Batch number step, from 0. Every epoch mixes the digits in another way: 30 times anything, plus
+// 1, shares no factor with 60000.
+fn one_batch(hs: List[int64, mem(normal)], step: int64) -> string {
+    epoch: int64 <- step / batches();
+    batch: string <- batch_bytes((step % batches()) * batch_size(), 30 * (331 + 97 * epoch) + 1, 7919 * epoch, train_count());
+    learned: string <- both(guess(hs, batch_size(), train_images(hs), train_labels(hs), batch, 0), slopes(hs, batch_size()));
+    both(learned, both(adjust(hs, w1(hs), moments1(hs), gradient1(hs), inputs() * width(), step + 1), adjust(hs, w2(hs), moments2(hs), gradient2(hs), width() * digits(), step + 1)))
+}
+
+// Batches first to last - 1.
+fn learn(hs: List[int64, mem(normal)], first: int64, last: int64) -> string {
+    learn_from(hs, first, last, "")
+}
+
+fn learn_from(hs: List[int64, mem(normal)], step: int64, last: int64, acc: string) -> string {
+    case step >= last of {
+        true -> acc;
+        false -> learn_from(hs, step + 1, last, both(acc, one_batch(hs, step)))
+    }
+}
+
+// All the test digits at once, and four of them to show.
+fn test(hs: List[int64, mem(normal)]) -> string {
+    guessed: string <- guess(hs, test_count(), test_images(hs), test_labels(hs), batch_bytes(0, 1, 0, test_count()), 1);
+    some: string <- gpu@dispatch(kernel_number(hs, 4), 1, both(buffers3(test_images(hs), test_labels(hs), guesses(hs)), both(gpu@bind_buffer(3, shown(hs), 0), gpu@bind_i32(4, test_count()))));
+    both(guessed, some)
+}

@@ -1,0 +1,181 @@
+// csv: reads housing.csv. Each district becomes ten whole numbers, as the 40 bytes that a buffer of
+// int holds them in: longitude, latitude, median_income (all three times 10000), housing_median_age,
+// total_rooms, total_bedrooms, population, households, median_house_value, and 0 to 4 for
+// ocean_proximity. They are whole numbers so that nothing is rounded here; the GPU divides.
+//
+// A district with a column left out (207 have no total_bedrooms) is skipped. Of the others every
+// fifth is for testing: the file goes from place to place, so that takes some from everywhere.
+module csv;
+
+use gpu;
+
+export districts/1;
+export count/1;
+export number/2;
+
+fn at(s: string, i: int64) -> int64 {
+    sequence proc[transport]
+        b: int64 <- byte_at(s, i)
+    produces
+        pure b
+    end
+}
+
+// The place of the next byte that is b, from i on, or stop.
+fn find(s: string, b: int64, i: int64, stop: int64) -> int64 {
+    case i >= stop of {
+        true -> stop;
+        false -> case at(s, i) == b of {
+            true -> i;
+            false -> find(s, b, i + 1, stop)
+        }
+    }
+}
+
+// ---- numbers --------------------------------------------------------------------------------
+
+// The digits of s[i..stop], and then as many zeros as make decimals places after the point.
+// left is how many places are still to come, and -1 before the point.
+fn digits(s: string, i: int64, stop: int64, left: int64, decimals: int64, acc: int64) -> int64 {
+    case i >= stop or left == 0 of {
+        true -> filled(acc, case left < 0 of { true -> decimals; false -> left });
+        false -> case at(s, i) == 46 of {
+            true -> digits(s, i + 1, stop, decimals, decimals, acc);
+            false -> digits(s, i + 1, stop, case left < 0 of { true -> left; false -> left - 1 }, decimals, acc * 10 + at(s, i) - 48)
+        }
+    }
+}
+
+fn filled(n: int64, zeros: int64) -> int64 {
+    case zeros == 0 of {
+        true -> n;
+        false -> filled(n * 10, zeros - 1)
+    }
+}
+
+fn number_at(s: string, i: int64, stop: int64, decimals: int64) -> int64 {
+    case i < stop of {
+        false -> 0;
+        true -> case at(s, i) == 45 of {
+            true -> 0 - digits(s, i + 1, stop, 0 - 1, decimals, 0);
+            false -> digits(s, i, stop, 0 - 1, decimals, 0)
+        }
+    }
+}
+
+// The number s is, times ten to the decimals. Places beyond those are dropped.
+fn number(s: string, decimals: int64) -> int64 {
+    number_at(s, 0, length_bytes(s), decimals)
+}
+
+// ---- lines ----------------------------------------------------------------------------------
+
+// Column c of the line s[i..stop]: where it starts and stops.
+fn column(s: string, i: int64, stop: int64, c: int64) -> (int64, int64) {
+    comma: int64 <- find(s, 44, i, stop);
+    case c == 0 of {
+        true -> (i, comma);
+        false -> column(s, comma + 1, stop, c - 1)
+    }
+}
+
+fn value(s: string, i: int64, stop: int64, c: int64, decimals: int64) -> int64 {
+    place: (int64, int64) <- column(s, i, stop, c);
+    (from: int64, to: int64) <- place;
+    number_at(s, from, to, decimals)
+}
+
+// 0 "<1H OCEAN", 1 "INLAND", 2 "NEAR OCEAN", 3 "NEAR BAY", 4 "ISLAND"
+fn ocean(s: string, i: int64, stop: int64) -> int64 {
+    place: (int64, int64) <- column(s, i, stop, 9);
+    (from: int64, to: int64) <- place;
+    case to - from of {
+        9 -> 0;
+        10 -> 2;
+        8 -> 3;
+        6 -> case at(s, from + 1) == 78 of { true -> 1; false -> 4 };
+        _: int64 -> 0
+    }
+}
+
+// No column is empty: no two commas stand side by side.
+fn whole(s: string, i: int64, stop: int64) -> boolean {
+    comma: int64 <- find(s, 44, i, stop);
+    case comma + 1 >= stop of {
+        true -> true;
+        false -> case at(s, comma + 1) == 44 of {
+            true -> false;
+            false -> whole(s, comma + 1, stop)
+        }
+    }
+}
+
+fn places(s: string, i: int64, stop: int64) -> List[int64, mem(normal)] {
+    sequence proc[mem(normal)]
+        all: List[int64, mem(normal)] <- [value(s, i, stop, 0, 4), value(s, i, stop, 1, 4), value(s, i, stop, 7, 4), value(s, i, stop, 2, 0), value(s, i, stop, 3, 0), value(s, i, stop, 4, 0), value(s, i, stop, 5, 0), value(s, i, stop, 6, 0), value(s, i, stop, 8, 0), ocean(s, i, stop)]
+    produces
+        pure all
+    end
+}
+
+// ---- the file -------------------------------------------------------------------------------
+
+fn put(row: string, rows: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        more: List[string, mem(normal)] <- prepend[string, mem(normal)](row, rows)
+    produces
+        pure more
+    end
+}
+
+fn no_rows() -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        none: List[string, mem(normal)] <- empty[string, mem(normal)]()
+    produces
+        pure none
+    end
+}
+
+fn joined(rows: List[string, mem(normal)]) -> string {
+    sequence proc[mem(normal), transport]
+        out: string <- join_bytes(rows)
+    produces
+        pure out
+    end
+}
+
+// Adds the districts from i on; n counts those that are whole.
+fn gather(s: string, i: int64, n: int64, train: List[string, mem(normal)], test: List[string, mem(normal)]) -> { train: string, test: string } {
+    stop: int64 <- find(s, 10, i, length_bytes(s));
+    case i >= length_bytes(s) of {
+        true -> { train: joined(train), test: joined(test) };
+        false -> case stop > i and whole(s, i, stop) of {
+            false -> gather(s, stop + 1, n, train, test);
+            true -> case n % 5 == 4 of {
+                true -> gather(s, stop + 1, n + 1, train, put(gpu@i32_bytes(places(s, i, stop)), test));
+                false -> gather(s, stop + 1, n + 1, put(gpu@i32_bytes(places(s, i, stop)), train), test)
+            }
+        }
+    }
+}
+
+// The districts of the file, 40 bytes each. The first line names the columns.
+fn districts(s: string) -> { train: string, test: string } {
+    gather(s, find(s, 10, 0, length_bytes(s)) + 1, 0, no_rows(), no_rows())
+}
+
+// How many districts of the file are whole. A fifth of them, rounded down, are for testing.
+fn count(s: string) -> int64 {
+    count_from(s, find(s, 10, 0, length_bytes(s)) + 1, 0)
+}
+
+fn count_from(s: string, i: int64, n: int64) -> int64 {
+    stop: int64 <- find(s, 10, i, length_bytes(s));
+    case i >= length_bytes(s) of {
+        true -> n;
+        false -> case stop > i and whole(s, i, stop) of {
+            true -> count_from(s, stop + 1, n + 1);
+            false -> count_from(s, stop + 1, n)
+        }
+    }
+}
