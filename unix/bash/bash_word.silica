@@ -1,0 +1,593 @@
+// bash_word: the parts of word expansion that need nothing but the text. Pure.
+//
+// While a word is expanded (bash_exp), its result is kept as one string with marks in it:
+//
+//   byte 1   the next byte was quoted: it stands for itself in a pattern
+//   byte 2   a new field starts here (from splitting an unquoted expansion, or "$@")
+//   byte 3   quotes were here: the field exists even when it is empty
+//   byte 4   "$@" with no parameters was here: an otherwise empty field does not exist
+module bash_word;
+
+use bash_text;
+use bash_vars;
+
+export quote/1;
+export raw/1;
+export split/2;
+export fields/1;
+export param/1;
+export param_get/2;
+export param_set/2;
+export ansi/1;
+export upper/2;
+export lower/2;
+export ifs_of/1;
+export chars/3;
+export braces/1;
+
+fn at(s: string, i: int64) -> int64 {
+    bash_text@at(s, i)
+}
+
+fn is_mark(c: int64) -> boolean {
+    c >= 1 and c <= 4
+}
+
+fn is_special(c: int64) -> boolean {
+    is_mark(c) or c == 42 or c == 63 or c == 91 or c == 93 or c == 92
+}
+
+fn any_special(s: string, i: int64, n: int64, all: boolean) -> boolean {
+    case i >= n of {
+        true -> false;
+        false -> {
+            c: int64 <- at(s, i);
+            case (all and is_special(c)) or is_mark(c) of {
+                true -> true;
+                false -> any_special(s, i + 1, n, all)
+            }
+        }
+    }
+}
+
+fn escape(s: string, from: int64, i: int64, n: int64, all: boolean, acc: string) -> string {
+    case i >= n of {
+        true -> concat(acc, bash_text@slice(s, from, n));
+        false -> {
+            c: int64 <- at(s, i);
+            case (all and is_special(c)) or is_mark(c) of {
+                true -> escape(s, i, i + 1, n, all, concat(concat(acc, bash_text@slice(s, from, i)), "\x01"));
+                false -> escape(s, from, i + 1, n, all, acc)
+            }
+        }
+    }
+}
+
+// s as quoted text: nothing in it is special.
+fn quote(s: string) -> string {
+    n: int64 <- length_bytes(s);
+    case any_special(s, 0, n, true) of {
+        false -> s;
+        true -> escape(s, 0, 0, n, true, "")
+    }
+}
+
+// s as unquoted text that is not split: "*" stays special, a byte that looks like a mark does not.
+fn raw(s: string) -> string {
+    n: int64 <- length_bytes(s);
+    case any_special(s, 0, n, false) of {
+        false -> s;
+        true -> escape(s, 0, 0, n, false, "")
+    }
+}
+
+// $IFS, or what it is when not set.
+fn ifs_of(vs: List[string, mem(normal)]) -> string {
+    case bash_vars@isset(vs, "IFS") of {
+        true -> bash_vars@get(vs, "IFS");
+        false -> " \t\n"
+    }
+}
+
+// The unquoted value of an expansion, with a mark 2 where $IFS splits it. state is 0 after
+// data, 1 after white space of $IFS, 2 after another character of $IFS.
+fn split(value: string, ifs: string) -> string {
+    case ifs == "" of {
+        true -> raw(value);
+        false -> split_from(value, ifs, 0, length_bytes(value), 0, "")
+    }
+}
+
+fn split_from(s: string, ifs: string, i: int64, n: int64, state: int64, acc: string) -> string {
+    case i >= n of {
+        true -> case state == 1 of { true -> concat(acc, "\x02"); false -> acc };
+        false -> {
+            c: int64 <- at(s, i);
+            case bash_text@has(ifs, c) of {
+                true -> case c == 32 or c == 9 or c == 10 of {
+                    true -> split_from(s, ifs, i + 1, n, case state == 2 of { true -> 2; false -> 1 }, acc);
+                    false -> split_from(s, ifs, i + 1, n, 2, concat(acc, "\x03\x02"))
+                };
+                false -> {
+                    stop: int64 <- data_end(s, ifs, i, n);
+                    lead: string <- case state == 1 of { true -> concat(acc, "\x02"); false -> acc };
+                    split_from(s, ifs, stop, n, 0, concat(lead, raw(bash_text@slice(s, i, stop))))
+                }
+            }
+        }
+    }
+}
+
+fn data_end(s: string, ifs: string, i: int64, n: int64) -> int64 {
+    case i >= n of {
+        true -> i;
+        false -> case bash_text@has(ifs, at(s, i)) of {
+            true -> i;
+            false -> data_end(s, ifs, i + 1, n)
+        }
+    }
+}
+
+// Whether the field exists: it has text, or quotes and no mark 4.
+fn exists(s: string, i: int64, n: int64, quoted: boolean, none: boolean) -> boolean {
+    case i >= n of {
+        true -> quoted and not none;
+        false -> {
+            c: int64 <- at(s, i);
+            case c == 3 of {
+                true -> exists(s, i + 1, n, true, none);
+                false -> case c == 4 of {
+                    true -> exists(s, i + 1, n, quoted, true);
+                    false -> true
+                }
+            }
+        }
+    }
+}
+
+fn fields_from(s: string, from: int64, i: int64, n: int64, acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case i >= n of {
+        true -> bash_text@rev(case exists(s, from, n, false, false) of { true -> bash_text@cons(bash_text@slice(s, from, n), acc); false -> acc });
+        false -> {
+            c: int64 <- at(s, i);
+            case c == 1 of {
+                true -> fields_from(s, from, i + 2, n, acc);
+                false -> case c == 2 of {
+                    true -> fields_from(s, i + 1, i + 1, n, case exists(s, from, i, false, false) of { true -> bash_text@cons(bash_text@slice(s, from, i), acc); false -> acc });
+                    false -> fields_from(s, from, i + 1, n, acc)
+                }
+            }
+        }
+    }
+}
+
+// The fields of an expanded word, each still with its marks 1, 3 and 4.
+fn fields(marked: string) -> List[string, mem(normal)] {
+    fields_from(marked, 0, 0, length_bytes(marked), bash_text@nil())
+}
+
+// ---- parameters -----------------------------------------------------------------------------
+
+fn digits_end(s: string, i: int64, n: int64) -> int64 {
+    case i < n of {
+        true -> case bash_text@is_digit(at(s, i)) of {
+            true -> digits_end(s, i + 1, n);
+            false -> i
+        };
+        false -> i
+    }
+}
+
+fn is_special_name(c: int64) -> boolean {
+    c == 64 or c == 42 or c == 35 or c == 63 or c == 36 or c == 33 or c == 45
+}
+
+// Where the parameter's name that starts at 0 ends; 0 when there is none.
+fn name_stop(s: string, n: int64) -> int64 {
+    case n == 0 of {
+        true -> 0;
+        false -> {
+            e: int64 <- bash_text@name_end(s, 0);
+            case e > 0 of {
+                true -> e;
+                false -> case bash_text@is_digit(at(s, 0)) of {
+                    true -> digits_end(s, 0, n);
+                    false -> case is_special_name(at(s, 0)) of { true -> 1; false -> 0 }
+                }
+            }
+        }
+    }
+}
+
+fn doubled(rest: string, n: int64, c: int64) -> List[string, mem(normal)] {
+    case n > 1 and at(rest, 1) == c of {
+        true -> bash_text@l2(bash_text@slice(rest, 0, 2), bash_text@from(rest, 2));
+        false -> bash_text@l2(bash_text@slice(rest, 0, 1), bash_text@from(rest, 1))
+    }
+}
+
+// What is between "${" and "}": the name, the operator, and the operator's word. The operator
+// is "" for none, "len" for ${#x}, "ind" for ${!x}, "bad" when it is none of bash's.
+fn param(inner: string) -> List[string, mem(normal)] {
+    n: int64 <- length_bytes(inner);
+    case n > 1 and at(inner, 0) == 35 and name_stop(bash_text@from(inner, 1), n - 1) == n - 1 of {
+        true -> bash_text@l3(bash_text@from(inner, 1), "len", "");
+        false -> case n > 1 and at(inner, 0) == 33 and bash_text@name_end(inner, 1) == n of {
+            true -> bash_text@l3(bash_text@from(inner, 1), "ind", "");
+            false -> {
+                e: int64 <- name_stop(inner, n);
+                case e == 0 of {
+                    true -> bash_text@l3("", "bad", "");
+                    false -> case e == n of {
+                        true -> bash_text@l3(inner, "", "");
+                        false -> bash_text@cons(bash_text@slice(inner, 0, e), operator(bash_text@from(inner, e), n - e))
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn operator(rest: string, n: int64) -> List[string, mem(normal)] {
+    c: int64 <- at(rest, 0);
+    d: int64 <- case n > 1 of { true -> at(rest, 1); false -> 0 };
+    case c of {
+        58 -> case d == 45 or d == 61 or d == 63 or d == 43 of {
+            true -> bash_text@l2(bash_text@slice(rest, 0, 2), bash_text@from(rest, 2));
+            false -> bash_text@l2(":", bash_text@from(rest, 1))
+        };
+        45 -> bash_text@l2("-", bash_text@from(rest, 1));
+        61 -> bash_text@l2("=", bash_text@from(rest, 1));
+        63 -> bash_text@l2("?", bash_text@from(rest, 1));
+        43 -> bash_text@l2("+", bash_text@from(rest, 1));
+        35 -> doubled(rest, n, 35);
+        37 -> doubled(rest, n, 37);
+        94 -> doubled(rest, n, 94);
+        44 -> doubled(rest, n, 44);
+        47 -> case d == 47 or d == 35 or d == 37 of {
+            true -> bash_text@l2(bash_text@slice(rest, 0, 2), bash_text@from(rest, 2));
+            false -> bash_text@l2("/", bash_text@from(rest, 1))
+        };
+        _: int64 -> bash_text@l2("bad", "")
+    }
+}
+
+// The value of a parameter by its name: a variable, a number, or one of "?", "#" and so on.
+fn param_get(vs: List[string, mem(normal)], name: string) -> string {
+    case name of {
+        "#" -> bash_text@dec(bash_text@count(bash_text@unpack(bash_vars@get(vs, "@"))));
+        "@" -> bash_text@join(bash_text@unpack(bash_vars@get(vs, "@")), " ");
+        "*" -> bash_text@join(bash_text@unpack(bash_vars@get(vs, "@")), " ");
+        "-" -> bash_vars@get(vs, ".opts");
+        "LINENO" -> bash_text@dec(bash_text@num(bash_vars@get(vs, ".base")) + bash_text@num(bash_vars@get(vs, ".line")));
+        _: string -> case bash_text@is_digit(at(name, 0)) and name != "0" of {
+            true -> bash_text@nth(bash_text@unpack(bash_vars@get(vs, "@")), bash_text@num(name) - 1);
+            false -> bash_vars@get(vs, name)
+        }
+    }
+}
+
+fn param_set(vs: List[string, mem(normal)], name: string) -> boolean {
+    case name == "@" or name == "*" of {
+        true -> bash_vars@get(vs, "@") != "";
+        false -> case name == "#" or name == "-" or name == "LINENO" of {
+            true -> true;
+            false -> case bash_text@is_digit(at(name, 0)) and name != "0" of {
+                true -> bash_text@num(name) <= bash_text@count(bash_text@unpack(bash_vars@get(vs, "@")));
+                false -> bash_vars@isset(vs, name)
+            }
+        }
+    }
+}
+
+// ---- text -----------------------------------------------------------------------------------
+
+fn hex_value(c: int64) -> int64 {
+    case c >= 48 and c <= 57 of {
+        true -> c - 48;
+        false -> case c >= 97 and c <= 102 of {
+            true -> c - 87;
+            false -> case c >= 65 and c <= 70 of { true -> c - 55; false -> 0 - 1 }
+        }
+    }
+}
+
+// Up to left digits of that base from i: the value, and where they end.
+fn digits(s: string, i: int64, n: int64, base: int64, left: int64, acc: int64) -> (int64, int64) {
+    d: int64 <- case i < n of { true -> hex_value(at(s, i)); false -> 0 - 1 };
+    case left > 0 and d >= 0 and d < base of {
+        true -> digits(s, i + 1, n, base, left - 1, acc * base + d);
+        false -> (acc, i)
+    }
+}
+
+fn utf8(c: int64) -> string {
+    case c < 128 of {
+        true -> bash_text@chr(c);
+        false -> case c < 2048 of {
+            true -> concat(bash_text@chr(192 + c / 64), bash_text@chr(128 + c % 64));
+            false -> case c < 65536 of {
+                true -> concat(concat(bash_text@chr(224 + c / 4096), bash_text@chr(128 + (c / 64) % 64)), bash_text@chr(128 + c % 64));
+                false -> concat(concat(bash_text@chr(240 + c / 262144), bash_text@chr(128 + (c / 4096) % 64)), concat(bash_text@chr(128 + (c / 64) % 64), bash_text@chr(128 + c % 64)))
+            }
+        }
+    }
+}
+
+fn simple_escape(c: int64) -> int64 {
+    case c of {
+        110 -> 10; 116 -> 9; 114 -> 13; 97 -> 7; 98 -> 8; 101 -> 27; 69 -> 27; 102 -> 12; 118 -> 11;
+        92 -> 92; 39 -> 39; 34 -> 34; 63 -> 63;
+        _: int64 -> 0 - 1
+    }
+}
+
+// What is between $' and ': the text with its backslash escapes replaced.
+fn ansi(s: string) -> string {
+    ansi_from(s, 0, length_bytes(s), "")
+}
+
+fn ansi_from(s: string, i: int64, n: int64, acc: string) -> string {
+    case i >= n of {
+        true -> acc;
+        false -> {
+            c: int64 <- at(s, i);
+            case c == 92 and i + 1 < n of {
+                false -> {
+                    stop: int64 <- bash_text@find(s, 92, i + 1);
+                    to: int64 <- case stop < 0 of { true -> n; false -> stop };
+                    ansi_from(s, to, n, concat(acc, bash_text@slice(s, i, to)))
+                };
+                true -> {
+                    d: int64 <- at(s, i + 1);
+                    known: int64 <- simple_escape(d);
+                    case known >= 0 of {
+                        true -> ansi_from(s, i + 2, n, concat(acc, bash_text@chr(known)));
+                        false -> case d == 120 or d == 117 or d == 85 of {
+                            true -> {
+                                v: (int64, int64) <- digits(s, i + 2, n, 16, case d == 120 of { true -> 2; false -> case d == 117 of { true -> 4; false -> 8 } }, 0);
+                                (value: int64, stop: int64) <- v;
+                                ansi_from(s, stop, n, concat(acc, case d == 120 of { true -> bash_text@chr(value % 256); false -> utf8(value) }))
+                            };
+                            false -> case d >= 48 and d <= 55 of {
+                                true -> {
+                                    v: (int64, int64) <- digits(s, i + 1, n, 8, 3, 0);
+                                    (value: int64, stop: int64) <- v;
+                                    ansi_from(s, stop, n, concat(acc, bash_text@chr(value % 256)))
+                                };
+                                false -> case d == 99 and i + 2 < n of {
+                                    true -> ansi_from(s, i + 3, n, concat(acc, bash_text@chr(at(s, i + 2) % 32)));
+                                    false -> ansi_from(s, i + 2, n, concat(acc, bash_text@slice(s, i, i + 2)))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn recase(s: string, i: int64, n: int64, up: boolean, all: boolean, acc: string) -> string {
+    case i >= n or (i > 0 and not all) of {
+        true -> concat(acc, bash_text@slice(s, i, n));
+        false -> {
+            c: int64 <- at(s, i);
+            d: int64 <- case up and c >= 97 and c <= 122 of {
+                true -> c - 32;
+                false -> case (not up) and c >= 65 and c <= 90 of { true -> c + 32; false -> c }
+            };
+            recase(s, i + 1, n, up, all, concat(acc, bash_text@chr(d)))
+        }
+    }
+}
+
+fn upper(s: string, all: boolean) -> string {
+    recase(s, 0, length_bytes(s), true, all, "")
+}
+
+fn lower(s: string, all: boolean) -> string {
+    recase(s, 0, length_bytes(s), false, all, "")
+}
+
+// ${s:offset:length}, in characters. has_len is false for ${s:offset}. A negative offset
+// counts from the end, and a negative length is where to stop before the end.
+fn chars(s: string, offset: int64, len: (boolean, int64)) -> string {
+    n: int64 <- length_chars(s);
+    (has_len: boolean, count: int64) <- len;
+    start: int64 <- case offset < 0 of {
+        true -> case n + offset < 0 of { true -> n; false -> n + offset };
+        false -> case offset > n of { true -> n; false -> offset }
+    };
+    stop: int64 <- case has_len of {
+        false -> n;
+        true -> case count < 0 of {
+            true -> n + count;
+            false -> case start + count > n of { true -> n; false -> start + count }
+        }
+    };
+    case stop <= start of {
+        true -> "";
+        false -> substring(s, start, stop)
+    }
+}
+
+// ---- braces ---------------------------------------------------------------------------------
+
+fn dq_stop(w: string, i: int64, n: int64) -> int64 {
+    case i >= n of {
+        true -> n;
+        false -> case at(w, i) of {
+            34 -> i + 1;
+            92 -> dq_stop(w, i + 2, n);
+            _: int64 -> dq_stop(w, i + 1, n)
+        }
+    }
+}
+
+// After an opening mark: the index after the mark that closes it.
+fn close_of(w: string, i: int64, n: int64, marks: (int64, int64), depth: int64) -> int64 {
+    (open: int64, close: int64) <- marks;
+    case i >= n of {
+        true -> n;
+        false -> {
+            c: int64 <- at(w, i);
+            case c == close of {
+                true -> case depth == 0 of {
+                    true -> i + 1;
+                    false -> close_of(w, i + 1, n, marks, depth - 1)
+                };
+                false -> case c == open of {
+                    true -> close_of(w, i + 1, n, marks, depth + 1);
+                    false -> close_of(w, case c == 92 of { true -> i + 2; false -> i + 1 }, n, marks, depth)
+                }
+            }
+        }
+    }
+}
+
+// The index after the byte at i, or after the whole quotation or ${ } or $( ) that starts there.
+fn item_end(w: string, i: int64, n: int64) -> int64 {
+    d: int64 <- case i + 1 < n of { true -> at(w, i + 1); false -> 0 };
+    stop: int64 <- case at(w, i) of {
+        92 -> i + 2;
+        39 -> {
+            j: int64 <- bash_text@find(w, 39, i + 1);
+            case j < 0 of { true -> n; false -> j + 1 }
+        };
+        34 -> dq_stop(w, i + 1, n);
+        36 -> case d == 123 of {
+            true -> close_of(w, i + 2, n, (123, 125), 0);
+            false -> case d == 40 of { true -> close_of(w, i + 2, n, (40, 41), 0); false -> i + 1 }
+        };
+        _: int64 -> i + 1
+    };
+    case stop > n of { true -> n; false -> stop }
+}
+
+fn brace_open(w: string, i: int64, n: int64) -> int64 {
+    case i >= n of {
+        true -> 0 - 1;
+        false -> case at(w, i) == 123 of {
+            true -> i;
+            false -> brace_open(w, item_end(w, i, n), n)
+        }
+    }
+}
+
+fn brace_close(w: string, i: int64, n: int64, depth: int64) -> int64 {
+    case i >= n of {
+        true -> 0 - 1;
+        false -> {
+            c: int64 <- at(w, i);
+            case c == 125 and depth == 0 of {
+                true -> i;
+                false -> brace_close(w, item_end(w, i, n), n, case c == 123 of { true -> depth + 1; false -> case c == 125 of { true -> depth - 1; false -> depth } })
+            }
+        }
+    }
+}
+
+// The parts of s between its commas that are not inside braces or quotations.
+fn commas(s: string, from: int64, i: int64, depth: int64, acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    n: int64 <- length_bytes(s);
+    case i >= n of {
+        true -> bash_text@rev(bash_text@cons(bash_text@slice(s, from, n), acc));
+        false -> {
+            c: int64 <- at(s, i);
+            case c == 44 and depth == 0 of {
+                true -> commas(s, i + 1, i + 1, 0, bash_text@cons(bash_text@slice(s, from, i), acc));
+                false -> commas(s, from, item_end(s, i, n), case c == 123 of { true -> depth + 1; false -> case c == 125 and depth > 0 of { true -> depth - 1; false -> depth } }, acc)
+            }
+        }
+    }
+}
+
+fn count_up(a: int64, b: int64, step: int64, letters: boolean, acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case (step > 0 and a > b) or (step < 0 and a < b) or bash_text@count(acc) > 100000 of {
+        true -> bash_text@rev(acc);
+        false -> count_up(a + step, b, step, letters, bash_text@cons(case letters of { true -> bash_text@chr(a); false -> bash_text@dec(a) }, acc))
+    }
+}
+
+fn is_letter(s: string) -> boolean {
+    length_bytes(s) == 1 and bash_text@is_name_start(at(s, 0)) and at(s, 0) != 95
+}
+
+// {a..b} or {a..b..step}: its items, or none when inner is not that.
+fn series(inner: string) -> List[string, mem(normal)] {
+    d1: int64 <- dots(inner, 0);
+    case d1 < 0 of {
+        true -> bash_text@nil();
+        false -> series_from(inner, d1, dots(inner, d1 + 2))
+    }
+}
+
+fn series_from(inner: string, d1: int64, d2: int64) -> List[string, mem(normal)] {
+    a: string <- bash_text@slice(inner, 0, d1);
+    b: string <- case d2 < 0 of { true -> bash_text@from(inner, d1 + 2); false -> bash_text@slice(inner, d1 + 2, d2) };
+    size: int64 <- case d2 < 0 of { true -> 1; false -> bash_text@num(bash_text@from(inner, d2 + 2)) };
+    by: int64 <- case size < 0 of { true -> 0 - size; false -> case size == 0 of { true -> 1; false -> size } };
+    case bash_text@is_num(a) and bash_text@is_num(b) of {
+        true -> count_up(bash_text@num(a), bash_text@num(b), case bash_text@num(a) <= bash_text@num(b) of { true -> by; false -> 0 - by }, false, bash_text@nil());
+        false -> case is_letter(a) and is_letter(b) of {
+            true -> count_up(at(a, 0), at(b, 0), case at(a, 0) <= at(b, 0) of { true -> by; false -> 0 - by }, true, bash_text@nil());
+            false -> bash_text@nil()
+        }
+    }
+}
+
+// The index of ".." at or after i, or -1.
+fn dots(s: string, i: int64) -> int64 {
+    j: int64 <- bash_text@find(s, 46, i);
+    case j < 0 or j + 1 >= length_bytes(s) of {
+        true -> 0 - 1;
+        false -> case at(s, j + 1) == 46 of {
+            true -> j;
+            false -> dots(s, j + 1)
+        }
+    }
+}
+
+fn each_post(lead: string, posts: List[string, mem(normal)], acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case posts of {
+        []: List[string, mem(normal)] -> acc;
+        [h: string, t: List[string, mem(normal)]] -> each_post(lead, t, bash_text@cons(concat(lead, h), acc))
+    }
+}
+
+// pre, then each expansion of each alternative, then each of posts; last first in acc.
+fn cross(pre: string, alts: List[string, mem(normal)], posts: List[string, mem(normal)], acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case alts of {
+        []: List[string, mem(normal)] -> acc;
+        [h: string, t: List[string, mem(normal)]] -> cross(pre, t, posts, cross_one(pre, braces(h), posts, acc))
+    }
+}
+
+fn cross_one(pre: string, mids: List[string, mem(normal)], posts: List[string, mem(normal)], acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case mids of {
+        []: List[string, mem(normal)] -> acc;
+        [h: string, t: List[string, mem(normal)]] -> cross_one(pre, t, posts, each_post(concat(pre, h), posts, acc))
+    }
+}
+
+// The words that a word with {a,b} or {1..3} in it stands for: itself when it has none.
+fn braces(w: string) -> List[string, mem(normal)] {
+    n: int64 <- length_bytes(w);
+    open: int64 <- case bash_text@has(w, 123) of { true -> brace_open(w, 0, n); false -> 0 - 1 };
+    close: int64 <- case open < 0 of { true -> 0 - 1; false -> brace_close(w, open + 1, n, 0) };
+    case close < 0 of {
+        true -> bash_text@l1(w);
+        false -> braced(w, open, close)
+    }
+}
+
+fn braced(w: string, open: int64, close: int64) -> List[string, mem(normal)] {
+    inner: string <- bash_text@slice(w, open + 1, close);
+    parts: List[string, mem(normal)] <- commas(inner, 0, 0, 0, bash_text@nil());
+    alts: List[string, mem(normal)] <- case bash_text@count(parts) > 1 of { true -> parts; false -> series(inner) };
+    case bash_text@count(alts) == 0 of {
+        true -> bash_text@rev(each_post(bash_text@slice(w, 0, open + 1), braces(bash_text@from(w, open + 1)), bash_text@nil()));
+        false -> bash_text@rev(cross(bash_text@slice(w, 0, open), alts, braces(bash_text@from(w, close + 1)), bash_text@nil()))
+    }
+}

@@ -1,0 +1,310 @@
+// bash_vars: the shell's variables, and the state of the machine in bash_run. Pure.
+//
+// A variable is one string, "name=flags;value". The flags are letters: x exported, r read-only,
+// and l with a number, local to the function call of that depth. A name is looked up from the
+// front of the list, so a local variable is put in front of the one it hides.
+//
+// What the shell itself keeps is in the same list, under names no script can use:
+//
+//   ?  $  !  0        as in the shell          @       the positional parameters, packed
+//   .fds              descriptors: "0=10 1=11 2=12", the shell's number and the real one
+//   .opts             the letters of "set -e" and the like
+//   .fn:NAME          a function: the line its text starts on, its tree, its text
+//   .hash:NAME        where a command was found
+//   .depth .base .line .noerr .unix .exe .inter .trap .jobs .tmp .cs .euid
+//
+// The state of the machine is { v, k, r, u, w }: the variables; the stack of frames, each a
+// packed list; what the last frame or request gave back; why frames are being left ("" when
+// they are not: else "break:1", "continue:1", "return", "exit" or "err"); and whether a
+// request is out.
+module bash_vars;
+
+use bash_text;
+
+export get/2;
+export isset/2;
+export flags/2;
+export set/3;
+export put/4;
+export unset/2;
+export env/1;
+export drop_local/2;
+export drop_prefix/2;
+export with_prefix/2;
+export name_of/1;
+export flags_of/1;
+export value_of/1;
+export fd_get/2;
+export fd_set/3;
+export push/2;
+export ret/2;
+export getv/2;
+export setv/3;
+export status/2;
+export code/1;
+export unwind/2;
+export waiting/1;
+export vars/2;
+export opt/2;
+export warn/2;
+export fail/3;
+export assign/3;
+
+fn at(s: string, i: int64) -> int64 {
+    bash_text@at(s, i)
+}
+
+// ---- one variable ---------------------------------------------------------------------------
+
+fn name_of(entry: string) -> string {
+    bash_text@slice(entry, 0, bash_text@find(entry, 61, 0))
+}
+
+fn flags_of(entry: string) -> string {
+    eq: int64 <- bash_text@find(entry, 61, 0);
+    bash_text@slice(entry, eq + 1, bash_text@find(entry, 59, eq + 1))
+}
+
+fn value_of(entry: string) -> string {
+    bash_text@from(entry, bash_text@find(entry, 59, bash_text@find(entry, 61, 0) + 1) + 1)
+}
+
+// The first variable of that name, as it is kept, or "".
+fn find(vs: List[string, mem(normal)], key: string) -> string {
+    case vs of {
+        []: List[string, mem(normal)] -> "";
+        [h: string, t: List[string, mem(normal)]] -> case starts_with(h, key) of {
+            true -> h;
+            false -> find(t, key)
+        }
+    }
+}
+
+fn get(vs: List[string, mem(normal)], name: string) -> string {
+    e: string <- find(vs, concat(name, "="));
+    case e == "" of {
+        true -> "";
+        false -> value_of(e)
+    }
+}
+
+fn isset(vs: List[string, mem(normal)], name: string) -> boolean {
+    find(vs, concat(name, "=")) != ""
+}
+
+fn flags(vs: List[string, mem(normal)], name: string) -> string {
+    e: string <- find(vs, concat(name, "="));
+    case e == "" of {
+        true -> "";
+        false -> flags_of(e)
+    }
+}
+
+fn replace(vs: List[string, mem(normal)], key: string, entry: string, seen: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case vs of {
+        []: List[string, mem(normal)] -> bash_text@rev(bash_text@cons(entry, seen));
+        [h: string, t: List[string, mem(normal)]] -> case starts_with(h, key) of {
+            true -> bash_text@app(bash_text@rev(bash_text@cons(entry, seen)), t);
+            false -> replace(t, key, entry, bash_text@cons(h, seen))
+        }
+    }
+}
+
+// Gives the variable that value and those flags; a new one goes to the end of the list.
+fn put(vs: List[string, mem(normal)], name: string, fl: string, value: string) -> List[string, mem(normal)] {
+    key: string <- concat(name, "=");
+    replace(vs, key, concat(concat(concat(key, fl), ";"), value), bash_text@nil())
+}
+
+// Gives the variable that value, and keeps its flags.
+fn set(vs: List[string, mem(normal)], name: string, value: string) -> List[string, mem(normal)] {
+    put(vs, name, flags(vs, name), value)
+}
+
+fn remove(vs: List[string, mem(normal)], key: string, seen: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case vs of {
+        []: List[string, mem(normal)] -> bash_text@rev(seen);
+        [h: string, t: List[string, mem(normal)]] -> case starts_with(h, key) of {
+            true -> bash_text@app(bash_text@rev(seen), t);
+            false -> remove(t, key, bash_text@cons(h, seen))
+        }
+    }
+}
+
+fn unset(vs: List[string, mem(normal)], name: string) -> List[string, mem(normal)] {
+    remove(vs, concat(name, "="), bash_text@nil())
+}
+
+fn env_of(vs: List[string, mem(normal)], acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case vs of {
+        []: List[string, mem(normal)] -> bash_text@rev(acc);
+        [h: string, t: List[string, mem(normal)]] -> case bash_text@has(flags_of(h), 120) of {
+            true -> env_of(t, bash_text@cons(concat(concat(name_of(h), "="), value_of(h)), acc));
+            false -> env_of(t, acc)
+        }
+    }
+}
+
+// The exported variables, each "name=value": the environment of a program.
+fn env(vs: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    env_of(vs, bash_text@nil())
+}
+
+fn drop_local_from(vs: List[string, mem(normal)], mark: string, acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case vs of {
+        []: List[string, mem(normal)] -> bash_text@rev(acc);
+        [h: string, t: List[string, mem(normal)]] -> case ends_with(flags_of(h), mark) of {
+            true -> drop_local_from(t, mark, acc);
+            false -> drop_local_from(t, mark, bash_text@cons(h, acc))
+        }
+    }
+}
+
+// Without the variables that are local to the call of that depth.
+fn drop_local(vs: List[string, mem(normal)], depth: string) -> List[string, mem(normal)] {
+    drop_local_from(vs, concat("l", depth), bash_text@nil())
+}
+
+fn drop_prefix_from(vs: List[string, mem(normal)], prefix: string, acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case vs of {
+        []: List[string, mem(normal)] -> bash_text@rev(acc);
+        [h: string, t: List[string, mem(normal)]] -> case starts_with(h, prefix) of {
+            true -> drop_prefix_from(t, prefix, acc);
+            false -> drop_prefix_from(t, prefix, bash_text@cons(h, acc))
+        }
+    }
+}
+
+fn drop_prefix(vs: List[string, mem(normal)], prefix: string) -> List[string, mem(normal)] {
+    drop_prefix_from(vs, prefix, bash_text@nil())
+}
+
+fn with_prefix_from(vs: List[string, mem(normal)], prefix: string, acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case vs of {
+        []: List[string, mem(normal)] -> bash_text@rev(acc);
+        [h: string, t: List[string, mem(normal)]] -> case starts_with(h, prefix) of {
+            true -> with_prefix_from(t, prefix, bash_text@cons(h, acc));
+            false -> with_prefix_from(t, prefix, acc)
+        }
+    }
+}
+
+// The variables whose names start with prefix, as they are kept.
+fn with_prefix(vs: List[string, mem(normal)], prefix: string) -> List[string, mem(normal)] {
+    with_prefix_from(vs, prefix, bash_text@nil())
+}
+
+// ---- descriptors ----------------------------------------------------------------------------
+
+fn fd_find(words: List[string, mem(normal)], key: string) -> string {
+    case words of {
+        []: List[string, mem(normal)] -> "";
+        [h: string, t: List[string, mem(normal)]] -> case starts_with(h, key) of {
+            true -> bash_text@from(h, length_bytes(key));
+            false -> fd_find(t, key)
+        }
+    }
+}
+
+fn words(s: string, i: int64, n: int64, acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case i >= n of {
+        true -> bash_text@rev(acc);
+        false -> {
+            sp: int64 <- bash_text@find(s, 32, i);
+            stop: int64 <- case sp < 0 of { true -> n; false -> sp };
+            words(s, stop + 1, n, bash_text@cons(bash_text@slice(s, i, stop), acc))
+        }
+    }
+}
+
+// The real descriptor behind the shell's descriptor n: "" when the map does not say, "-1" when
+// it is closed.
+fn fd_get(map: string, n: string) -> string {
+    fd_find(words(map, 0, length_bytes(map), bash_text@nil()), concat(n, "="))
+}
+
+fn fd_replace(ws: List[string, mem(normal)], key: string, entry: string, acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case ws of {
+        []: List[string, mem(normal)] -> bash_text@rev(bash_text@cons(entry, acc));
+        [h: string, t: List[string, mem(normal)]] -> case starts_with(h, key) of {
+            true -> bash_text@app(bash_text@rev(bash_text@cons(entry, acc)), t);
+            false -> fd_replace(t, key, entry, bash_text@cons(h, acc))
+        }
+    }
+}
+
+fn fd_set(map: string, n: string, real: string) -> string {
+    key: string <- concat(n, "=");
+    bash_text@join(fd_replace(words(map, 0, length_bytes(map), bash_text@nil()), key, concat(key, real), bash_text@nil()), " ")
+}
+
+// ---- the state ------------------------------------------------------------------------------
+
+fn push(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, frame: List[string, mem(normal)]) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    { v: st.v, k: bash_text@cons(bash_text@pack(frame), st.k), r: st.r, u: st.u, w: st.w }
+}
+
+fn ret(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, r: List[string, mem(normal)]) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    { v: st.v, k: st.k, r: r, u: st.u, w: st.w }
+}
+
+fn vars(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, vs: List[string, mem(normal)]) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    { v: vs, k: st.k, r: st.r, u: st.u, w: st.w }
+}
+
+fn getv(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, name: string) -> string {
+    get(st.v, name)
+}
+
+fn setv(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, name: string, value: string) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    vars(st, set(st.v, name, value))
+}
+
+fn status(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, n: int64) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    setv(st, "?", bash_text@dec(n))
+}
+
+fn code(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }) -> int64 {
+    bash_text@num(get(st.v, "?"))
+}
+
+fn unwind(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, u: string) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    { v: st.v, k: st.k, r: st.r, u: u, w: st.w }
+}
+
+fn waiting(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    { v: st.v, k: st.k, r: st.r, u: st.u, w: true }
+}
+
+// Whether the option of that letter is on.
+fn opt(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, letter: int64) -> boolean {
+    bash_text@has(get(st.v, ".opts"), letter)
+}
+
+// Leaves a message for standard error: "bash: line 3: message".
+fn warn(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, message: string) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    who: string <- get(st.v, "0");
+    where: string <- case get(st.v, ".inter") == "1" of {
+        true -> "";
+        false -> concat(concat("line ", bash_text@dec(bash_text@num(get(st.v, ".base")) + bash_text@num(get(st.v, ".line")))), ": ")
+    };
+    push(st, bash_text@l3("W", "2", concat(concat(concat(concat(who, ": "), where), message), "\n")))
+}
+
+// A message, and the status of the command that failed.
+fn fail(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, message: string, n: int64) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    warn(status(st, n), message)
+}
+
+// Gives a variable of the shell a value, as an assignment in a script does. A read-only
+// variable is left alone, with a message and status 1, and the command is given up.
+fn assign(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, name: string, value: string) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    fl: string <- flags(st.v, name);
+    case bash_text@has(fl, 114) of {
+        true -> unwind(fail(st, concat(name, ": readonly variable"), 1), "err");
+        false -> {
+            vs: List[string, mem(normal)] <- case name == "PATH" of { true -> drop_prefix(st.v, ".hash:"); false -> st.v };
+            vars(st, put(vs, name, case opt(st, 97) and not bash_text@has(fl, 120) of { true -> concat("x", fl); false -> fl }, value))
+        }
+    }
+}

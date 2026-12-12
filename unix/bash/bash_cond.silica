@@ -1,0 +1,304 @@
+// bash_cond: the conditions of "test", "[" and "[[". Pure.
+//
+// eval/4 is given the arguments, each with a letter in front: "?" for an argument of test,
+// which is an operator when it reads like one; in [[ ]], "o" for an operator and "w" for a
+// word, which never is one. It cannot look at a file itself, so it is given what is known so
+// far: for each file a packed pair of a key ("f" and the path, or "l" and the path when a
+// symbolic link is not to be followed, or "t" and a descriptor) and a packed list: "1" when it
+// exists, the kind's letter, the mode, size, owner, group, the time it was modified, and its
+// identity. It answers "ok", the status and a message, or "need" and the key it lacks.
+module bash_cond;
+
+use bash_text;
+use bash_vars;
+use bash_match;
+
+export eval/4;
+
+fn tag(t: string) -> string {
+    bash_text@slice(t, 0, 1)
+}
+
+fn body(t: string) -> string {
+    bash_text@from(t, 1)
+}
+
+fn is_binop(t: string) -> boolean {
+    case tag(t) == "w" of {
+        true -> false;
+        false -> case body(t) of {
+            "=" -> true; "==" -> true; "!=" -> true; "<" -> true; ">" -> true; "=~" -> true;
+            "-eq" -> true; "-ne" -> true; "-lt" -> true; "-le" -> true; "-gt" -> true; "-ge" -> true;
+            "-nt" -> true; "-ot" -> true; "-ef" -> true;
+            _: string -> false
+        }
+    }
+}
+
+fn is_unop(t: string) -> boolean {
+    s: string <- body(t);
+    case tag(t) != "w" and length_bytes(s) == 2 and starts_with(s, "-") of {
+        false -> false;
+        true -> bash_text@has("efdrwxsLhpSbcgukOGNzntv", bash_text@at(s, 1))
+    }
+}
+
+fn result(v: boolean, p: int64) -> { v: int64, p: int64, m: string } {
+    { v: case v of { true -> 1; false -> 0 }, p: p, m: "" }
+}
+
+fn wrong(message: string) -> { v: int64, p: int64, m: string } {
+    { v: 0 - 1, p: 0, m: message }
+}
+
+fn need(key: string) -> { v: int64, p: int64, m: string } {
+    { v: 0 - 2, p: 0, m: key }
+}
+
+fn lookup(cache: List[string, mem(normal)], key: string) -> string {
+    case cache of {
+        []: List[string, mem(normal)] -> "";
+        [h: string, t: List[string, mem(normal)]] -> case starts_with(h, key) of {
+            true -> h;
+            false -> lookup(t, key)
+        }
+    }
+}
+
+// What is known of the file behind key: the list of the module's comment, or none when it has
+// not been looked at.
+fn info(cache: List[string, mem(normal)], key: string) -> List[string, mem(normal)] {
+    e: string <- lookup(cache, bash_text@pack(bash_text@l1(key)));
+    case e == "" of {
+        true -> bash_text@nil();
+        false -> bash_text@unpack(bash_text@nth(bash_text@unpack(e), 1))
+    }
+}
+
+fn bit(mode: int64, mask: int64) -> boolean {
+    (mode / mask) % 2 == 1
+}
+
+// Whether the user may do what the bit (4 read, 2 write, 1 run) stands for.
+fn allowed(f: List[string, mem(normal)], vs: List[string, mem(normal)], what: int64) -> boolean {
+    mode: int64 <- bash_text@num(bash_text@nth(f, 2));
+    case bash_vars@get(vs, ".euid") == "0" of {
+        true -> what != 1 or bash_text@nth(f, 1) == "d" or bit(mode, 1) or bit(mode, 8) or bit(mode, 64);
+        false -> case bash_text@nth(f, 4) == bash_vars@get(vs, ".euid") of {
+            true -> bit(mode, what * 64);
+            false -> case bash_text@nth(f, 5) == bash_vars@get(vs, ".egid") of {
+                true -> bit(mode, what * 8);
+                false -> bit(mode, what)
+            }
+        }
+    }
+}
+
+fn file_test(op: string, f: List[string, mem(normal)], vs: List[string, mem(normal)]) -> boolean {
+    kind: string <- bash_text@nth(f, 1);
+    mode: int64 <- bash_text@num(bash_text@nth(f, 2));
+    case bash_text@nth(f, 0) == "1" of {
+        false -> false;
+        true -> case op of {
+            "-e" -> true;
+            "-f" -> kind == "f";
+            "-d" -> kind == "d";
+            "-s" -> bash_text@num(bash_text@nth(f, 3)) > 0;
+            "-L" -> kind == "l";
+            "-h" -> kind == "l";
+            "-p" -> kind == "p";
+            "-S" -> kind == "s";
+            "-b" -> kind == "b";
+            "-c" -> kind == "c";
+            "-r" -> allowed(f, vs, 4);
+            "-w" -> allowed(f, vs, 2);
+            "-x" -> allowed(f, vs, 1);
+            "-g" -> bit(mode, 1024);
+            "-u" -> bit(mode, 2048);
+            "-k" -> bit(mode, 512);
+            "-O" -> bash_text@nth(f, 4) == bash_vars@get(vs, ".euid");
+            "-G" -> bash_text@nth(f, 5) == bash_vars@get(vs, ".egid");
+            _: string -> false
+        }
+    }
+}
+
+fn unary(op: string, arg: string, cache: List[string, mem(normal)], vs: List[string, mem(normal)], p: int64) -> { v: int64, p: int64, m: string } {
+    key: string <- concat(case op == "-L" or op == "-h" of { true -> "l"; false -> case op == "-t" of { true -> "t"; false -> "f" } }, arg);
+    f: List[string, mem(normal)] <- info(cache, key);
+    case op of {
+        "-z" -> result(arg == "", p);
+        "-n" -> result(arg != "", p);
+        "-v" -> result(bash_vars@isset(vs, arg), p);
+        _: string -> case bash_text@count(f) == 0 of {
+            true -> need(key);
+            false -> case op == "-t" of {
+                true -> result(bash_text@nth(f, 0) == "1", p);
+                false -> result(file_test(op, f, vs), p)
+            }
+        }
+    }
+}
+
+fn compare(op: string, a: int64, b: int64) -> boolean {
+    case op of {
+        "-eq" -> a == b;
+        "-ne" -> a != b;
+        "-lt" -> a < b;
+        "-le" -> a <= b;
+        "-gt" -> a > b;
+        _: string -> a >= b
+    }
+}
+
+fn trim(s: string) -> string {
+    n: int64 <- length_bytes(s);
+    case n > 0 and bash_text@at(s, 0) == 32 of {
+        true -> trim(bash_text@from(s, 1));
+        false -> case n > 0 and bash_text@at(s, n - 1) == 32 of {
+            true -> trim(bash_text@slice(s, 0, n - 1));
+            false -> s
+        }
+    }
+}
+
+fn binary(a: string, op: string, b: string, cache: List[string, mem(normal)], pattern: boolean, p: int64) -> { v: int64, p: int64, m: string } {
+    fa: List[string, mem(normal)] <- info(cache, concat("f", a));
+    fb: List[string, mem(normal)] <- info(cache, concat("f", bash_match@unmark(b)));
+    case op of {
+        "=" -> result(case pattern of { true -> bash_match@match(b, a); false -> a == b }, p);
+        "==" -> result(case pattern of { true -> bash_match@match(b, a); false -> a == b }, p);
+        "!=" -> result(not (case pattern of { true -> bash_match@match(b, a); false -> a == b }), p);
+        "<" -> result(bash_text@less(a, bash_match@unmark(b)), p);
+        ">" -> result(bash_text@less(bash_match@unmark(b), a), p);
+        "=~" -> wrong("=~: regular expressions are not supported");
+        "-nt" -> files(fa, fb, a, bash_match@unmark(b), op, p);
+        "-ot" -> files(fa, fb, a, bash_match@unmark(b), op, p);
+        "-ef" -> files(fa, fb, a, bash_match@unmark(b), op, p);
+        _: string -> numbers(trim(a), trim(case pattern of { true -> bash_match@unmark(b); false -> b }), op, pattern, p)
+    }
+}
+
+fn numbers(a: string, b: string, op: string, lenient: boolean, p: int64) -> { v: int64, p: int64, m: string } {
+    case lenient or (bash_text@is_num(a) and bash_text@is_num(b)) of {
+        true -> result(compare(op, bash_text@num(a), bash_text@num(b)), p);
+        false -> wrong(concat(case bash_text@is_num(a) of { true -> b; false -> a }, ": integer expression expected"))
+    }
+}
+
+fn files(fa: List[string, mem(normal)], fb: List[string, mem(normal)], a: string, b: string, op: string, p: int64) -> { v: int64, p: int64, m: string } {
+    case bash_text@count(fa) == 0 of {
+        true -> need(concat("f", a));
+        false -> case bash_text@count(fb) == 0 of {
+            true -> need(concat("f", b));
+            false -> {
+                ea: boolean <- bash_text@nth(fa, 0) == "1";
+                eb: boolean <- bash_text@nth(fb, 0) == "1";
+                case op of {
+                    "-nt" -> result(ea and ((not eb) or bash_text@num(bash_text@nth(fa, 6)) > bash_text@num(bash_text@nth(fb, 6))), p);
+                    "-ot" -> result(eb and ((not ea) or bash_text@num(bash_text@nth(fa, 6)) < bash_text@num(bash_text@nth(fb, 6))), p);
+                    _: string -> result(ea and eb and bash_text@nth(fa, 7) == bash_text@nth(fb, 7), p)
+                }
+            }
+        }
+    }
+}
+
+fn is_op(t: string, text: string, other: string) -> boolean {
+    tag(t) != "w" and (body(t) == text or body(t) == other)
+}
+
+fn primary(ts: List[string, mem(normal)], i: int64, n: int64, cache: List[string, mem(normal)], vs: List[string, mem(normal)], pattern: boolean) -> { v: int64, p: int64, m: string } {
+    t: string <- bash_text@nth(ts, i);
+    case i >= n of {
+        true -> wrong("argument expected");
+        false -> case i + 2 < n and is_binop(bash_text@nth(ts, i + 1)) of {
+            true -> binary(case pattern of { true -> bash_match@unmark(body(t)); false -> body(t) }, body(bash_text@nth(ts, i + 1)), body(bash_text@nth(ts, i + 2)), cache, pattern, i + 3);
+            false -> case is_op(t, "(", "(") and i + 1 < n of {
+                true -> {
+                    inner: { v: int64, p: int64, m: string } <- either(ts, i + 1, n, cache, vs, pattern);
+                    case inner.v < 0 of {
+                        true -> inner;
+                        false -> case is_op(bash_text@nth(ts, inner.p), ")", ")") and inner.p < n of {
+                            true -> { v: inner.v, p: inner.p + 1, m: "" };
+                            false -> wrong("`)' expected")
+                        }
+                    }
+                };
+                false -> case is_unop(t) and i + 1 < n of {
+                    true -> unary(body(t), bash_match@unmark(body(bash_text@nth(ts, i + 1))), cache, vs, i + 2);
+                    false -> result(bash_match@unmark(body(t)) != "", i + 1)
+                }
+            }
+        }
+    }
+}
+
+fn negated(ts: List[string, mem(normal)], i: int64, n: int64, cache: List[string, mem(normal)], vs: List[string, mem(normal)], pattern: boolean) -> { v: int64, p: int64, m: string } {
+    case is_op(bash_text@nth(ts, i), "!", "!") and i + 1 < n of {
+        false -> primary(ts, i, n, cache, vs, pattern);
+        true -> {
+            r: { v: int64, p: int64, m: string } <- negated(ts, i + 1, n, cache, vs, pattern);
+            case r.v < 0 of {
+                true -> r;
+                false -> { v: 1 - r.v, p: r.p, m: "" }
+            }
+        }
+    }
+}
+
+fn both(ts: List[string, mem(normal)], i: int64, n: int64, cache: List[string, mem(normal)], vs: List[string, mem(normal)], pattern: boolean) -> { v: int64, p: int64, m: string } {
+    l: { v: int64, p: int64, m: string } <- negated(ts, i, n, cache, vs, pattern);
+    both_more(ts, l, n, cache, vs, pattern)
+}
+
+fn both_more(ts: List[string, mem(normal)], l: { v: int64, p: int64, m: string }, n: int64, cache: List[string, mem(normal)], vs: List[string, mem(normal)], pattern: boolean) -> { v: int64, p: int64, m: string } {
+    case l.v >= 0 and l.p < n and is_op(bash_text@nth(ts, l.p), "-a", "&&") of {
+        false -> l;
+        true -> {
+            r: { v: int64, p: int64, m: string } <- negated(ts, l.p + 1, n, cache, vs, pattern);
+            case r.v < 0 and not (r.v == 0 - 2 and l.v == 0) of {
+                true -> r;
+                false -> both_more(ts, { v: case l.v == 1 and r.v == 1 of { true -> 1; false -> 0 }, p: case r.v < 0 of { true -> n; false -> r.p }, m: "" }, n, cache, vs, pattern)
+            }
+        }
+    }
+}
+
+fn either(ts: List[string, mem(normal)], i: int64, n: int64, cache: List[string, mem(normal)], vs: List[string, mem(normal)], pattern: boolean) -> { v: int64, p: int64, m: string } {
+    l: { v: int64, p: int64, m: string } <- both(ts, i, n, cache, vs, pattern);
+    either_more(ts, l, n, cache, vs, pattern)
+}
+
+fn either_more(ts: List[string, mem(normal)], l: { v: int64, p: int64, m: string }, n: int64, cache: List[string, mem(normal)], vs: List[string, mem(normal)], pattern: boolean) -> { v: int64, p: int64, m: string } {
+    case l.v >= 0 and l.p < n and is_op(bash_text@nth(ts, l.p), "-o", "||") of {
+        false -> l;
+        true -> {
+            r: { v: int64, p: int64, m: string } <- both(ts, l.p + 1, n, cache, vs, pattern);
+            case r.v < 0 of {
+                true -> r;
+                false -> either_more(ts, { v: case l.v == 1 or r.v == 1 of { true -> 1; false -> 0 }, p: r.p, m: "" }, n, cache, vs, pattern)
+            }
+        }
+    }
+}
+
+fn eval(ts: List[string, mem(normal)], cache: List[string, mem(normal)], vs: List[string, mem(normal)], pattern: boolean) -> List[string, mem(normal)] {
+    n: int64 <- bash_text@count(ts);
+    case n == 0 of {
+        true -> bash_text@l3("ok", "1", "");
+        false -> {
+            r: { v: int64, p: int64, m: string } <- either(ts, 0, n, cache, vs, pattern);
+            case r.v == 0 - 2 of {
+                true -> bash_text@l2("need", r.m);
+                false -> case r.v < 0 of {
+                    true -> bash_text@l3("ok", "2", r.m);
+                    false -> case r.p < n of {
+                        true -> bash_text@l3("ok", "2", "too many arguments");
+                        false -> bash_text@l3("ok", case r.v == 1 of { true -> "0"; false -> "1" }, "")
+                    }
+                }
+            }
+        }
+    }
+}

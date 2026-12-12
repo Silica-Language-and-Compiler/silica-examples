@@ -1,0 +1,39 @@
+// bash_ask: asks the operating system, through the workers of the extensions io, path and
+// process. Each function leaves a frame for the answer on the stack, sends one request, and
+// marks the state as waiting: the machine (dangerous_bash) runs that frame when the answer has
+// come, with the answer in r as: "1" or "0" (it worked or not), the value, the error's name,
+// the error's text, and the body.
+module bash_ask;
+
+use io;
+use path_fs;
+use process;
+use bash_text;
+use bash_vars;
+
+export sys/4;
+export file/6;
+export path/4;
+
+fn me() -> actor_ref {
+    sequence proc[concurrency]
+        a: actor_ref <- self()
+    produces
+        pure a
+    end
+}
+
+fn sys(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, frame: List[string, mem(normal)], op: atom, arg: string) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    _: boolean <- process@request(op, me(), 1, arg);
+    bash_vars@waiting(bash_vars@push(st, frame))
+}
+
+fn file(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, frame: List[string, mem(normal)], op: atom, a: int64, b: int64, text: string) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    _: boolean <- io@request(op, me(), 1, a, b, text);
+    bash_vars@waiting(bash_vars@push(st, frame))
+}
+
+fn path(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, frame: List[string, mem(normal)], op: atom, arg: string) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    _: boolean <- path_fs@request(op, me(), 1, arg);
+    bash_vars@waiting(bash_vars@push(st, frame))
+}

@@ -18,6 +18,7 @@ Small, runnable programs written in [Silica](https://github.com/Silica-Language-
 | [`route-planner`](route-planner/) | Dijkstra shortest paths and Prim's minimum spanning tree over a European road network, using the standard library's weighted graph and Brodal–Okasaki priority queue |
 | [`sensor-telemetry`](sensor-telemetry/) | Timer-driven sensor actors send `wire_etf`-encoded readings over the `(:udp)` carrier to a collector that prints a live min/max/mean dashboard |
 | [`parallel-wordcount`](parallel-wordcount/) | Map-reduce word count: one mapper actor pinned to each CPU core, merged by a reducer into totals and a top-10 list |
+| [`unix/bash`](unix/bash/) | A shell rewritten from scratch: pipelines, `if`/`while`/`for`/`case`, functions, here documents, `$( )`, `$(( ))`, `${x%.*}` and globs, as a machine with an explicit stack in one actor. It runs the other `unix` commands: `ls` is `unix/ls`, and `cd` asks `unix/cd` |
 | [`unix/cat`](unix/cat/) | `cat` rewritten from scratch with every GNU option: binary-safe, streaming in 64 KiB chunks, with the `-n`, `-b`, `-s`, `-E`, `-T` and `-v` formatting in Silica |
 | [`unix/cd`](unix/cd/) | `cd` rewritten from scratch: `-L`, `-P`, `-`, `CDPATH` and logical `..`, with a small bash and zsh function that moves the shell to the folder the Silica program finds |
 | [`unix/chmod`](unix/chmod/) | `chmod` rewritten from scratch with every GNU option: octal and symbolic modes, `-R` with `-H`/`-L`/`-P`, `-v`, `-c` and `--reference` |

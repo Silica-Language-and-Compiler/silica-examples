@@ -1,0 +1,1004 @@
+// bash_builtin: the commands that the shell runs itself, because they change the shell: its
+// variables, its current folder, the script that it is running. (echo, pwd and the like are
+// programs: those of the folders beside this one.) Frames:
+//
+//   B arguments phase a b c     a builtin; the arguments are packed, its name first
+//   Q tokens pattern known phase key     a condition (bash_cond); sets the status
+//   CT tokens phase done        [[ ]]: expands its words, then runs Q
+module bash_builtin;
+
+use io;
+use path_fs;
+use process;
+use bash_text;
+use bash_vars;
+use bash_word;
+use bash_match;
+use bash_arith;
+use bash_cond;
+use bash_printf;
+use bash_ask;
+
+export builtin/2;
+export condition/2;
+export brackets/2;
+export quote/1;
+
+fn at(s: string, i: int64) -> int64 {
+    bash_text@at(s, i)
+}
+
+fn out(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, text: string) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    bash_vars@push(st, bash_text@l3("W", "1", text))
+}
+
+fn wrong(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, name: string, message: string, code: int64) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    bash_vars@fail(st, concat(concat(name, ": "), message), code)
+}
+
+// s between single quotes, for the shell to read back.
+fn quote(s: string) -> string {
+    concat(concat("'", quote_from(s, 0, length_bytes(s), "")), "'")
+}
+
+fn quote_from(s: string, i: int64, n: int64, acc: string) -> string {
+    j: int64 <- bash_text@find(s, 39, i);
+    case j < 0 of {
+        true -> concat(acc, bash_text@slice(s, i, n));
+        false -> quote_from(s, j + 1, n, concat(concat(acc, bash_text@slice(s, i, j)), "'\\''"))
+    }
+}
+
+fn frame(args: List[string, mem(normal)], phase: string, a: string, b: string, c: string) -> List[string, mem(normal)] {
+    bash_text@l6("B", bash_text@pack(args), phase, a, b, c)
+}
+
+// A tree that runs those words as a command, each word as it is.
+fn command_tree(words: List[string, mem(normal)]) -> string {
+    bash_text@pack(bash_text@l5("s", "0", "", bash_text@pack(quote_all(words, bash_text@nil())), ""))
+}
+
+fn quote_all(ws: List[string, mem(normal)], acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case ws of {
+        []: List[string, mem(normal)] -> bash_text@rev(acc);
+        [h: string, t: List[string, mem(normal)]] -> quote_all(t, bash_text@cons(quote(h), acc))
+    }
+}
+
+fn builtin(fs: List[string, mem(normal)], st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    args: List[string, mem(normal)] <- bash_text@unpack(bash_text@nth(fs, 1));
+    name: string <- bash_text@nth(args, 0);
+    rest: List[string, mem(normal)] <- bash_text@drop(args, 1);
+    first: string <- bash_text@nth(rest, 0);
+    case st.u != "" of {
+        true -> st;
+        false -> case name of {
+            ":" -> bash_vars@status(st, 0);
+            "true" -> bash_vars@status(st, 0);
+            "false" -> bash_vars@status(st, 1);
+            "exit" -> leave(st, name, rest, "exit");
+            "return" -> leave(st, name, rest, "return");
+            "break" -> bash_vars@unwind(bash_vars@status(st, 0), concat("break:", case first == "" of { true -> "1"; false -> first }));
+            "continue" -> bash_vars@unwind(bash_vars@status(st, 0), concat("continue:", case first == "" of { true -> "1"; false -> first }));
+            "export" -> declare_start(bash_vars@status(st, 0), name, rest, "x", "");
+            "readonly" -> declare_start(bash_vars@status(st, 0), name, rest, "r", "");
+            "local" -> declare(bash_vars@status(st, 0), name, rest, "", local_mark(st));
+            "declare" -> declare_start(bash_vars@status(st, 0), name, rest, "", local_mark(st));
+            "typeset" -> declare_start(bash_vars@status(st, 0), name, rest, "", local_mark(st));
+            "unset" -> unset(bash_vars@status(st, 0), rest, "");
+            "set" -> set(st, rest);
+            "shift" -> shift(st, case first == "" of { true -> 1; false -> bash_text@num(first) });
+            "eval" -> bash_vars@push(bash_vars@status(st, 0), bash_text@l5("T", bash_text@join(rest, " "), "0", "e", bash_text@dec(bash_text@num(bash_vars@getv(st, ".base")) + bash_text@num(bash_vars@getv(st, ".line")))));
+            "let" -> let(st, rest);
+            "printf" -> printf(st, rest);
+            "trap" -> trap(st, rest);
+            "hash" -> bash_vars@status(case first == "-r" of { true -> bash_vars@vars(st, bash_vars@drop_prefix(st.v, ".hash:")); false -> st }, 0);
+            "shopt" -> bash_vars@status(st, 0);
+            "alias" -> bash_vars@status(st, 0);
+            "unalias" -> bash_vars@status(st, 0);
+            "jobs" -> bash_vars@status(st, 0);
+            "builtin" -> case first == "" of {
+                true -> bash_vars@status(st, 0);
+                false -> bash_vars@push(st, bash_text@l2("B", bash_text@pack(rest)))
+            };
+            "getopts" -> getopts(st, rest);
+            "test" -> bash_vars@push(st, bash_text@l6("Q", bash_text@pack(tagged(rest, bash_text@nil())), "0", "", "", "test"));
+            "[" -> case bash_text@nth(rest, bash_text@count(rest) - 1) == "]" of {
+                true -> bash_vars@push(st, bash_text@l6("Q", bash_text@pack(tagged(bash_text@rev(bash_text@drop(bash_text@rev(rest), 1)), bash_text@nil())), "0", "", "", "["));
+                false -> wrong(st, "[", "missing `]'", 2)
+            };
+            "exec" -> exec(st, rest);
+            "command" -> case first == "-v" or first == "-V" of {
+                true -> find(fs, st, "command");
+                false -> case first == "" of {
+                    true -> bash_vars@status(st, 0);
+                    false -> bash_vars@push(st, bash_text@l3("x", command_tree(case first == "--" of { true -> bash_text@drop(rest, 1); false -> rest }), ""))
+                }
+            };
+            "type" -> find(fs, st, "type");
+            "read" -> read(fs, st);
+            "source" -> source(fs, st);
+            "." -> source(fs, st);
+            ".main" -> source(fs, st);
+            "wait" -> wait(fs, st);
+            "cd" -> cd(fs, st);
+            _: string -> wrong(st, name, "not a shell builtin", 1)
+        }
+    }
+}
+
+// ---- leaving --------------------------------------------------------------------------------
+
+fn leave(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, name: string, rest: List[string, mem(normal)], how: string) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    first: string <- bash_text@nth(rest, 0);
+    case first == "" of {
+        true -> bash_vars@unwind(st, how);
+        false -> case bash_text@is_num(first) of {
+            true -> bash_vars@unwind(bash_vars@status(st, ((bash_text@num(first) % 256) + 256) % 256), how);
+            false -> bash_vars@unwind(wrong(st, name, concat(first, ": numeric argument required"), 2), how)
+        }
+    }
+}
+
+// ---- variables ------------------------------------------------------------------------------
+
+fn local_mark(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }) -> string {
+    depth: string <- bash_vars@getv(st, ".depth");
+    case bash_text@num(depth) > 0 of {
+        true -> concat("l", depth);
+        false -> ""
+    }
+}
+
+fn is_sorted_before(a: string, b: string) -> boolean {
+    bash_text@less(a, b)
+}
+
+fn insert(x: string, sorted: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case sorted of {
+        []: List[string, mem(normal)] -> bash_text@l1(x);
+        [h: string, t: List[string, mem(normal)]] -> case is_sorted_before(x, h) of {
+            true -> bash_text@cons(x, sorted);
+            false -> bash_text@cons(h, insert(x, t))
+        }
+    }
+}
+
+fn sort(xs: List[string, mem(normal)], acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case xs of {
+        []: List[string, mem(normal)] -> acc;
+        [h: string, t: List[string, mem(normal)]] -> sort(t, insert(h, acc))
+    }
+}
+
+fn is_plain_value(s: string, i: int64, n: int64) -> boolean {
+    case i >= n of {
+        true -> n > 0;
+        false -> {
+            c: int64 <- at(s, i);
+            case bash_text@is_name_char(c) or c == 47 or c == 46 or c == 45 or c == 58 or c == 43 or c == 44 or c == 64 or c == 37 of {
+                true -> is_plain_value(s, i + 1, n);
+                false -> false
+            }
+        }
+    }
+}
+
+// The variables as "set" and "export -p" list them: only those with the flag, when one is
+// asked for.
+fn listing(vs: List[string, mem(normal)], want: string, lead: string, acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case vs of {
+        []: List[string, mem(normal)] -> acc;
+        [h: string, t: List[string, mem(normal)]] -> {
+            name: string <- bash_vars@name_of(h);
+            value: string <- bash_vars@value_of(h);
+            case bash_text@is_name(name) and (want == "" or contains(bash_vars@flags_of(h), want)) of {
+                false -> listing(t, want, lead, acc);
+                true -> listing(t, want, lead, bash_text@cons(concat(concat(concat(concat(lead, name), "="), case lead == "" of {
+                    true -> case is_plain_value(value, 0, length_bytes(value)) of { true -> value; false -> quote(value) };
+                    false -> concat(concat("\"", value), "\"")
+                }), "\n"), acc))
+            }
+        }
+    }
+}
+
+// export, readonly, local, declare: flag is the letter to give each variable, mark what makes
+// it local.
+fn declare_start(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, name: string, rest: List[string, mem(normal)], flag: string, mark: string) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    case bash_text@count(rest) == 0 and flag != "" of {
+        true -> out(st, bash_text@join(sort(listing(st.v, flag, concat(concat("declare -", flag), " "), bash_text@nil()), bash_text@nil()), ""));
+        false -> declare(st, name, rest, flag, mark)
+    }
+}
+
+fn declare(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, name: string, rest: List[string, mem(normal)], flag: string, mark: string) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    case rest of {
+        []: List[string, mem(normal)] -> st;
+        [h: string, t: List[string, mem(normal)]] -> case starts_with(h, "-") and not bash_text@has(h, 61) of {
+            true -> case h == "-p" of {
+                true -> out(st, bash_text@join(sort(listing(st.v, flag, concat(concat("declare -", case flag == "" of { true -> "-"; false -> flag }), " "), bash_text@nil()), bash_text@nil()), ""));
+                false -> declare(st, name, t, concat(flag, case bash_text@has(h, 120) of { true -> "x"; false -> "" }), case bash_text@has(h, 103) of {
+                    true -> "";
+                    false -> case bash_text@has(h, 114) of { true -> concat("r", mark); false -> mark }
+                })
+            };
+            false -> {
+                eq: int64 <- bash_text@find(h, 61, 0);
+                var: string <- case eq < 0 of { true -> h; false -> bash_text@slice(h, 0, eq) };
+                case bash_text@is_name(var) of {
+                    false -> declare(wrong(st, name, concat(concat("`", h), "': not a valid identifier"), 1), name, t, flag, mark);
+                    true -> declare(declare_one(st, var, eq >= 0, bash_text@from(h, eq + 1), concat(flag, mark)), name, t, flag, mark)
+                }
+            }
+        }
+    }
+}
+
+fn has_local(fl: string) -> boolean {
+    bash_text@has(fl, 108)
+}
+
+fn merge_flags(old: string, add: string) -> string {
+    x: string <- case bash_text@has(old, 120) or bash_text@has(add, 120) of { true -> "x"; false -> "" };
+    r: string <- case bash_text@has(old, 114) or bash_text@has(add, 114) of { true -> "r"; false -> "" };
+    l: int64 <- bash_text@find(add, 108, 0);
+    ol: int64 <- bash_text@find(old, 108, 0);
+    concat(concat(x, r), case l >= 0 of { true -> bash_text@from(add, l); false -> case ol >= 0 of { true -> bash_text@from(old, ol); false -> "" } })
+}
+
+fn declare_one(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, var: string, has_value: boolean, value: string, add: string) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    old: string <- bash_vars@flags(st.v, var);
+    new_local: boolean <- has_local(add) and not ends_with(old, bash_text@from(add, bash_text@find(add, 108, 0)));
+    fl: string <- merge_flags(case new_local of { true -> ""; false -> old }, add);
+    case bash_text@has(old, 114) and has_value and not new_local of {
+        true -> wrong(st, var, "readonly variable", 1);
+        false -> case new_local of {
+            true -> bash_vars@vars(st, bash_text@cons(concat(concat(concat(concat(var, "="), fl), ";"), value), st.v));
+            false -> case has_value or not bash_vars@isset(st.v, var) of {
+                true -> bash_vars@vars(st, bash_vars@put(case var == "PATH" of { true -> bash_vars@drop_prefix(st.v, ".hash:"); false -> st.v }, var, fl, value));
+                false -> bash_vars@vars(st, bash_vars@put(st.v, var, fl, bash_vars@get(st.v, var)))
+            }
+        }
+    }
+}
+
+fn unset(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, rest: List[string, mem(normal)], what: string) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    case rest of {
+        []: List[string, mem(normal)] -> st;
+        [h: string, t: List[string, mem(normal)]] -> case h == "-f" or h == "-v" of {
+            true -> unset(st, t, h);
+            false -> case bash_text@has(bash_vars@flags(st.v, h), 114) and what != "-f" of {
+                true -> unset(wrong(st, "unset", concat(h, ": cannot unset: readonly variable"), 1), t, what);
+                false -> case what == "-f" or (what == "" and not bash_vars@isset(st.v, h)) of {
+                    true -> unset(bash_vars@vars(st, bash_vars@unset(st.v, concat(".fn:", h))), t, what);
+                    false -> unset(bash_vars@vars(st, bash_vars@unset(st.v, h)), t, what)
+                }
+            }
+        }
+    }
+}
+
+fn option_letter(name: string) -> string {
+    case name of {
+        "errexit" -> "e";
+        "nounset" -> "u";
+        "xtrace" -> "x";
+        "noglob" -> "f";
+        "allexport" -> "a";
+        "pipefail" -> "p";
+        "noclobber" -> "C";
+        "verbose" -> "v";
+        _: string -> ""
+    }
+}
+
+fn without(s: string, c: string) -> string {
+    i: int64 <- bash_text@find(s, at(c, 0), 0);
+    case i < 0 of {
+        true -> s;
+        false -> concat(bash_text@slice(s, 0, i), bash_text@from(s, i + 1))
+    }
+}
+
+fn set_letters(opts: string, letters: string, i: int64, n: int64, on: boolean) -> string {
+    case i >= n of {
+        true -> opts;
+        false -> {
+            c: string <- bash_text@slice(letters, i, i + 1);
+            set_letters(case on of { true -> concat(without(opts, c), c); false -> without(opts, c) }, letters, i + 1, n, on)
+        }
+    }
+}
+
+fn set(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, rest: List[string, mem(normal)]) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    case rest of {
+        []: List[string, mem(normal)] -> out(bash_vars@status(st, 0), bash_text@join(sort(listing(st.v, "", "", bash_text@nil()), bash_text@nil()), ""));
+        [_h: string, _t: List[string, mem(normal)]] -> set_args(bash_vars@status(st, 0), rest)
+    }
+}
+
+fn set_args(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, rest: List[string, mem(normal)]) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    case rest of {
+        []: List[string, mem(normal)] -> st;
+        [h: string, t: List[string, mem(normal)]] -> {
+            on: boolean <- starts_with(h, "-");
+            opts: string <- bash_vars@getv(st, ".opts");
+            case h == "--" of {
+                true -> bash_vars@setv(st, "@", bash_text@pack(t));
+                false -> case h == "-" of {
+                    true -> bash_vars@setv(bash_vars@setv(st, ".opts", without(without(opts, "x"), "v")), "@", bash_text@pack(t));
+                    false -> case (on or starts_with(h, "+")) and length_bytes(h) > 1 of {
+                        false -> bash_vars@setv(st, "@", bash_text@pack(rest));
+                        true -> case h == "-o" or h == "+o" of {
+                            true -> case option_letter(bash_text@nth(t, 0)) == "" of {
+                                true -> wrong(st, "set", concat(bash_text@nth(t, 0), ": invalid option name"), 2);
+                                false -> set_args(bash_vars@setv(st, ".opts", set_letters(opts, option_letter(bash_text@nth(t, 0)), 0, 1, on)), bash_text@drop(t, 1))
+                            };
+                            false -> set_args(bash_vars@setv(st, ".opts", set_letters(opts, h, 1, length_bytes(h), on)), t)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn shift(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, n: int64) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    ps: List[string, mem(normal)] <- bash_text@unpack(bash_vars@getv(st, "@"));
+    case n < 0 or n > bash_text@count(ps) of {
+        true -> bash_vars@status(st, 1);
+        false -> bash_vars@status(bash_vars@setv(st, "@", bash_text@pack(bash_text@drop(ps, n))), 0)
+    }
+}
+
+fn let(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, rest: List[string, mem(normal)]) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    case rest of {
+        []: List[string, mem(normal)] -> st;
+        [h: string, t: List[string, mem(normal)]] -> {
+            a: { v: List[string, mem(normal)], n: int64, p: int64, e: string } <- bash_arith@eval(st.v, h);
+            case a.e != "" of {
+                true -> wrong(st, "let", a.e, 1);
+                false -> let(bash_vars@status(bash_vars@vars(st, a.v), case a.n == 0 of { true -> 1; false -> 0 }), t)
+            }
+        }
+    }
+}
+
+fn printf(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, rest: List[string, mem(normal)]) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    to_var: boolean <- bash_text@nth(rest, 0) == "-v";
+    args: List[string, mem(normal)] <- case to_var of { true -> bash_text@drop(rest, 2); false -> case bash_text@nth(rest, 0) == "--" of { true -> bash_text@drop(rest, 1); false -> rest } };
+    r: List[string, mem(normal)] <- bash_printf@format(args);
+    done: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } <- case bash_text@nth(r, 2) == "" of {
+        true -> bash_vars@status(st, 0);
+        false -> wrong(st, "printf", bash_text@nth(r, 2), 1)
+    };
+    case bash_text@count(args) == 0 of {
+        true -> wrong(st, "printf", "usage: printf [-v var] format [arguments]", 2);
+        false -> case to_var of {
+            true -> bash_vars@assign(done, bash_text@nth(rest, 1), bash_text@nth(r, 0));
+            false -> out(done, bash_text@nth(r, 0))
+        }
+    }
+}
+
+// Only the trap for the shell's end is kept: the others are accepted and never run.
+fn trap(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, rest: List[string, mem(normal)]) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    action: string <- bash_text@nth(rest, 0);
+    case bash_text@count(rest) < 2 of {
+        true -> bash_vars@status(st, 0);
+        false -> case trap_has_exit(bash_text@drop(rest, 1)) of {
+            true -> bash_vars@status(bash_vars@setv(st, ".trap", case action == "-" of { true -> ""; false -> action }), 0);
+            false -> bash_vars@status(st, 0)
+        }
+    }
+}
+
+fn trap_has_exit(names: List[string, mem(normal)]) -> boolean {
+    case names of {
+        []: List[string, mem(normal)] -> false;
+        [h: string, t: List[string, mem(normal)]] -> case h == "EXIT" or h == "0" of {
+            true -> true;
+            false -> trap_has_exit(t)
+        }
+    }
+}
+
+fn getopts(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, rest: List[string, mem(normal)]) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    spec: string <- bash_text@nth(rest, 0);
+    var: string <- bash_text@nth(rest, 1);
+    params: List[string, mem(normal)] <- case bash_text@count(rest) > 2 of { true -> bash_text@drop(rest, 2); false -> bash_text@unpack(bash_vars@getv(st, "@")) };
+    ind0: int64 <- bash_text@num(bash_vars@getv(st, "OPTIND"));
+    ind: int64 <- case ind0 < 1 of { true -> 1; false -> ind0 };
+    arg: string <- bash_text@nth(params, ind - 1);
+    pos0: int64 <- bash_text@num(bash_vars@getv(st, ".optpos"));
+    n: int64 <- length_bytes(arg);
+    case pos0 == 0 and (ind > bash_text@count(params) or n < 2 or not starts_with(arg, "-") or arg == "--") of {
+        true -> bash_vars@status(bash_vars@setv(bash_vars@setv(bash_vars@setv(st, var, "?"), "OPTIND", bash_text@dec(case arg == "--" of { true -> ind + 1; false -> ind })), ".optpos", "0"), 1);
+        false -> {
+            pos: int64 <- case pos0 == 0 of { true -> 1; false -> pos0 };
+            c: string <- bash_text@slice(arg, pos, pos + 1);
+            where: int64 <- bash_text@find(spec, at(c, 0), 0);
+            silent: boolean <- starts_with(spec, ":");
+            takes: boolean <- where >= 0 and where + 1 < length_bytes(spec) and at(spec, where + 1) == 58;
+            last: boolean <- pos + 1 >= n;
+            moved: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } <- bash_vars@setv(bash_vars@setv(st, "OPTIND", bash_text@dec(case last or takes of { true -> ind + 1; false -> ind })), ".optpos", case last or takes of { true -> "0"; false -> bash_text@dec(pos + 1) });
+            case where < 0 or c == ":" of {
+                true -> case silent of {
+                    true -> bash_vars@status(bash_vars@setv(bash_vars@setv(moved, var, "?"), "OPTARG", c), 0);
+                    false -> bash_vars@setv(bash_vars@vars(wrong(bash_vars@status(moved, 0), bash_vars@getv(st, "0"), concat("illegal option -- ", c), 0), bash_vars@unset(moved.v, "OPTARG")), var, "?")
+                };
+                false -> case takes of {
+                    false -> bash_vars@status(bash_vars@setv(bash_vars@vars(moved, bash_vars@unset(moved.v, "OPTARG")), var, c), 0);
+                    true -> case not last of {
+                        true -> bash_vars@status(bash_vars@setv(bash_vars@setv(moved, var, c), "OPTARG", bash_text@from(arg, pos + 1)), 0);
+                        false -> case ind + 1 > bash_text@count(params) of {
+                            true -> case silent of {
+                                true -> bash_vars@status(bash_vars@setv(bash_vars@setv(moved, var, ":"), "OPTARG", c), 0);
+                                false -> bash_vars@setv(wrong(bash_vars@status(moved, 0), bash_vars@getv(st, "0"), concat("option requires an argument -- ", c), 0), var, "?")
+                            };
+                            false -> bash_vars@status(bash_vars@setv(bash_vars@setv(bash_vars@setv(moved, var, c), "OPTARG", bash_text@nth(params, ind)), "OPTIND", bash_text@dec(ind + 2)), 0)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- exec, command, type --------------------------------------------------------------------
+
+fn drop_frame(k: List[string, mem(normal)], kind: string, seen: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case k of {
+        []: List[string, mem(normal)] -> bash_text@rev(seen);
+        [h: string, t: List[string, mem(normal)]] -> case starts_with(h, kind) of {
+            true -> bash_text@app(bash_text@rev(seen), t);
+            false -> drop_frame(t, kind, bash_text@cons(h, seen))
+        }
+    }
+}
+
+// exec with no command keeps its redirections: the frame that would undo them is taken away.
+// With a command, the shell runs it and ends with its status.
+fn exec(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, rest: List[string, mem(normal)]) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    case bash_text@count(rest) == 0 of {
+        true -> bash_vars@status({ v: st.v, k: drop_frame(st.k, bash_text@pack(bash_text@l1("RU")), bash_text@nil()), r: st.r, u: st.u, w: st.w }, 0);
+        false -> bash_vars@push(bash_vars@push(st, bash_text@l1("xit")), bash_text@l3("x", command_tree(rest), ""))
+    }
+}
+
+// B arguments phase names: "type" and "command -v" say what each name is.
+fn find(fs: List[string, mem(normal)], st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, how: string) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    args: List[string, mem(normal)] <- bash_text@unpack(bash_text@nth(fs, 1));
+    case bash_text@nth(fs, 2) of {
+        "" -> find_next(bash_vars@status(st, 0), args, bash_text@drop(args, case how == "command" of { true -> 2; false -> 1 }), how);
+        "1" -> find_found(st, args, bash_text@unpack(bash_text@nth(fs, 3)), how);
+        _: string -> find_next(st, args, bash_text@unpack(bash_text@nth(fs, 3)), how)
+    }
+}
+
+// The path of the first of names is in st.r, or "".
+fn find_found(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, args: List[string, mem(normal)], names: List[string, mem(normal)], how: string) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    name: string <- bash_text@nth(names, 0);
+    path: string <- bash_text@nth(st.r, 0);
+    next: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } <- bash_vars@push(st, frame(args, "2", bash_text@pack(bash_text@drop(names, 1)), "", ""));
+    case path == "" of {
+        true -> case how == "type" of {
+            true -> wrong(next, "type", concat(name, ": not found"), 1);
+            false -> bash_vars@status(next, 1)
+        };
+        false -> out(next, case how == "type" of { true -> concat(concat(concat(name, " is "), path), "\n"); false -> concat(path, "\n") })
+    }
+}
+
+fn find_next(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, args: List[string, mem(normal)], names: List[string, mem(normal)], how: string) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    case names of {
+        []: List[string, mem(normal)] -> st;
+        [h: string, t: List[string, mem(normal)]] -> find_one(st, args, h, bash_text@pack(t), how)
+    }
+}
+
+fn find_one(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, args: List[string, mem(normal)], name: string, rest: string, how: string) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    after: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } <- bash_vars@push(st, frame(args, "2", rest, "", ""));
+    case bash_vars@isset(st.v, concat(".fn:", name)) of {
+        true -> out(after, case how == "type" of { true -> concat(name, " is a function\n"); false -> concat(name, "\n") });
+        false -> case is_builtin_name(name) of {
+            true -> out(after, case how == "type" of { true -> concat(name, " is a shell builtin\n"); false -> concat(name, "\n") });
+            false -> bash_vars@push(bash_vars@push(st, frame(args, "1", bash_text@pack(bash_text@cons(name, bash_text@unpack(rest))), "", "")), bash_text@l2("RS", name))
+        }
+    }
+}
+
+fn is_builtin_name(name: string) -> boolean {
+    case name of {
+        ":" -> true; "true" -> true; "false" -> true; "exit" -> true; "export" -> true; "unset" -> true;
+        "readonly" -> true; "set" -> true; "shift" -> true; "return" -> true; "break" -> true;
+        "continue" -> true; "eval" -> true; "source" -> true; "." -> true; "read" -> true;
+        "local" -> true; "declare" -> true; "typeset" -> true; "test" -> true; "[" -> true;
+        "printf" -> true; "wait" -> true; "exec" -> true; "command" -> true; "type" -> true;
+        "cd" -> true; "trap" -> true; "let" -> true; "builtin" -> true; "hash" -> true;
+        "shopt" -> true; "getopts" -> true; "alias" -> true; "unalias" -> true; "jobs" -> true;
+        _: string -> false
+    }
+}
+
+// ---- read -----------------------------------------------------------------------------------
+
+fn option_value(rest: List[string, mem(normal)], opt: string, otherwise: string) -> string {
+    case rest of {
+        []: List[string, mem(normal)] -> otherwise;
+        [h: string, t: List[string, mem(normal)]] -> case h == opt of {
+            true -> bash_text@nth(t, 0);
+            false -> case starts_with(h, "-") of {
+                true -> option_value(t, opt, otherwise);
+                false -> otherwise
+            }
+        }
+    }
+}
+
+// The names after read's options.
+fn read_names(rest: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case rest of {
+        []: List[string, mem(normal)] -> rest;
+        [h: string, t: List[string, mem(normal)]] -> case starts_with(h, "-") and length_bytes(h) > 1 of {
+            false -> rest;
+            true -> case h == "-p" or h == "-d" or h == "-n" or h == "-N" or h == "-t" or h == "-u" or h == "-a" of {
+                true -> read_names(bash_text@drop(t, 1));
+                false -> read_names(t)
+            }
+        }
+    }
+}
+
+fn read_raw(rest: List[string, mem(normal)]) -> boolean {
+    case rest of {
+        []: List[string, mem(normal)] -> false;
+        [h: string, t: List[string, mem(normal)]] -> case starts_with(h, "-") and length_bytes(h) > 1 of {
+            false -> false;
+            true -> case bash_text@has(h, 114) and h != "-p" and h != "-d" and h != "-n" and h != "-u" and h != "-t" and h != "-a" and h != "-N" of {
+                true -> true;
+                false -> case h == "-p" or h == "-d" or h == "-n" or h == "-N" or h == "-t" or h == "-u" or h == "-a" of {
+                    true -> read_raw(bash_text@drop(t, 1));
+                    false -> read_raw(t)
+                }
+            }
+        }
+    }
+}
+
+fn unslash(s: string, i: int64, n: int64, acc: string) -> string {
+    j: int64 <- bash_text@find(s, 92, i);
+    case j < 0 of {
+        true -> concat(acc, bash_text@slice(s, i, n));
+        false -> case j + 1 < n of {
+            true -> unslash(s, j + 2, n, concat(concat(acc, bash_text@slice(s, i, j)), bash_text@slice(s, j + 1, j + 2)));
+            false -> concat(acc, bash_text@slice(s, i, j))
+        }
+    }
+}
+
+fn is_ifs_space(ifs: string, c: int64) -> boolean {
+    bash_text@has(ifs, c) and (c == 32 or c == 9 or c == 10)
+}
+
+fn skip_space(s: string, i: int64, n: int64, ifs: string) -> int64 {
+    case i < n of {
+        true -> case is_ifs_space(ifs, at(s, i)) of {
+            true -> skip_space(s, i + 1, n, ifs);
+            false -> i
+        };
+        false -> i
+    }
+}
+
+fn field_end(s: string, i: int64, n: int64, ifs: string) -> int64 {
+    case i < n of {
+        true -> case bash_text@has(ifs, at(s, i)) of {
+            true -> i;
+            false -> field_end(s, i + 1, n, ifs)
+        };
+        false -> i
+    }
+}
+
+fn trim_end(s: string, n: int64, ifs: string) -> string {
+    case n > 0 of {
+        false -> "";
+        true -> case is_ifs_space(ifs, at(s, n - 1)) of {
+            true -> trim_end(s, n - 1, ifs);
+            false -> bash_text@slice(s, 0, n)
+        }
+    }
+}
+
+// Where the next field starts, after the one that ends at stop: past the white space of $IFS
+// and one other character of it.
+fn field_next(line: string, stop: int64, n: int64, ifs: string) -> int64 {
+    after: int64 <- skip_space(line, stop, n, ifs);
+    case after < n and bash_text@has(ifs, at(line, after)) and not is_ifs_space(ifs, at(line, after)) of {
+        true -> skip_space(line, after + 1, n, ifs);
+        false -> after
+    }
+}
+
+// Gives the names the fields of the line; the last name gets all that is left.
+fn read_assign(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, names: List[string, mem(normal)], line: string, i: int64, ifs: string) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    case names of {
+        []: List[string, mem(normal)] -> st;
+        [h: string, t: List[string, mem(normal)]] -> read_one(st, h, t, line, bash_text@l2(bash_text@dec(i), ifs))
+    }
+}
+
+// at_ifs: where the field starts, and $IFS.
+fn read_one(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, name: string, more: List[string, mem(normal)], line: string, at_ifs: List[string, mem(normal)]) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    ifs: string <- bash_text@nth(at_ifs, 1);
+    n: int64 <- length_bytes(line);
+    start: int64 <- skip_space(line, bash_text@num(bash_text@nth(at_ifs, 0)), n, ifs);
+    stop: int64 <- field_end(line, start, n, ifs);
+    case bash_text@count(more) == 0 of {
+        true -> bash_vars@assign(st, name, trim_end(bash_text@from(line, start), n - start, ifs));
+        false -> read_assign(bash_vars@assign(st, name, bash_text@slice(line, start, stop)), more, line, field_next(line, stop, n, ifs), ifs)
+    }
+}
+
+// B arguments phase so_far
+fn read(fs: List[string, mem(normal)], st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    args: List[string, mem(normal)] <- bash_text@unpack(bash_text@nth(fs, 1));
+    rest: List[string, mem(normal)] <- bash_text@drop(args, 1);
+    raw: boolean <- read_raw(rest);
+    delim: string <- option_value(rest, "-d", "\n");
+    count: string <- option_value(rest, "-n", option_value(rest, "-N", "1048576"));
+    prompt: string <- option_value(rest, "-p", "");
+    from: string <- option_value(rest, "-u", "0");
+    known: string <- bash_vars@fd_get(bash_vars@getv(st, ".fds"), from);
+    real: string <- case known == "" of { true -> from; false -> known };
+    ask: string <- concat(concat(concat(concat(real, " "), bash_text@dec(case delim == "" of { true -> 0; false -> at(delim, 0) })), " "), count);
+    so_far: string <- bash_text@nth(fs, 3);
+    case bash_text@nth(fs, 2) of {
+        "" -> case real == "-1" of {
+            true -> wrong(st, "read", "read error: 0: Bad file descriptor", 1);
+            false -> case prompt == "" of {
+                true -> bash_ask@sys(st, frame(args, "r", "", "", ""), :read_until, ask);
+                false -> bash_vars@push(bash_vars@push(st, frame(args, "p", "", "", "")), bash_text@l3("W", "2", prompt))
+            }
+        };
+        "p" -> bash_ask@sys(st, frame(args, "r", "", "", ""), :read_until, ask);
+        _: string -> {
+            got: string <- bash_text@nth(process@fields(bash_text@nth(st.r, 4)), 0);
+            ended: boolean <- bash_text@nth(st.r, 0) != "1" or got == "";
+            whole: boolean <- ends_with(got, delim) and delim != "";
+            text: string <- concat(so_far, case whole of { true -> bash_text@slice(got, 0, length_bytes(got) - 1); false -> got });
+            case (not raw) and whole and ends_with(text, "\\") and not ends_with(text, "\\\\") of {
+                true -> bash_ask@sys(st, frame(args, "r", bash_text@slice(text, 0, length_bytes(text) - 1), "", ""), :read_until, ask);
+                false -> {
+                    line: string <- case raw of { true -> text; false -> unslash(text, 0, length_bytes(text), "") };
+                    names: List[string, mem(normal)] <- read_names(rest);
+                    set: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } <- case bash_text@count(names) == 0 of {
+                        true -> bash_vars@assign(st, "REPLY", line);
+                        false -> read_assign(st, names, line, 0, bash_word@ifs_of(st.v))
+                    };
+                    case set.u != "" of {
+                        true -> set;
+                        false -> bash_vars@status(set, case ended of { true -> 1; false -> 0 })
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- source, wait ---------------------------------------------------------------------------
+
+// B arguments phase descriptor text
+fn source(fs: List[string, mem(normal)], st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    args: List[string, mem(normal)] <- bash_text@unpack(bash_text@nth(fs, 1));
+    file: string <- bash_text@nth(args, 1);
+    fd: string <- bash_text@nth(fs, 3);
+    held: string <- bash_text@nth(fs, 4);
+    ok: boolean <- bash_text@nth(st.r, 0) == "1";
+    case bash_text@nth(fs, 2) of {
+        "" -> case file == "" of {
+            true -> wrong(st, bash_text@nth(args, 0), "filename argument required", 2);
+            false -> bash_ask@file(st, frame(args, "1", "", "", ""), :open, 0, 0, file)
+        };
+        "1" -> case ok of {
+            false -> case bash_text@nth(args, 0) == ".main" of {
+                true -> bash_vars@push(bash_vars@status(st, 127), bash_text@l3("W", "2", concat(concat(concat("bash: ", file), ": "), concat(bash_text@nth(st.r, 3), "\n"))));
+                false -> wrong(st, file, bash_text@nth(st.r, 3), 1)
+            };
+            true -> bash_ask@file(st, frame(args, "2", bash_text@nth(st.r, 1), "", ""), :read, bash_text@num(bash_text@nth(st.r, 1)), 1048576, "")
+        };
+        "2" -> case ok and bash_text@num(bash_text@nth(st.r, 1)) > 0 of {
+            true -> bash_ask@file(st, frame(args, "2", fd, concat(held, io@text(bash_text@nth(st.r, 4))), ""), :read, bash_text@num(fd), 1048576, "");
+            false -> bash_ask@file(st, frame(args, case ok of { true -> "3"; false -> "4" }, fd, case ok of { true -> held; false -> bash_text@nth(st.r, 3) }, ""), :close, bash_text@num(fd), 0, "")
+        };
+        "4" -> wrong(st, file, held, 1);
+        _: string -> {
+            run: List[string, mem(normal)] <- bash_text@l5("T", held, "0", case bash_text@nth(args, 0) == ".main" of { true -> "m"; false -> "s" }, "1");
+            case bash_text@count(args) > 2 of {
+                false -> bash_vars@push(bash_vars@status(st, 0), run);
+                true -> bash_vars@push(bash_vars@setv(bash_vars@push(bash_vars@status(st, 0), bash_text@l2("VR", bash_text@pack(bash_text@l1(concat("@=;", bash_vars@getv(st, "@")))))), "@", bash_text@pack(bash_text@drop(args, 2))), run)
+            }
+        }
+    }
+}
+
+fn words(s: string, i: int64, n: int64, acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case i >= n of {
+        true -> bash_text@rev(acc);
+        false -> {
+            sp: int64 <- bash_text@find(s, 32, i);
+            stop: int64 <- case sp < 0 of { true -> n; false -> sp };
+            words(s, stop + 1, n, case stop > i of { true -> bash_text@cons(bash_text@slice(s, i, stop), acc); false -> acc })
+        }
+    }
+}
+
+fn without_word(ws: List[string, mem(normal)], w: string, acc: string) -> string {
+    case ws of {
+        []: List[string, mem(normal)] -> acc;
+        [h: string, t: List[string, mem(normal)]] -> without_word(t, w, case h == w of { true -> acc; false -> concat(concat(acc, " "), h) })
+    }
+}
+
+// The status of the program that was waited for, from the answer in st.r.
+fn wait_result(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, pid: string, how: List[string, mem(normal)]) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    case bash_text@nth(st.r, 0) == "1" of {
+        false -> wrong(st, "wait", concat(concat("pid ", pid), " is not a child of this shell"), 127);
+        true -> case bash_text@nth(how, 0) == "signaled" of {
+            true -> bash_vars@status(st, 128 + bash_text@num(bash_text@nth(how, 1)));
+            false -> bash_vars@status(st, bash_text@num(bash_text@nth(how, 1)))
+        }
+    }
+}
+
+// B arguments phase pids pid
+fn wait(fs: List[string, mem(normal)], st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    args: List[string, mem(normal)] <- bash_text@unpack(bash_text@nth(fs, 1));
+    jobs: string <- bash_vars@getv(st, ".jobs");
+    case bash_text@nth(fs, 2) == "" of {
+        true -> wait_next(bash_vars@status(st, 0), args, case bash_text@count(args) > 1 of { true -> bash_text@drop(args, 1); false -> words(jobs, 0, length_bytes(jobs), bash_text@nil()) });
+        false -> wait_next(wait_result(bash_vars@setv(st, ".jobs", without_word(words(jobs, 0, length_bytes(jobs), bash_text@nil()), bash_text@nth(fs, 4), "")), bash_text@nth(fs, 4), process@fields(bash_text@nth(st.r, 4))), args, bash_text@unpack(bash_text@nth(fs, 3)))
+    }
+}
+
+// Waits for the first of pids; with none left, "wait" without arguments has status 0.
+fn wait_next(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, args: List[string, mem(normal)], pids: List[string, mem(normal)]) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    case pids of {
+        []: List[string, mem(normal)] -> case bash_text@count(args) > 1 of {
+            true -> st;
+            false -> bash_vars@status(st, 0)
+        };
+        [h: string, t: List[string, mem(normal)]] -> wait_for(st, args, h, bash_text@pack(t))
+    }
+}
+
+fn wait_for(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, args: List[string, mem(normal)], pid: string, rest: string) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    bash_ask@sys(st, frame(args, "1", rest, pid, ""), :wait, pid)
+}
+
+// ---- cd -------------------------------------------------------------------------------------
+//
+// The folder is found by the program of unix/cd, as its cd.sh has it: started with --shell it
+// prints a letter (p when the shell is to print the folder), the path, and an x. The shell
+// then goes there itself. Without that program, the shell goes to the folder as it is named.
+
+fn exported(vs: List[string, mem(normal)], names: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case names of {
+        []: List[string, mem(normal)] -> vs;
+        [h: string, t: List[string, mem(normal)]] -> case bash_vars@isset(vs, h) and not bash_text@has(bash_vars@flags(vs, h), 120) of {
+            true -> exported(bash_vars@put(vs, h, concat("x", bash_vars@flags(vs, h)), bash_vars@get(vs, h)), t);
+            false -> exported(vs, t)
+        }
+    }
+}
+
+fn spawn_fds(ws: List[string, mem(normal)], acc: List[string, mem(normal)]) -> string {
+    case ws of {
+        []: List[string, mem(normal)] -> bash_text@join(bash_text@rev(acc), " ");
+        [h: string, t: List[string, mem(normal)]] -> case ends_with(h, "=-1") and not (starts_with(h, "0=") or starts_with(h, "1=") or starts_with(h, "2=")) of {
+            true -> spawn_fds(t, acc);
+            false -> spawn_fds(t, bash_text@cons(h, acc))
+        }
+    }
+}
+
+// The argument of :spawn for the program of unix/cd, which reads these variables whether or
+// not they are exported.
+fn cd_spawn(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, program: string, map: string, argv: List[string, mem(normal)]) -> string {
+    fds: string <- spawn_fds(words(map, 0, length_bytes(map), bash_text@nil()), bash_text@nil());
+    head: List[string, mem(normal)] <- bash_text@l4(program, "i", fds, bash_text@dec(bash_text@count(argv)));
+    env: List[string, mem(normal)] <- bash_vars@env(exported(st.v, bash_text@l4("PWD", "OLDPWD", "HOME", "CDPATH")));
+    process@pack(bash_text@app(head, bash_text@app(argv, env)))
+}
+
+fn cd_plain(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, rest: List[string, mem(normal)]) -> string {
+    case bash_text@count(rest) == 0 of {
+        true -> bash_vars@getv(st, "HOME");
+        false -> case bash_text@nth(rest, 0) == "-" of {
+            true -> bash_vars@getv(st, "OLDPWD");
+            false -> bash_text@nth(rest, bash_text@count(rest) - 1)
+        }
+    }
+}
+
+// Goes to the folder as it is named, without the program.
+fn cd_direct(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, args: List[string, mem(normal)]) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    plain: string <- cd_plain(st, bash_text@drop(args, 1));
+    bash_ask@sys(st, frame(args, "f1", plain, "", ""), :chdir, plain)
+}
+
+// B arguments phase a b c
+fn cd(fs: List[string, mem(normal)], st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    args: List[string, mem(normal)] <- bash_text@unpack(bash_text@nth(fs, 1));
+    case bash_text@nth(fs, 2) of {
+        "" -> case bash_vars@getv(st, ".unix") == "" of {
+            true -> cd_direct(st, args);
+            false -> bash_ask@sys(st, frame(args, "1", "", "", ""), :temp, bash_vars@getv(st, ".tmp"))
+        };
+        "1" -> cd_start(st, args);
+        "2" -> cd_started(st, args, bash_text@nth(fs, 3), bash_text@nth(fs, 4));
+        "3" -> cd_waited(st, args, bash_text@nth(fs, 3), bash_text@nth(fs, 4));
+        "4" -> cd_answer(st, args, bash_text@drop(fs, 3));
+        "5" -> cd_moved(st, bash_text@nth(fs, 3), bash_text@nth(fs, 4), bash_text@nth(fs, 5));
+        "f1" -> case bash_text@nth(st.r, 0) == "1" of {
+            false -> wrong(st, "cd", concat(concat(bash_text@nth(fs, 3), ": "), bash_text@nth(st.r, 3)), 1);
+            true -> bash_ask@sys(st, frame(args, "f2", bash_text@nth(fs, 3), "", ""), :cwd, "")
+        };
+        _: string -> cd_arrived(st, case bash_text@nth(st.r, 0) == "1" of { true -> process@text(bash_text@nth(st.r, 4)); false -> bash_text@nth(fs, 3) })
+    }
+}
+
+fn cd_arrived(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, where: string) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    old: string <- bash_vars@getv(st, "PWD");
+    bash_vars@status(bash_vars@assign(bash_vars@assign(st, "OLDPWD", old), "PWD", where), 0)
+}
+
+// The file for the program's answer is there: starts the program.
+fn cd_start(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, args: List[string, mem(normal)]) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    ends: List[string, mem(normal)] <- process@fields(bash_text@nth(st.r, 4));
+    program: string <- concat(bash_vars@getv(st, ".unix"), "/cd/.silica-build/cd/cd");
+    map: string <- bash_vars@fd_set(bash_vars@getv(st, ".fds"), "1", bash_text@nth(ends, 0));
+    argv: List[string, mem(normal)] <- bash_text@cons("cd", bash_text@cons("--shell", bash_text@drop(args, 1)));
+    case bash_text@nth(st.r, 0) == "1" of {
+        false -> cd_direct(st, args);
+        true -> bash_ask@sys(st, frame(args, "2", bash_text@nth(ends, 0), bash_text@nth(ends, 1), ""), :spawn, cd_spawn(st, program, map, argv))
+    }
+}
+
+fn cd_started(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, args: List[string, mem(normal)], w: string, r: string) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    case bash_text@nth(st.r, 0) == "1" of {
+        true -> bash_ask@sys(st, frame(args, "3", w, r, ""), :wait, bash_text@nth(st.r, 1));
+        false -> cd_direct(bash_vars@push(st, bash_text@l3("RU", bash_vars@getv(st, ".fds"), bash_text@pack(bash_text@l2(w, r)))), args)
+    }
+}
+
+fn cd_waited(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, args: List[string, mem(normal)], w: string, r: string) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    how: List[string, mem(normal)] <- process@fields(bash_text@nth(st.r, 4));
+    code: string <- case bash_text@nth(st.r, 0) == "1" and bash_text@nth(how, 0) == "exited" of { true -> bash_text@nth(how, 1); false -> "1" };
+    bash_ask@file(st, frame(args, "4", w, r, code), :read, bash_text@num(r), 1048576, "")
+}
+
+// abc: the two descriptors and the program's status.
+fn cd_answer(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, args: List[string, mem(normal)], abc: List[string, mem(normal)]) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    text: string <- case bash_text@nth(st.r, 0) == "1" of { true -> io@text(bash_text@nth(st.r, 4)); false -> "" };
+    n: int64 <- length_bytes(text);
+    code: string <- bash_text@nth(abc, 2);
+    closing: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } <- bash_vars@push(st, bash_text@l3("RU", bash_vars@getv(st, ".fds"), bash_text@pack(bash_text@l2(bash_text@nth(abc, 0), bash_text@nth(abc, 1)))));
+    case n > 2 and (starts_with(text, "p/") or starts_with(text, "q/")) and ends_with(text, "x") of {
+        true -> bash_ask@sys(closing, frame(args, "5", bash_text@slice(text, 1, n - 1), bash_text@slice(text, 0, 1), code), :chdir, bash_text@slice(text, 1, n - 1));
+        false -> bash_vars@status(closing, case code == "0" of { true -> 1; false -> bash_text@num(code) })
+    }
+}
+
+fn cd_moved(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, where: string, show: string, code: string) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    old: string <- bash_vars@getv(st, "PWD");
+    moved: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } <- bash_vars@status(bash_vars@assign(bash_vars@assign(st, "OLDPWD", old), "PWD", where), bash_text@num(code));
+    case bash_text@nth(st.r, 0) == "1" of {
+        false -> wrong(st, "cd", concat(concat(where, ": "), bash_text@nth(st.r, 3)), 1);
+        true -> case show == "p" of {
+            true -> out(moved, concat(where, "\n"));
+            false -> moved
+        }
+    }
+}
+
+// ---- conditions -----------------------------------------------------------------------------
+
+fn tagged(args: List[string, mem(normal)], acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case args of {
+        []: List[string, mem(normal)] -> bash_text@rev(acc);
+        [h: string, t: List[string, mem(normal)]] -> tagged(t, bash_text@cons(concat("?", h), acc))
+    }
+}
+
+fn kind_letter(kind: atom) -> string {
+    case kind of {
+        :file -> "f";
+        :dir -> "d";
+        :symlink -> "l";
+        :fifo -> "p";
+        :socket -> "s";
+        :char_device -> "c";
+        :block_device -> "b";
+        _: atom -> "?"
+    }
+}
+
+fn stat_info(body: string) -> string {
+    s: { name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, dev: int64, ino: int64, identity: string, rdev: int64, modified_ns: int64, accessed_ns: int64, changed_ns: int64, blocks: int64, error: string } <- path_fs@stat(body);
+    case s.kind == :missing of {
+        true -> bash_text@pack(bash_text@l1("0"));
+        false -> bash_text@pack(bash_text@cons("1", bash_text@cons(kind_letter(s.kind), bash_text@l6(bash_text@dec(s.mode), bash_text@dec(s.size), bash_text@dec(s.uid), bash_text@dec(s.gid), bash_text@dec(s.modified_ns), s.identity))))
+    }
+}
+
+fn terminal_info(body: string) -> string {
+    d: { kind: atom, dev: int64, inode: int64, size: int64, position: int64, append: boolean, terminal: boolean } <- io@description(body);
+    bash_text@pack(bash_text@l1(case d.terminal of { true -> "1"; false -> "0" }))
+}
+
+// Q tokens pattern known phase key who
+fn condition(fs: List[string, mem(normal)], st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    key: string <- bash_text@nth(fs, 5);
+    who: string <- bash_text@nth(fs, 6);
+    ok: boolean <- bash_text@nth(st.r, 0) == "1";
+    known: List[string, mem(normal)] <- case bash_text@nth(fs, 4) == "1" of {
+        false -> bash_text@unpack(bash_text@nth(fs, 3));
+        true -> bash_text@cons(bash_text@pack(bash_text@l2(key, case ok of {
+            false -> bash_text@pack(bash_text@l1("0"));
+            true -> case starts_with(key, "t") of { true -> terminal_info(bash_text@nth(st.r, 4)); false -> stat_info(bash_text@nth(st.r, 4)) }
+        })), bash_text@unpack(bash_text@nth(fs, 3)))
+    };
+    r: List[string, mem(normal)] <- bash_cond@eval(bash_text@unpack(bash_text@nth(fs, 1)), known, st.v, bash_text@nth(fs, 2) == "1");
+    case st.u != "" of {
+        true -> st;
+        false -> case bash_text@nth(r, 0) == "need" of {
+            false -> case bash_text@nth(r, 2) == "" of {
+                true -> bash_vars@status(st, bash_text@num(bash_text@nth(r, 1)));
+                false -> wrong(st, who, bash_text@nth(r, 2), bash_text@num(bash_text@nth(r, 1)))
+            };
+            true -> {
+                want: string <- bash_text@nth(r, 1);
+                next: List[string, mem(normal)] <- bash_text@cons("Q", bash_text@l6(bash_text@nth(fs, 1), bash_text@nth(fs, 2), bash_text@pack(known), "1", want, who));
+                what: string <- bash_text@from(want, 1);
+                fd: string <- bash_vars@fd_get(bash_vars@getv(st, ".fds"), what);
+                case bash_text@slice(want, 0, 1) of {
+                    "t" -> bash_ask@file(st, next, :describe, bash_text@num(case fd == "" of { true -> what; false -> fd }), 0, "");
+                    "l" -> bash_ask@path(st, next, :stat, what);
+                    _: string -> bash_ask@path(st, next, :stat_follow, what)
+                }
+            }
+        }
+    }
+}
+
+fn is_operator_word(w: string) -> boolean {
+    n: int64 <- length_bytes(w);
+    w == "!" or w == "=" or w == "==" or w == "!=" or w == "=~" or (n == 2 and starts_with(w, "-") and bash_text@has("efdrwxsLhpSbcgukOGNzntv", at(w, 1))) or (n == 3 and (w == "-eq" or w == "-ne" or w == "-lt" or w == "-le" or w == "-gt" or w == "-ge" or w == "-nt" or w == "-ot" or w == "-ef"))
+}
+
+// CT tokens phase done
+fn brackets(fs: List[string, mem(normal)], st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    done: List[string, mem(normal)] <- bash_text@unpack(bash_text@nth(fs, 3));
+    case st.u != "" of {
+        true -> st;
+        false -> brackets_from(st, bash_text@unpack(bash_text@nth(fs, 1)), case bash_text@nth(fs, 2) == "1" of { true -> bash_text@cons(concat("w", bash_text@nth(st.r, 0)), done); false -> done })
+    }
+}
+
+// done is kept last first.
+fn brackets_from(st: { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean }, toks: List[string, mem(normal)], done: List[string, mem(normal)]) -> { v: List[string, mem(normal)], k: List[string, mem(normal)], r: List[string, mem(normal)], u: string, w: boolean } {
+    last: string <- bash_text@nth(done, 0);
+    case toks of {
+        []: List[string, mem(normal)] -> bash_vars@push(st, bash_text@cons("Q", bash_text@l6(bash_text@pack(bash_text@rev(done)), "1", "", "", "", "[[")));
+        [h: string, t: List[string, mem(normal)]] -> case starts_with(h, "o") of {
+            true -> brackets_from(st, t, bash_text@cons(h, done));
+            false -> case is_operator_word(bash_text@from(h, 1)) of {
+                true -> brackets_from(st, t, bash_text@cons(concat("?", bash_text@from(h, 1)), done));
+                false -> bash_vars@push(bash_vars@push(st, bash_text@l4("CT", bash_text@pack(t), "1", bash_text@pack(done))), bash_text@l6("E", case last == "?=" or last == "?==" or last == "?!=" of { true -> "p"; false -> "s" }, bash_text@from(h, 1), "0", "", "0"))
+            }
+        }
+    }
+}
