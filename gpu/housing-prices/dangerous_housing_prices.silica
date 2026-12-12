@@ -1,0 +1,269 @@
+// Learns to tell the price of a house from its district, on the GPU.
+//
+//   $ silica run gpu/housing-prices
+//
+// The data is housing.csv, from https://www.kaggle.com/datasets/camnugent/california-housing-prices.
+// csv.silica reads it, network.silica is the neural network, and this module sends the requests
+// to the GPU, one after the other. See README.md.
+module dangerous_housing_prices;
+
+use gpu;
+use dangerous_gpu;
+use csv;
+use network;
+
+fn last_epoch() -> int64 {
+    2000
+}
+
+fn say(s: string) -> atom {
+    sequence proc[device_io]
+        o: atom <- println(s)
+    produces
+        pure o
+    end
+}
+
+fn finish(code: int64) -> boolean {
+    sequence proc[concurrency]
+        r: boolean <- cast_exit(code)
+    produces
+        pure r
+    end
+}
+
+fn give_up(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }) -> boolean {
+    _: atom <- say(concat(concat(atom_name(r.op), " failed: "), r.error_text));
+    finish(1)
+}
+
+// ---- what is said ---------------------------------------------------------------------------
+
+fn dollars(data: string, i: int64) -> string {
+    concat("$", gpu@decimal(gpu@i32_at(data, i)))
+}
+
+fn tell_start(s: { handles: List[int64, mem(normal)], train: int64, test: int64, epoch: int64, gpu_time: int64 }) -> atom {
+    _: atom <- say(concat(concat("districts: ", gpu@decimal(s.train)), " to train on"));
+    say(concat(concat("           ", gpu@decimal(s.test)), " to test on"))
+}
+
+fn tell_epoch(epoch: int64, data: string) -> atom {
+    trained: string <- concat(concat("epoch ", gpu@decimal(epoch)), concat(": off by ", dollars(data, 0)));
+    say(concat(trained, concat(" in training, ", concat(dollars(data, 1), " in the test"))))
+}
+
+fn tell_picks(data: string, i: int64) -> atom {
+    case i == 5 of {
+        true -> :ok;
+        false -> {
+            _: atom <- say(concat(concat("guess ", dollars(data, 3 + i * 2)), concat(", price ", dollars(data, 4 + i * 2))));
+            tell_picks(data, i + 1)
+        }
+    }
+}
+
+fn tell_end(data: string, gpu_time: int64) -> boolean {
+    _1: atom <- tell_picks(data, 0);
+    _2: atom <- say(concat("always saying the mean price is off by ", dollars(data, 2)));
+    _3: atom <- say(concat("the network is off by ", dollars(data, 1)));
+    _4: atom <- say(concat(concat("GPU time: ", gpu@decimal(gpu_time / 1000000)), " ms"));
+    finish(0)
+}
+
+// ---- the steps ------------------------------------------------------------------------------
+
+// What load_file says of the file: its length.
+fn length_of(names: List[string, mem(normal)]) -> int64 {
+    case names of {
+        []: List[string, mem(normal)] -> 0;
+        [h: string, _t: List[string, mem(normal)]] -> csv@number(h, 0)
+    }
+}
+
+fn send_districts(me: actor_ref, d: { train: string, test: string }) -> boolean {
+    _1: boolean <- gpu@buffer_of(me, 1, d.train);
+    _2: boolean <- gpu@buffer_of(me, 1, d.test);
+    gpu@compile(me, 4, network@source(), :safe)
+}
+
+fn ask_buffers(me: actor_ref, sizes: List[int64, mem(normal)]) -> boolean {
+    case sizes of {
+        []: List[int64, mem(normal)] -> true;
+        [n: int64, t: List[int64, mem(normal)]] -> {
+            _: boolean <- gpu@new_buffer(me, 1, n * 4);
+            ask_buffers(me, t)
+        }
+    }
+}
+
+// After the last kernel it asks for something with an id of its own: every handle is there then.
+fn ask_kernels(me: actor_ref, library: int64, names: List[string, mem(normal)]) -> boolean {
+    case names of {
+        []: List[string, mem(normal)] -> gpu@free(me, 5, library);
+        [h: string, t: List[string, mem(normal)]] -> {
+            _: boolean <- gpu@kernel(me, 1, library, h);
+            ask_kernels(me, library, t)
+        }
+    }
+}
+
+fn ask_rest(me: actor_ref, library: int64, s: { handles: List[int64, mem(normal)], train: int64, test: int64, epoch: int64, gpu_time: int64 }) -> boolean {
+    _1: atom <- tell_start(s);
+    _2: boolean <- ask_buffers(me, network@sizes(s.train, s.test));
+    ask_kernels(me, library, network@kernels())
+}
+
+// The next 250 epochs, and how good the network is after them.
+fn train_more(me: actor_ref, s: { handles: List[int64, mem(normal)], train: int64, test: int64, epoch: int64, gpu_time: int64 }) -> boolean {
+    gpu@run(me, 7, concat(network@epochs(s.handles, s.train, s.epoch + 1, s.epoch + 250), network@score(s.handles, s.train, s.test)))
+}
+
+fn look(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }, me: actor_ref, s: { handles: List[int64, mem(normal)], train: int64, test: int64, epoch: int64, gpu_time: int64 }) -> boolean {
+    _: atom <- tell_epoch(s.epoch, r.data);
+    case s.epoch >= last_epoch() of {
+        true -> tell_end(r.data, s.gpu_time);
+        false -> train_more(me, s)
+    }
+}
+
+// Each reply asks for what comes next. The worker answers in order.
+fn go_on(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }, me: actor_ref, s: { handles: List[int64, mem(normal)], train: int64, test: int64, epoch: int64, gpu_time: int64 }) -> boolean {
+    case r.id of {
+        0 -> {
+            _: atom <- say(concat("device:    ", gpu@device_of(r.info).name));
+            true
+        };
+        1 -> true;
+        2 -> gpu@read(me, 3, r.value, 0, length_of(gpu@names(r.info)));
+        9 -> gpu@read(me, 3, r.value, 0, length_of(gpu@names(r.info)));
+        3 -> send_districts(me, csv@districts(r.data));
+        4 -> ask_rest(me, r.value, s);
+        5 -> gpu@run(me, 6, network@prepare(s.handles, s.train, s.test));
+        6 -> train_more(me, s);
+        7 -> gpu@read(me, 8, network@answers(s.handles), 0, 52);
+        _: int64 -> look(r, me, s)
+    }
+}
+
+// ---- the trainer ----------------------------------------------------------------------------
+
+fn added(hs: List[int64, mem(normal)], h: int64) -> List[int64, mem(normal)] {
+    sequence proc[mem(normal)]
+        none: List[int64, mem(normal)] <- empty[int64, mem(normal)]();
+        last: List[int64, mem(normal)] <- prepend[int64, mem(normal)](h, none)
+    produces
+        pure put_before(hs, last)
+    end
+}
+
+fn put_before(hs: List[int64, mem(normal)], last: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
+    case hs of {
+        []: List[int64, mem(normal)] -> last;
+        [h: int64, t: List[int64, mem(normal)]] -> {
+            sequence proc[mem(normal)]
+                rest: List[int64, mem(normal)] <- put_before(t, last);
+                all: List[int64, mem(normal)] <- prepend[int64, mem(normal)](h, rest)
+            produces
+                pure all
+            end
+        }
+    }
+}
+
+// A new handle. The first two are the buffers of districts.
+fn with_handle(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }, s: { handles: List[int64, mem(normal)], train: int64, test: int64, epoch: int64, gpu_time: int64 }) -> { handles: List[int64, mem(normal)], train: int64, test: int64, epoch: int64, gpu_time: int64 } {
+    { handles: added(s.handles, r.value), train: s.train, test: s.test, epoch: s.epoch, gpu_time: s.gpu_time }
+}
+
+fn with_counts(n: int64, s: { handles: List[int64, mem(normal)], train: int64, test: int64, epoch: int64, gpu_time: int64 }) -> { handles: List[int64, mem(normal)], train: int64, test: int64, epoch: int64, gpu_time: int64 } {
+    { handles: s.handles, train: n - n / 5, test: n / 5, epoch: 0, gpu_time: 0 }
+}
+
+fn kept(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }, s: { handles: List[int64, mem(normal)], train: int64, test: int64, epoch: int64, gpu_time: int64 }) -> { handles: List[int64, mem(normal)], train: int64, test: int64, epoch: int64, gpu_time: int64 } {
+    case r.id of {
+        1 -> with_handle(r, s);
+        3 -> with_counts(csv@count(r.data), s);
+        6 -> { handles: s.handles, train: s.train, test: s.test, epoch: 0, gpu_time: r.value };
+        7 -> { handles: s.handles, train: s.train, test: s.test, epoch: s.epoch + 250, gpu_time: s.gpu_time + r.value };
+        _: int64 -> s
+    }
+}
+
+// The data is looked for from the silica-examples root (request 2), and then from this
+// example's own folder (request 9). Any other failure ends the program.
+fn look_elsewhere(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }, me: actor_ref) -> boolean {
+    case r.id of {
+        2 -> gpu@load_file(me, 9, "housing.csv", 0, 0 - 1);
+        9 -> {
+            _: atom <- say("housing.csv was not found: run this from the silica-examples root, or from gpu/housing-prices");
+            give_up(r)
+        };
+        _: int64 -> give_up(r)
+    }
+}
+
+fn on_reply(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }, me: actor_ref, s: { handles: List[int64, mem(normal)], train: int64, test: int64, epoch: int64, gpu_time: int64 }) -> { handles: List[int64, mem(normal)], train: int64, test: int64, epoch: int64, gpu_time: int64 } {
+    s2: { handles: List[int64, mem(normal)], train: int64, test: int64, epoch: int64, gpu_time: int64 } <- kept(r, s);
+    _: boolean <- case r.ok of {
+        true -> go_on(r, me, s2);
+        false -> look_elsewhere(r, me)
+    };
+    s2
+}
+
+fn trainer(msg: (:gpu_reply, string), s: { handles: List[int64, mem(normal)], train: int64, test: int64, epoch: int64, gpu_time: int64 }) -> (:no_reply, { handles: List[int64, mem(normal)], train: int64, test: int64, epoch: int64, gpu_time: int64 }) {
+    case msg of {
+        (:gpu_reply, raw: string) -> {
+            sequence proc[transport, concurrency]
+                me: actor_ref <- self();
+                rc: (:ok, string) | (:rejected, atom) <- recreate(raw, { max_bytes: 16777216 });
+                s2: { handles: List[int64, mem(normal)], train: int64, test: int64, epoch: int64, gpu_time: int64 } <- case rc of {
+                    (:ok, text: string) -> on_reply(gpu@decode(text), me, s);
+                    (:rejected, _why: atom) -> {
+                        _: boolean <- finish(1);
+                        s
+                    }
+                }
+            produces
+                pure (:no_reply, s2)
+            end
+        }
+    }
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[device_io, concurrency]
+        _: atom <- println_stderr(report);
+        _: boolean <- cast_exit(1)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn no_handles() -> List[int64, mem(normal)] {
+    sequence proc[mem(normal)]
+        none: List[int64, mem(normal)] <- empty[int64, mem(normal)]()
+    produces
+        pure none
+    end
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        rep: actor_ref <- spawn(0, reporter, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _: atom <- register_failure_reporter(rep);
+        _w: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_gpu@worker, :dangerous_gpu_worker, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        s: { handles: List[int64, mem(normal)], train: int64, test: int64, epoch: int64, gpu_time: int64 } <- { handles: no_handles(), train: 0, test: 0, epoch: 0, gpu_time: 0 };
+        me: actor_ref <- spawn(s, trainer, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _: boolean <- gpu@device_info(me, 0);
+        _: boolean <- gpu@load_file(me, 2, "gpu/housing-prices/housing.csv", 0, 0 - 1);
+        code: int64 <- wait_for_exit()
+    produces
+        pure code
+    end
+}

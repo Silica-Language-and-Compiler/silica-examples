@@ -1,0 +1,223 @@
+// network: the neural network, as commands for gpu@run. It is pure: it only writes the commands
+// down, and dangerous_housing_prices sends them.
+//
+// For n districts in a matrix x (n rows, inputs() columns):
+//
+//     hidden  = relu(x times w1)        n rows, width() columns
+//     guesses = hidden times w2         n rows, 1 column
+//
+// The last column of x is all ones, which lets every hidden unit have a bias.
+module network;
+
+use gpu;
+
+export width/0;
+export source/0;
+export kernels/0;
+export sizes/2;
+export prepare/3;
+export epochs/4;
+export score/3;
+export answers/1;
+
+// Eight numbers about the district, five for where it lies (one is 1, the others 0), and the ones.
+fn inputs() -> int64 {
+    14
+}
+
+fn width() -> int64 {
+    64
+}
+
+// ---- the kernels ----------------------------------------------------------------------------
+
+fn preamble() -> string {
+    "#include <metal_stdlib>\nusing namespace metal;\nconstant int INPUTS = 14, NUMBERS = 8, PRICE = 14;\n"
+}
+
+// One thread for each district: the ten whole numbers of csv.silica to a row of x and a price. The
+// four counts have a few very large values, so their logarithms are used.
+fn read_districts() -> string {
+    "kernel void read_districts(device const int *raw [[buffer(0)]], device float *x [[buffer(1)]], device float *y [[buffer(2)]], uint row [[thread_position_in_grid]]) {\n  device const int *from = raw + row * 10;\n  device float *to = x + row * INPUTS;\n  for (int c = 0; c < 3; c++) to[c] = from[c] / 10000.0f;\n  to[3] = from[3];\n  for (int c = 4; c < 8; c++) to[c] = log(from[c] + 1.0f);\n  for (int c = 0; c < 5; c++) to[8 + c] = from[9] == c;\n  to[13] = 1;\n  y[row] = from[8];\n}\n"
+}
+
+// One thread for each of the eight numbers, and one for the price: its mean and its standard
+// deviation over the districts to train on. It starts from the first row to keep the sums small.
+fn measure_columns() -> string {
+    "kernel void measure_columns(device const float *x [[buffer(0)]], device const float *y [[buffer(1)]], device float2 *stats [[buffer(2)]], constant int &rows [[buffer(3)]], uint c [[thread_position_in_grid]]) {\n  bool price = int(c) == NUMBERS;\n  float first = price ? y[0] : x[c], sum = 0, squares = 0;\n  for (int r = 0; r < rows; r++) sum += (price ? y[r] : x[r * INPUTS + c]) - first;\n  float mean = first + sum / rows;\n  for (int r = 0; r < rows; r++) { float d = (price ? y[r] : x[r * INPUTS + c]) - mean; squares += d * d; }\n  stats[price ? PRICE : c] = float2(mean, sqrt(squares / rows));\n}\n"
+}
+
+// Every number so that the districts to train on have mean 0 and standard deviation 1.
+fn scale() -> string {
+    "kernel void scale(device float *x [[buffer(0)]], device float *y [[buffer(1)]], device const float2 *stats [[buffer(2)]], uint row [[thread_position_in_grid]]) {\n  for (int c = 0; c < NUMBERS; c++) x[row * INPUTS + c] = (x[row * INPUTS + c] - stats[c].x) / stats[c].y;\n  y[row] = (y[row] - stats[PRICE].x) / stats[PRICE].y;\n}\n"
+}
+
+// Random weights between -size and size, the same in every run.
+fn start_weights() -> string {
+    "kernel void start_weights(device float *w [[buffer(0)]], constant float &size [[buffer(1)]], uint i [[thread_position_in_grid]]) {\n  uint n = i + 1;\n  n ^= n >> 16; n *= 0x85ebca6bu; n ^= n >> 13; n *= 0xc2b2ae35u; n ^= n >> 16;\n  w[i] = size * (float(n >> 8) / 8388608.0f - 1.0f);\n}\n"
+}
+
+// Adam (Kingma and Ba, 2014): moves each weight against its gradient, by a step that follows how
+// large and how steady its gradients have been. The learning rate falls as the epochs go by.
+fn adam() -> string {
+    "kernel void adam(device float *w [[buffer(0)]], device float2 *moments [[buffer(1)]], device const float *gradient [[buffer(2)]], constant int &epoch [[buffer(3)]], constant int &rows [[buffer(4)]], uint i [[thread_position_in_grid]]) {\n  float g = gradient[i] * 2 / rows, rate = 0.01f / (1 + epoch / 500.0f);\n  float2 m = float2(0.9f, 0.999f) * moments[i] + float2(0.1f * g, 0.001f * g * g);\n  moments[i] = m;\n  float2 steady = m / (1 - float2(pow(0.9f, float(epoch)), pow(0.999f, float(epoch))));\n  w[i] -= rate * steady.x / (sqrt(steady.y) + 1e-8f);\n}\n"
+}
+
+// answers[slot] = the root of the mean of rows squares that add up to sum, in dollars
+fn to_dollars() -> string {
+    "kernel void to_dollars(device const float &sum [[buffer(0)]], device const float2 *stats [[buffer(1)]], device int *answers [[buffer(2)]], constant int &rows [[buffer(3)]], constant int &slot [[buffer(4)]], uint i [[thread_position_in_grid]]) {\n  answers[slot] = int(rint(sqrt(sum / rows) * stats[PRICE].y));\n}\n"
+}
+
+// Five districts from all over the file: what the network says, and the price.
+fn pick() -> string {
+    "kernel void pick(device const float *guesses [[buffer(0)]], device const float *y [[buffer(1)]], device const float2 *stats [[buffer(2)]], device int *answers [[buffer(3)]], constant int &rows [[buffer(4)]], uint i [[thread_position_in_grid]]) {\n  int row = (i * 2 + 1) * rows / 10;\n  answers[3 + i * 2] = int(rint(guesses[row] * stats[PRICE].y + stats[PRICE].x));\n  answers[4 + i * 2] = int(rint(y[row] * stats[PRICE].y + stats[PRICE].x));\n}\n"
+}
+
+fn source() -> string {
+    data: string <- concat(concat(read_districts(), measure_columns()), scale());
+    learning: string <- concat(concat(start_weights(), adam()), concat(to_dollars(), pick()));
+    concat(concat(preamble(), data), learning)
+}
+
+// ---- the handles ----------------------------------------------------------------------------
+
+// The program keeps one list of handles: the two buffers of districts, then the buffers of
+// sizes(), then the kernels of kernels(). The functions below say which is which.
+fn kernels() -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        all: List[string, mem(normal)] <- ["read_districts", "measure_columns", "scale", "start_weights", "adam", "to_dollars", "pick"]
+    produces
+        pure all
+    end
+}
+
+// How many 4-byte numbers each buffer holds, for n districts to train on and t to test on.
+fn sizes(n: int64, t: int64) -> List[int64, mem(normal)] {
+    sequence proc[mem(normal)]
+        i: int64 <- inputs();
+        w: int64 <- width();
+        all: List[int64, mem(normal)] <- [n * i, n * i, n, t * i, t, 30, i * w, w, i * w * 2, w * 2, i * w, w, n * w, n * w, n, t * w, t, 1, 13]
+    produces
+        pure all
+    end
+}
+
+fn handle(hs: List[int64, mem(normal)], i: int64) -> int64 {
+    case hs of {
+        []: List[int64, mem(normal)] -> 0;
+        [h: int64, t: List[int64, mem(normal)]] -> case i == 0 of {
+            true -> h;
+            false -> handle(t, i - 1)
+        }
+    }
+}
+
+fn train_raw(hs: List[int64, mem(normal)]) -> int64 { handle(hs, 0) }
+fn test_raw(hs: List[int64, mem(normal)]) -> int64 { handle(hs, 1) }
+fn x(hs: List[int64, mem(normal)]) -> int64 { handle(hs, 2) }
+fn x_turned(hs: List[int64, mem(normal)]) -> int64 { handle(hs, 3) }
+fn y(hs: List[int64, mem(normal)]) -> int64 { handle(hs, 4) }
+fn x_test(hs: List[int64, mem(normal)]) -> int64 { handle(hs, 5) }
+fn y_test(hs: List[int64, mem(normal)]) -> int64 { handle(hs, 6) }
+fn stats(hs: List[int64, mem(normal)]) -> int64 { handle(hs, 7) }
+fn w1(hs: List[int64, mem(normal)]) -> int64 { handle(hs, 8) }
+fn w2(hs: List[int64, mem(normal)]) -> int64 { handle(hs, 9) }
+fn moments1(hs: List[int64, mem(normal)]) -> int64 { handle(hs, 10) }
+fn moments2(hs: List[int64, mem(normal)]) -> int64 { handle(hs, 11) }
+fn gradient1(hs: List[int64, mem(normal)]) -> int64 { handle(hs, 12) }
+fn gradient2(hs: List[int64, mem(normal)]) -> int64 { handle(hs, 13) }
+fn hidden(hs: List[int64, mem(normal)]) -> int64 { handle(hs, 14) }
+fn blame(hs: List[int64, mem(normal)]) -> int64 { handle(hs, 15) }
+fn misses(hs: List[int64, mem(normal)]) -> int64 { handle(hs, 16) }
+fn hidden_test(hs: List[int64, mem(normal)]) -> int64 { handle(hs, 17) }
+fn guesses_test(hs: List[int64, mem(normal)]) -> int64 { handle(hs, 18) }
+fn sum(hs: List[int64, mem(normal)]) -> int64 { handle(hs, 19) }
+fn answers(hs: List[int64, mem(normal)]) -> int64 { handle(hs, 20) }
+
+fn kernel_number(hs: List[int64, mem(normal)], i: int64) -> int64 {
+    handle(hs, 21 + i)
+}
+
+// ---- commands -------------------------------------------------------------------------------
+
+fn both(a: string, b: string) -> string {
+    concat(a, b)
+}
+
+fn buffers2(a: int64, b: int64) -> string {
+    both(gpu@bind_buffer(0, a, 0), gpu@bind_buffer(1, b, 0))
+}
+
+fn buffers3(a: int64, b: int64, c: int64) -> string {
+    both(buffers2(a, b), gpu@bind_buffer(2, c, 0))
+}
+
+// Before the first epoch: the data, its scale, and where the weights start. The scale is that of
+// the districts to train on, for those to test on as well: nothing is learned from the test.
+fn prepare(hs: List[int64, mem(normal)], n: int64, t: int64) -> string {
+    read_both: string <- both(gpu@dispatch(kernel_number(hs, 0), n, buffers3(train_raw(hs), x(hs), y(hs))), gpu@dispatch(kernel_number(hs, 0), t, buffers3(test_raw(hs), x_test(hs), y_test(hs))));
+    measured: string <- gpu@dispatch(kernel_number(hs, 1), 9, both(buffers3(x(hs), y(hs), stats(hs)), gpu@bind_i32(3, n)));
+    scaled: string <- both(gpu@dispatch(kernel_number(hs, 2), n, buffers3(x(hs), y(hs), stats(hs))), gpu@dispatch(kernel_number(hs, 2), t, buffers3(x_test(hs), y_test(hs), stats(hs))));
+    both(both(both(read_both, measured), scaled), both(gpu@transpose(n, inputs(), x(hs), x_turned(hs)), weights_at_start(hs)))
+}
+
+fn weights_at_start(hs: List[int64, mem(normal)]) -> string {
+    first: string <- gpu@dispatch(kernel_number(hs, 3), inputs() * width(), both(gpu@bind_buffer(0, w1(hs), 0), gpu@bind_f32(1, 0.5)));
+    both(first, gpu@dispatch(kernel_number(hs, 3), width(), both(gpu@bind_buffer(0, w2(hs), 0), gpu@bind_f32(1, 0.1))))
+}
+
+// The network itself: guesses for n districts.
+fn guess(hs: List[int64, mem(normal)], n: int64, from: int64, middle: int64, to: int64) -> string {
+    summed: string <- gpu@matmul(n, inputs(), width(), from, w1(hs), middle);
+    both(both(summed, gpu@map(:relu, n * width(), middle, middle)), gpu@matmul(n, width(), 1, middle, w2(hs), to))
+}
+
+// misses = guesses - y, for the districts to train on
+fn miss(hs: List[int64, mem(normal)], n: int64) -> string {
+    both(guess(hs, n, x(hs), hidden(hs), misses(hs)), gpu@zip(:sub, n, misses(hs), y(hs), misses(hs)))
+}
+
+// The gradients, from the last layer to the first. A hidden unit that relu made 0 takes no blame:
+// sign(hidden) is 0 there and 1 elsewhere.
+fn slopes(hs: List[int64, mem(normal)], n: int64) -> string {
+    last: string <- gpu@matmul(1, n, width(), misses(hs), hidden(hs), gradient2(hs));
+    switched: string <- both(gpu@map(:sign, n * width(), hidden(hs), hidden(hs)), gpu@matmul(n, 1, width(), misses(hs), w2(hs), blame(hs)));
+    blamed: string <- gpu@zip(:mul, n * width(), blame(hs), hidden(hs), blame(hs));
+    both(both(last, switched), both(blamed, gpu@matmul(inputs(), n, width(), x_turned(hs), blame(hs), gradient1(hs))))
+}
+
+fn adjust(hs: List[int64, mem(normal)], w: int64, m: int64, g: int64, count: int64, epoch: int64, n: int64) -> string {
+    gpu@dispatch(kernel_number(hs, 4), count, both(buffers3(w, m, g), both(gpu@bind_i32(3, epoch), gpu@bind_i32(4, n))))
+}
+
+fn one_epoch(hs: List[int64, mem(normal)], n: int64, epoch: int64) -> string {
+    moved: string <- both(adjust(hs, w1(hs), moments1(hs), gradient1(hs), inputs() * width(), epoch, n), adjust(hs, w2(hs), moments2(hs), gradient2(hs), width(), epoch, n));
+    both(both(miss(hs, n), slopes(hs, n)), moved)
+}
+
+// Epochs first to last, each over all n districts.
+fn epochs(hs: List[int64, mem(normal)], n: int64, first: int64, last: int64) -> string {
+    epochs_from(hs, n, first, last, "")
+}
+
+fn epochs_from(hs: List[int64, mem(normal)], n: int64, epoch: int64, last: int64, acc: string) -> string {
+    case epoch > last of {
+        true -> acc;
+        false -> epochs_from(hs, n, epoch + 1, last, both(acc, one_epoch(hs, n, epoch)))
+    }
+}
+
+// answers[slot] = the typical size, in dollars, of the n numbers of a buffer
+fn dollars(hs: List[int64, mem(normal)], n: int64, from: int64, slot: int64) -> string {
+    both(gpu@dot(n, from, from, sum(hs)), gpu@dispatch(kernel_number(hs, 5), 1, both(buffers3(sum(hs), stats(hs), answers(hs)), both(gpu@bind_i32(3, n), gpu@bind_i32(4, slot)))))
+}
+
+// Fills answers: 0 the typical miss on the districts trained on, 1 on those to test on, 2 that of
+// always saying the mean price, and then five pairs of a guess and the price.
+fn score(hs: List[int64, mem(normal)], n: int64, t: int64) -> string {
+    trained: string <- both(miss(hs, n), dollars(hs, n, misses(hs), 0));
+    guessed: string <- both(dollars(hs, t, y_test(hs), 2), guess(hs, t, x_test(hs), hidden_test(hs), guesses_test(hs)));
+    picked: string <- gpu@dispatch(kernel_number(hs, 6), 5, both(both(buffers3(guesses_test(hs), y_test(hs), stats(hs)), gpu@bind_buffer(3, answers(hs), 0)), gpu@bind_i32(4, t)));
+    missed: string <- both(gpu@zip(:sub, t, guesses_test(hs), y_test(hs), guesses_test(hs)), dollars(hs, t, guesses_test(hs), 1));
+    both(both(trained, guessed), both(picked, missed))
+}

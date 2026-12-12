@@ -1,0 +1,288 @@
+// Learns to read handwritten digits, on the GPU.
+//
+//   $ gpu/mnist/get_data.sh          once, to download the MNIST images
+//   $ silica run gpu/mnist
+//
+// network.silica is the neural network, picture.silica draws digits as text, and this module sends
+// the requests to the GPU, one after the other. See README.md.
+module dangerous_mnist;
+
+use gpu;
+use dangerous_gpu;
+use network;
+use picture;
+
+fn epochs() -> int64 {
+    8
+}
+
+// How many batches go into one run.
+fn together() -> int64 {
+    100
+}
+
+fn say(s: string) -> atom {
+    sequence proc[device_io]
+        o: atom <- println(s)
+    produces
+        pure o
+    end
+}
+
+fn finish(code: int64) -> boolean {
+    sequence proc[concurrency]
+        r: boolean <- cast_exit(code)
+    produces
+        pure r
+    end
+}
+
+fn give_up(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }) -> boolean {
+    _: atom <- say(concat(concat(atom_name(r.op), " failed: "), r.error_text));
+    finish(1)
+}
+
+// ---- what is said ---------------------------------------------------------------------------
+
+// part of whole in percent, with two decimals
+fn percent(part: int64, whole: int64) -> string {
+    n: int64 <- part * 10000 / whole;
+    concat(concat(gpu@decimal(n / 100), concat(".", concat(gpu@decimal(n / 10 % 10), gpu@decimal(n % 10)))), "%")
+}
+
+fn tell_epoch(epoch: int64, data: string) -> atom {
+    trained: string <- concat(concat("epoch ", gpu@decimal(epoch)), concat(": ", percent(gpu@i32_at(data, 0), 60000)));
+    say(concat(trained, concat(" right while learning, ", concat(percent(gpu@i32_at(data, 1), 10000), " in the test"))))
+}
+
+fn tell_digit(data: string, i: int64) -> string {
+    concat(concat("guess ", gpu@decimal(gpu@i32_at(data, i * 2))), concat(", is ", gpu@decimal(gpu@i32_at(data, i * 2 + 1))))
+}
+
+fn tell_digits(data: string, i: int64, acc: string) -> string {
+    case i == 4 of {
+        true -> acc;
+        false -> tell_digits(data, i + 1, concat(acc, picture@padded(tell_digit(data, i))))
+    }
+}
+
+fn draw(data: string, y: int64) -> atom {
+    case y == picture@height() of {
+        true -> :ok;
+        false -> {
+            _: atom <- say(picture@line(data, 32, 4, y));
+            draw(data, y + 1)
+        }
+    }
+}
+
+fn tell_end(data: string, gpu_time: int64) -> boolean {
+    _1: atom <- say("three digits of the test, and the first it got wrong:");
+    _2: atom <- draw(data, 0);
+    _3: atom <- say(tell_digits(data, 0, ""));
+    _4: atom <- say(concat(concat("GPU time: ", gpu@decimal(gpu_time / 1000000)), " ms"));
+    finish(0)
+}
+
+// ---- the steps ------------------------------------------------------------------------------
+
+// The files start with a header of 16 or 8 bytes, which is left out. One that is too short fails.
+fn ask_first_file(me: actor_ref, id: int64, folder: string) -> boolean {
+    gpu@load_file(me, id, concat(folder, "__ignore__data/train-images-idx3-ubyte"), 16, 47040000)
+}
+
+fn ask_files(me: actor_ref, folder: string) -> boolean {
+    data: string <- concat(folder, "__ignore__data/");
+    _1: boolean <- gpu@load_file(me, 1, concat(data, "train-labels-idx1-ubyte"), 8, 60000);
+    _2: boolean <- gpu@load_file(me, 1, concat(data, "t10k-images-idx3-ubyte"), 16, 7840000);
+    _3: boolean <- gpu@load_file(me, 1, concat(data, "t10k-labels-idx1-ubyte"), 8, 10000);
+    _4: boolean <- ask_buffers(me, network@sizes());
+    gpu@compile(me, 4, network@source(), :safe)
+}
+
+fn ask_buffers(me: actor_ref, sizes: List[int64, mem(normal)]) -> boolean {
+    case sizes of {
+        []: List[int64, mem(normal)] -> true;
+        [n: int64, t: List[int64, mem(normal)]] -> {
+            _: boolean <- gpu@new_buffer(me, 1, n * 4);
+            ask_buffers(me, t)
+        }
+    }
+}
+
+// After the last kernel it asks for something with an id of its own: every handle is there then.
+fn ask_kernels(me: actor_ref, library: int64, names: List[string, mem(normal)]) -> boolean {
+    case names of {
+        []: List[string, mem(normal)] -> gpu@free(me, 5, library);
+        [h: string, t: List[string, mem(normal)]] -> {
+            _: boolean <- gpu@kernel(me, 1, library, h);
+            ask_kernels(me, library, t)
+        }
+    }
+}
+
+// The next batches. The counts of right guesses start again with each epoch.
+fn learn_more(me: actor_ref, s: { handles: List[int64, mem(normal)], steps: int64, gpu_time: int64 }) -> boolean {
+    commands: string <- network@learn(s.handles, s.steps, s.steps + together());
+    case s.steps % network@batches() == 0 of {
+        true -> gpu@run(me, 7, concat(gpu@fill_i32(network@right(s.handles), 0, 2, 0), commands));
+        false -> gpu@run(me, 7, commands)
+    }
+}
+
+fn learned(me: actor_ref, s: { handles: List[int64, mem(normal)], steps: int64, gpu_time: int64 }) -> boolean {
+    case s.steps % network@batches() == 0 of {
+        true -> gpu@run(me, 8, network@test(s.handles));
+        false -> learn_more(me, s)
+    }
+}
+
+fn look(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }, me: actor_ref, s: { handles: List[int64, mem(normal)], steps: int64, gpu_time: int64 }) -> boolean {
+    _: atom <- tell_epoch(s.steps / network@batches(), r.data);
+    case s.steps >= epochs() * network@batches() of {
+        true -> gpu@read(me, 11, network@shown(s.handles), 0, 3168);
+        false -> learn_more(me, s)
+    }
+}
+
+// Each reply asks for what comes next. The worker answers in order.
+fn go_on(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }, me: actor_ref, s: { handles: List[int64, mem(normal)], steps: int64, gpu_time: int64 }) -> boolean {
+    case r.id of {
+        0 -> {
+            _: atom <- say(concat("device: ", gpu@device_of(r.info).name));
+            true
+        };
+        1 -> true;
+        2 -> ask_files(me, "gpu/mnist/");
+        3 -> ask_files(me, "");
+        4 -> ask_kernels(me, r.value, network@kernels());
+        5 -> gpu@run(me, 6, network@prepare(s.handles));
+        6 -> learn_more(me, s);
+        7 -> learned(me, s);
+        8 -> gpu@read(me, 10, network@right(s.handles), 0, 8);
+        10 -> look(r, me, s);
+        _: int64 -> tell_end(r.data, s.gpu_time)
+    }
+}
+
+// ---- the trainer ----------------------------------------------------------------------------
+
+fn added(hs: List[int64, mem(normal)], h: int64) -> List[int64, mem(normal)] {
+    sequence proc[mem(normal)]
+        none: List[int64, mem(normal)] <- empty[int64, mem(normal)]();
+        last: List[int64, mem(normal)] <- prepend[int64, mem(normal)](h, none)
+    produces
+        pure put_before(hs, last)
+    end
+}
+
+fn put_before(hs: List[int64, mem(normal)], last: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
+    case hs of {
+        []: List[int64, mem(normal)] -> last;
+        [h: int64, t: List[int64, mem(normal)]] -> {
+            sequence proc[mem(normal)]
+                rest: List[int64, mem(normal)] <- put_before(t, last);
+                all: List[int64, mem(normal)] <- prepend[int64, mem(normal)](h, rest)
+            produces
+                pure all
+            end
+        }
+    }
+}
+
+fn with_handle(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }, s: { handles: List[int64, mem(normal)], steps: int64, gpu_time: int64 }) -> { handles: List[int64, mem(normal)], steps: int64, gpu_time: int64 } {
+    { handles: added(s.handles, r.value), steps: s.steps, gpu_time: s.gpu_time }
+}
+
+// What is kept of a reply that is ok: a handle, the batches done, or the time a run took.
+fn kept(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }, s: { handles: List[int64, mem(normal)], steps: int64, gpu_time: int64 }) -> { handles: List[int64, mem(normal)], steps: int64, gpu_time: int64 } {
+    case r.id of {
+        1 -> with_handle(r, s);
+        2 -> with_handle(r, s);
+        3 -> with_handle(r, s);
+        7 -> { handles: s.handles, steps: s.steps + together(), gpu_time: s.gpu_time + r.value };
+        8 -> { handles: s.handles, steps: s.steps, gpu_time: s.gpu_time + r.value };
+        _: int64 -> s
+    }
+}
+
+// The data is looked for from the silica-examples root (request 2), and then from this example's
+// own folder (request 3). Any other failure ends the program.
+fn look_elsewhere(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }, me: actor_ref) -> boolean {
+    case r.id of {
+        2 -> ask_first_file(me, 3, "");
+        3 -> {
+            _: atom <- say("The MNIST images were not found. Download them with gpu/mnist/get_data.sh, and run this from the silica-examples root or from gpu/mnist.");
+            give_up(r)
+        };
+        _: int64 -> give_up(r)
+    }
+}
+
+fn on_reply(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }, me: actor_ref, s: { handles: List[int64, mem(normal)], steps: int64, gpu_time: int64 }) -> { handles: List[int64, mem(normal)], steps: int64, gpu_time: int64 } {
+    s2: { handles: List[int64, mem(normal)], steps: int64, gpu_time: int64 } <- case r.ok of {
+        true -> kept(r, s);
+        false -> s
+    };
+    _: boolean <- case r.ok of {
+        true -> go_on(r, me, s2);
+        false -> look_elsewhere(r, me)
+    };
+    s2
+}
+
+fn trainer(msg: (:gpu_reply, string), s: { handles: List[int64, mem(normal)], steps: int64, gpu_time: int64 }) -> (:no_reply, { handles: List[int64, mem(normal)], steps: int64, gpu_time: int64 }) {
+    case msg of {
+        (:gpu_reply, raw: string) -> {
+            sequence proc[transport, concurrency]
+                me: actor_ref <- self();
+                rc: (:ok, string) | (:rejected, atom) <- recreate(raw, { max_bytes: 65536 });
+                s2: { handles: List[int64, mem(normal)], steps: int64, gpu_time: int64 } <- case rc of {
+                    (:ok, text: string) -> on_reply(gpu@decode(text), me, s);
+                    (:rejected, _why: atom) -> {
+                        _: boolean <- finish(1);
+                        s
+                    }
+                }
+            produces
+                pure (:no_reply, s2)
+            end
+        }
+    }
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[device_io, concurrency]
+        _: atom <- println_stderr(report);
+        _: boolean <- cast_exit(1)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn no_handles() -> List[int64, mem(normal)] {
+    sequence proc[mem(normal)]
+        none: List[int64, mem(normal)] <- empty[int64, mem(normal)]()
+    produces
+        pure none
+    end
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        rep: actor_ref <- spawn(0, reporter, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _: atom <- register_failure_reporter(rep);
+        _w: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_gpu@worker, :dangerous_gpu_worker, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        s: { handles: List[int64, mem(normal)], steps: int64, gpu_time: int64 } <- { handles: no_handles(), steps: 0, gpu_time: 0 };
+        me: actor_ref <- spawn(s, trainer, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _: boolean <- gpu@device_info(me, 0);
+        _: boolean <- ask_first_file(me, 2, "gpu/mnist/");
+        code: int64 <- wait_for_exit()
+    produces
+        pure code
+    end
+}

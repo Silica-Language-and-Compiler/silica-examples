@@ -1,0 +1,60 @@
+// picture: draws digits as text. It is pure.
+module picture;
+
+export height/0;
+export line/4;
+export padded/1;
+
+// The outermost three pixels of a digit's 28 x 28 are nearly always blank, and are left out.
+fn edge() -> int64 { 3 }
+fn side() -> int64 { 22 }
+
+fn height() -> int64 {
+    side()
+}
+
+fn at(s: string, i: int64) -> int64 {
+    sequence proc[transport]
+        b: int64 <- byte_at(s, i)
+    produces
+        pure b
+    end
+}
+
+// From 0, white paper, to 255, ink.
+fn shade(ink: int64) -> string {
+    case ink / 52 of {
+        0 -> " ";
+        1 -> ".";
+        2 -> "+";
+        3 -> "#";
+        _: int64 -> "@"
+    }
+}
+
+fn pixels(data: string, i: int64, stop: int64, acc: string) -> string {
+    case i == stop of {
+        true -> acc;
+        false -> pixels(data, i + 1, stop, concat(acc, shade(at(data, i))))
+    }
+}
+
+// Line y of count pictures side by side. They are in data from byte start on, 784 bytes each.
+fn line(data: string, start: int64, count: int64, y: int64) -> string {
+    line_from(data, start + (y + edge()) * 28 + edge(), count, "")
+}
+
+fn line_from(data: string, i: int64, count: int64, acc: string) -> string {
+    case count == 0 of {
+        true -> acc;
+        false -> line_from(data, i + 784, count - 1, pixels(data, i, i + side(), acc))
+    }
+}
+
+// The text, with blanks up to the width of a picture.
+fn padded(text: string) -> string {
+    case length_bytes(text) < side() of {
+        true -> padded(concat(text, " "));
+        false -> text
+    }
+}
