@@ -1,0 +1,159 @@
+// hud: what the window shows around the picture, as gui commands, and its words. It is pure: it
+// only writes commands down, and the game actor sends them.
+//
+// The ids the program gives its window, widgets and timers:
+//
+//    1 the window       3 the status line       90 the frame timer (every 16 ms)
+//    2 the canvas       4 the line of keys      91 the self-test's time limit
+module hud;
+
+use gui;
+use camera;
+use rules;
+
+export window_id/0;
+export canvas_id/0;
+export status_id/0;
+export keys_id/0;
+export timer_id/0;
+export limit_id/0;
+export interface/2;
+export status/4;
+export keys/1;
+export overlay/4;
+export decimal1/1;
+export percent/1;
+export player/1;
+
+fn window_id() -> int64 { 1 }
+fn canvas_id() -> int64 { 2 }
+fn status_id() -> int64 { 3 }
+fn keys_id() -> int64 { 4 }
+fn timer_id() -> int64 { 90 }
+fn limit_id() -> int64 { 91 }
+
+fn felt_color() -> int64 { 0x0E3B24FF }
+
+// The window: the picture on a canvas of the render's size, and two lines of text under it, on a
+// dark background. The canvas takes the keyboard, and the frame timer starts.
+fn interface(width: int64, height: int64) -> string {
+    lines: string <- gui@padded(8, gui@column(0, 3, concat(gui@label(status_id(), "Racking the balls…"), gui@label(keys_id(), keys(0)))));
+    body: string <- gui@column(5, 0, concat(gui@canvas(canvas_id(), width, height), lines));
+    gui@join8(
+        gui@set_app_name("Billiards"),
+        gui@window(window_id(), "Dangerous Billiards", width, height + 52, body),
+        gui@set_resizable(window_id(), false),
+        gui@set_color(5, 0x161A18FF),
+        gui@set_color(canvas_id(), felt_color()),
+        gui@join3(gui@set_font(status_id(), 13, true), gui@set_color(status_id(), 0xF2F2EAFF), gui@set_font(keys_id(), 11, false)),
+        gui@join2(gui@set_color(keys_id(), 0x9AA39CFF), gui@focus(canvas_id())),
+        gui@timer(timer_id(), 16, true))
+}
+
+// ---- words ----------------------------------------------------------------------------------
+
+fn player(p: int64) -> string {
+    case p of {
+        0 -> "Player 1";
+        _: int64 -> "Player 2"
+    }
+}
+
+// x with one decimal: 6.25 gives "6.3".
+fn decimal1(x: float64) -> string {
+    scaled: float64 <- x * 10.0;
+    tenths: int64 <- camera@rounded(scaled);
+    concat(concat(gui@decimal(tenths / 10), "."), gui@decimal(tenths % 10))
+}
+
+fn percent(p: float64) -> string {
+    scaled: float64 <- p * 100.0;
+    concat(gui@decimal(camera@rounded(scaled)), "%")
+}
+
+fn group_name(r: { turn: int64, solids: int64, winner: int64, ball_in_hand: boolean, message: string }, p: int64) -> string {
+    case r.solids == p of {
+        true -> "solids";
+        false -> "stripes"
+    }
+}
+
+fn one_group(r: { turn: int64, solids: int64, winner: int64, ball_in_hand: boolean, message: string }, balls: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)], p: int64) -> string {
+    concat(concat(concat(player(p), ": "), group_name(r, p)), concat(", ", concat(gui@decimal(rules@remaining(r, balls, p)), " left")))
+}
+
+fn groups(r: { turn: int64, solids: int64, winner: int64, ball_in_hand: boolean, message: string }, balls: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)]) -> string {
+    case r.solids < 0 of {
+        true -> "the table is open";
+        false -> concat(concat(one_group(r, balls, 0), "   "), one_group(r, balls, 1))
+    }
+}
+
+// The status line: whose turn it is, the groups and the balls left, what the rules said last,
+// and the power of the shot being lined up.
+fn status(r: { turn: int64, solids: int64, winner: int64, ball_in_hand: boolean, message: string }, balls: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)], mode: atom, power: float64) -> string {
+    sep: string <- "   ·   ";
+    case mode of {
+        :over -> concat(r.message, "   —   press R for a new game");
+        :rolling -> concat(concat(player(r.turn), " shot"), concat(sep, groups(r, balls)));
+        _: atom -> {
+            head: string <- concat(concat(player(r.turn), " to shoot"), concat(sep, groups(r, balls)));
+            told: string <- case r.message == "" of {
+                true -> head;
+                false -> concat(concat(head, sep), r.message)
+            };
+            case power > 0.0 of {
+                true -> concat(concat(told, sep), concat("power ", percent(power)));
+                false -> told
+            }
+        }
+    }
+}
+
+// The keys, and the frames a second when known.
+fn keys(fps: int64) -> string {
+    all: string <- "Drag sideways to aim (Shift: finely) · drag down and let go to shoot, or hold Space · ← → aim · scroll: zoom · T: top view · R: new rack";
+    case fps > 0 of {
+        true -> concat(concat(all, "   "), concat(gui@decimal(fps), " fps"));
+        false -> all
+    }
+}
+
+// ---- drawn over the picture -----------------------------------------------------------------
+
+// The power bar at the right while the cue is pulled back: green at little power, red at full.
+fn power_bar(width: int64, height: int64, power: float64) -> string {
+    x: int64 <- width - 34;
+    top: int64 <- height / 2 - 110;
+    bar: float64 <- power * 214.0;
+    double: float64 <- power * 2.0;
+    rest: float64 <- 2.0 - double;
+    red_part: float64 <- camera@clamp(double, 0.0, 1.0) * 255.0;
+    green_part: float64 <- camera@clamp(rest, 0.0, 1.0) * 220.0;
+    full: int64 <- camera@rounded(bar);
+    red: int64 <- camera@rounded(red_part);
+    green: int64 <- camera@rounded(green_part);
+    gui@join3(
+        gui@fill_round_rect(x, top, 20, 220, 6, 0x00000088),
+        gui@fill_round_rect(x + 3, top + 217 - full, 14, full, 4, gui@rgb(red, green, 40)),
+        gui@text(x - 6, top + 226, 11, 0xFFFFFFDD, percent(power)))
+}
+
+// A banner across the top when the game is won.
+fn banner(width: int64, message: string) -> string {
+    gui@join2(
+        gui@fill_round_rect(width / 2 - 200, 18, 400, 44, 10, 0x000000AA),
+        gui@text(width / 2 - 184, 30, 17, 0xFFE9A0FF, concat(message, " — R: new game")))
+}
+
+// What is drawn over the picture, after it.
+fn overlay(size: { width: int64, height: int64 }, mode: atom, r: { turn: int64, solids: int64, winner: int64, ball_in_hand: boolean, message: string }, power: float64) -> string {
+    case mode of {
+        :over -> banner(size.width, r.message);
+        :aiming -> case power > 0.0 of {
+            true -> power_bar(size.width, size.height, power);
+            false -> ""
+        };
+        _: atom -> ""
+    }
+}

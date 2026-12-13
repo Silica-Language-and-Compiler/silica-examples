@@ -1,0 +1,179 @@
+// rules: eight-ball for two players at one Mac, simplified. It is pure.
+//
+// The state is a record:
+//
+//     { turn, solids, winner, ball_in_hand, message }
+//
+// turn is the player to shoot, 0 or 1. solids is -1 while the table is open, and then the player
+// who has the solids (1 to 7); the other has the stripes (9 to 15). winner is -1 until the 8 goes
+// down. ball_in_hand says the player may put the cue ball anywhere, after a foul. message is one
+// line for the status bar; players are called Player 1 and Player 2.
+//
+// After each shot: a foul is a scratch (the cue ball pocketed), hitting nothing, or hitting first a
+// ball of the other group (or the 8 while the player still has balls of their own). A foul gives
+// the other player the table with the ball in hand. Without a foul, the player shoots again if
+// they pocketed a ball of their own, or any ball while the table is open; the first such ball
+// gives them its group. Pocketing the 8 wins if the player's group was cleared before the shot and
+// there was no foul, and loses otherwise.
+module rules;
+
+export new_game/0;
+export after_shot/4;
+export remaining/3;
+
+fn name(player: int64) -> string {
+    case player == 0 of {
+        true -> "Player 1";
+        false -> "Player 2"
+    }
+}
+
+fn other(player: int64) -> int64 {
+    1 - player
+}
+
+fn has(xs: List[int64, mem(normal)], n: int64) -> boolean {
+    case xs of {
+        []: List[int64, mem(normal)] -> false;
+        [h: int64, t: List[int64, mem(normal)]] -> case h == n of {
+            true -> true;
+            false -> has(t, n)
+        }
+    }
+}
+
+fn is_solid(n: int64) -> boolean {
+    (n >= 1) and (n <= 7)
+}
+
+fn is_stripe(n: int64) -> boolean {
+    (n >= 9) and (n <= 15)
+}
+
+// Whether ball n belongs to player's group, with solids as the player who has the solids.
+fn owns(solids: int64, player: int64, n: int64) -> boolean {
+    case solids == player of {
+        true -> is_solid(n);
+        false -> is_stripe(n)
+    }
+}
+
+// How many of xs belong to player's group.
+fn count_owned(xs: List[int64, mem(normal)], solids: int64, player: int64) -> int64 {
+    case xs of {
+        []: List[int64, mem(normal)] -> 0;
+        [h: int64, t: List[int64, mem(normal)]] -> case owns(solids, player, h) of {
+            true -> 1 + count_owned(t, solids, player);
+            false -> count_owned(t, solids, player)
+        }
+    }
+}
+
+// The first ball of xs that is a solid or a stripe, or -1.
+fn first_object(xs: List[int64, mem(normal)]) -> int64 {
+    case xs of {
+        []: List[int64, mem(normal)] -> 0 - 1;
+        [h: int64, t: List[int64, mem(normal)]] -> case is_solid(h) or is_stripe(h) of {
+            true -> h;
+            false -> first_object(t)
+        }
+    }
+}
+
+fn live_owned(balls: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)], solids: int64, player: int64) -> int64 {
+    case balls of {
+        []: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)] -> 0;
+        [b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, rest: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)]] -> case b.live and owns(solids, player, b.n) of {
+            true -> 1 + live_owned(rest, solids, player);
+            false -> live_owned(rest, solids, player)
+        }
+    }
+}
+
+// The balls of player's group still on the table: 7 while the table is open.
+fn remaining(r: { turn: int64, solids: int64, winner: int64, ball_in_hand: boolean, message: string }, balls: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)], player: int64) -> int64 {
+    case r.solids < 0 of {
+        true -> 7;
+        false -> live_owned(balls, r.solids, player)
+    }
+}
+
+fn new_game() -> { turn: int64, solids: int64, winner: int64, ball_in_hand: boolean, message: string } {
+    { turn: 0, solids: 0 - 1, winner: 0 - 1, ball_in_hand: false, message: "Player 1 to break" }
+}
+
+// What the foul was, or "" for none.
+fn foul(r: { turn: int64, solids: int64, winner: int64, ball_in_hand: boolean, message: string }, pocketed: List[int64, mem(normal)], first_hit: int64, cleared: boolean) -> string {
+    case has(pocketed, 0) of {
+        true -> "Scratch";
+        false -> case first_hit < 0 of {
+            true -> "Foul: no ball hit";
+            false -> case (first_hit == 8) and (not cleared) of {
+                true -> "Foul: the 8 first";
+                false -> case (r.solids >= 0) and (first_hit != 8) and (not owns(r.solids, r.turn, first_hit)) of {
+                    true -> "Foul: wrong ball first";
+                    false -> ""
+                }
+            }
+        }
+    }
+}
+
+fn after_shot(r: { turn: int64, solids: int64, winner: int64, ball_in_hand: boolean, message: string }, pocketed: List[int64, mem(normal)], first_hit: int64, balls: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)]) -> { turn: int64, solids: int64, winner: int64, ball_in_hand: boolean, message: string } {
+    case r.winner >= 0 of {
+        true -> r;
+        false -> {
+            // Cleared before the shot: none of the group is on the table, nor was pocketed now.
+            cleared: boolean <- (r.solids >= 0) and ((live_owned(balls, r.solids, r.turn) + count_owned(pocketed, r.solids, r.turn)) == 0);
+            what: string <- foul(r, pocketed, first_hit, cleared);
+            case has(pocketed, 8) of {
+                true -> eight_down(r, (what == "") and cleared);
+                false -> case what == "" of {
+                    false -> {
+                        turn: int64 <- other(r.turn);
+                        { turn: turn, solids: r.solids, winner: 0 - 1, ball_in_hand: true, message: concat(concat(what, ": ball in hand for "), name(turn)) }
+                    };
+                    true -> clean(r, pocketed)
+                }
+            }
+        }
+    }
+}
+
+fn eight_down(r: { turn: int64, solids: int64, winner: int64, ball_in_hand: boolean, message: string }, won: boolean) -> { turn: int64, solids: int64, winner: int64, ball_in_hand: boolean, message: string } {
+    winner: int64 <- case won of {
+        true -> r.turn;
+        false -> other(r.turn)
+    };
+    { turn: r.turn, solids: r.solids, winner: winner, ball_in_hand: false, message: concat(name(winner), " wins") }
+}
+
+// A shot without a foul, and without the 8.
+fn clean(r: { turn: int64, solids: int64, winner: int64, ball_in_hand: boolean, message: string }, pocketed: List[int64, mem(normal)]) -> { turn: int64, solids: int64, winner: int64, ball_in_hand: boolean, message: string } {
+    first: int64 <- first_object(pocketed);
+    case r.solids < 0 of {
+        true -> case first < 0 of {
+            true -> pass(r);
+            false -> {
+                solids: int64 <- case is_solid(first) of {
+                    true -> r.turn;
+                    false -> other(r.turn)
+                };
+                group: string <- case solids == r.turn of {
+                    true -> " has the solids";
+                    false -> " has the stripes"
+                };
+                { turn: r.turn, solids: solids, winner: 0 - 1, ball_in_hand: false, message: concat(name(r.turn), group) }
+            }
+        };
+        false -> case count_owned(pocketed, r.solids, r.turn) > 0 of {
+            true -> { turn: r.turn, solids: r.solids, winner: 0 - 1, ball_in_hand: false, message: concat(name(r.turn), " plays again") };
+            false -> pass(r)
+        }
+    }
+}
+
+fn pass(r: { turn: int64, solids: int64, winner: int64, ball_in_hand: boolean, message: string }) -> { turn: int64, solids: int64, winner: int64, ball_in_hand: boolean, message: string } {
+    turn: int64 <- other(r.turn);
+    { turn: turn, solids: r.solids, winner: 0 - 1, ball_in_hand: false, message: concat(name(turn), " to play") }
+}
