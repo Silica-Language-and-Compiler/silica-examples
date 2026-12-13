@@ -1,0 +1,240 @@
+// scene: what the picture shows, and where it is seen from. It is pure.
+//
+// A huge sphere is the ground. On it stand three big spheres in a row, glass in the middle, matte
+// on the left and polished metal on the right, and around them a field of small spheres, one near
+// each point of a grid. The small ones are mostly matte, some metal, a few glass. Their places and
+// colours are random, but the numbers come from a generator written here with a fixed start, so the
+// scene is the same in every run.
+//
+// Each sphere is 12 numbers, as the 48 bytes a buffer of float holds them in:
+//
+//     cx, cy, cz, radius, r, g, b, material, fuzz, ior, 0, 0
+//
+// material is 0 for matte, 1 for metal and 2 for glass. A glass sphere with a negative radius is
+// hollow: its surface faces inwards, which makes a bubble inside another glass sphere.
+module scene;
+
+use gpu;
+
+export spheres/0;
+export sphere_count/0;
+export camera/0;
+
+// ---- random numbers -------------------------------------------------------------------------
+
+// The "minimal standard" generator of Park and Miller (1988): each number is the one before times
+// 48271, modulo 2^31 - 1. The product stays well inside an int64.
+fn next(s: int64) -> int64 {
+    (s * 48271) % 2147483647
+}
+
+// The number k steps after s.
+fn later(s: int64, k: int64) -> int64 {
+    case k == 0 of {
+        true -> s;
+        false -> later(next(s), k - 1)
+    }
+}
+
+// A float64 from 0 up to 1, made from s. The 31 bits of s go to the top of the fraction of a number
+// between 1 and 2, and 1 is taken off.
+fn fraction(s: int64) -> float64 {
+    one: float64 <- 1.0;
+    float64_of_bits(4607182418800017408 + s * 2097152) - one
+}
+
+// The k-th random number after s, from 0 up to 1.
+fn draw(s: int64, k: int64) -> float64 {
+    fraction(later(s, k))
+}
+
+fn start() -> int64 {
+    20261212
+}
+
+// Each small sphere takes this many numbers from the generator, whether it uses them all or not.
+fn draws() -> int64 {
+    10
+}
+
+// ---- spheres --------------------------------------------------------------------------------
+
+// The bytes of one sphere.
+fn sphere(where: { x: float64, y: float64, z: float64 }, radius: float64, r: float64, g: float64, b: float64, material: float64, fuzz: float64, ior: float64) -> string {
+    sequence proc[mem(normal)]
+        zero: float64 <- 0.0;
+        all: List[float64, mem(normal)] <- [where.x, where.y, where.z, radius, r, g, b, material, fuzz, ior, zero, zero]
+    produces
+        pure gpu@f32_bytes(all)
+    end
+}
+
+fn at(x: float64, y: float64, z: float64) -> { x: float64, y: float64, z: float64 } {
+    { x: x, y: y, z: z }
+}
+
+fn matte(where: { x: float64, y: float64, z: float64 }, radius: float64, r: float64, g: float64, b: float64) -> string {
+    zero: float64 <- 0.0;
+    sphere(where, radius, r, g, b, zero, zero, zero)
+}
+
+fn metal(where: { x: float64, y: float64, z: float64 }, radius: float64, r: float64, g: float64, b: float64, fuzz: float64) -> string {
+    one: float64 <- 1.0;
+    zero: float64 <- 0.0;
+    sphere(where, radius, r, g, b, one, fuzz, zero)
+}
+
+fn glass(where: { x: float64, y: float64, z: float64 }, radius: float64) -> string {
+    one: float64 <- 1.0;
+    two: float64 <- 2.0;
+    zero: float64 <- 0.0;
+    ior: float64 <- 1.5;
+    sphere(where, radius, one, one, one, two, zero, ior)
+}
+
+// The ground, and the big three. The glass one has a bubble in it, 0.1 inside its surface.
+fn big_spheres() -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        ground: string <- matte(at(0.0, -1000.0, 0.0), 1000.0, 0.5, 0.55, 0.45);
+        middle: string <- glass(at(0.0, 1.0, 0.0), 1.0);
+        bubble: string <- glass(at(0.0, 1.0, 0.0), -0.9);
+        left: string <- matte(at(-4.0, 1.0, 0.0), 1.0, 0.4, 0.2, 0.1);
+        right: string <- metal(at(4.0, 1.0, 0.0), 1.0, 0.7, 0.6, 0.5, 0.0);
+        all: List[string, mem(normal)] <- [ground, middle, bubble, left, right]
+    produces
+        pure all
+    end
+}
+
+// ---- the field of small spheres -------------------------------------------------------------
+
+fn small_radius() -> float64 {
+    0.2
+}
+
+// The grid runs from -8 to 8 both ways.
+fn grid_low() -> int64 { 0 - 8 }
+fn grid_high() -> int64 { 8 }
+
+// The float64 of a small whole number.
+fn whole(n: int64) -> float64 {
+    one: float64 <- 1.0;
+    zero: float64 <- 0.0;
+    case n == 0 of {
+        true -> zero;
+        false -> case n < 0 of {
+            true -> whole(n + 1) - one;
+            false -> whole(n - 1) + one
+        }
+    }
+}
+
+// Whether a small sphere at p stays clear of the big sphere of radius 1 at (x, 1, 0), with 0.1 to
+// spare.
+fn clear_of(p: { x: float64, y: float64, z: float64 }, x: float64) -> boolean {
+    dx: float64 <- p.x - x;
+    dy: float64 <- p.y - 1.0;
+    gap: float64 <- 1.3;
+    dx * dx + dy * dy + p.z * p.z > gap * gap
+}
+
+fn clear(p: { x: float64, y: float64, z: float64 }) -> boolean {
+    (clear_of(p, -4.0) and clear_of(p, 0.0)) and clear_of(p, 4.0)
+}
+
+// Where the small sphere of grid point (a, b) sits: somewhere from 0.2 to 0.8 into the square, so
+// that two neighbours can touch but never overlap. It rests on the ground.
+fn small_place(a: int64, b: int64, s: int64) -> { x: float64, y: float64, z: float64 } {
+    low: float64 <- 0.2;
+    spread: float64 <- 0.6;
+    at(whole(a) + low + spread * draw(s, 1), small_radius(), whole(b) + low + spread * draw(s, 2))
+}
+
+// Three in four are matte, with a colour that leans dark (the product of two random numbers), one
+// in six metal, light and a little fuzzy, and the rest glass.
+fn small_sphere(p: { x: float64, y: float64, z: float64 }, s: int64) -> string {
+    choice: float64 <- draw(s, 0);
+    case choice < 0.75 of {
+        true -> matte(p, small_radius(), draw(s, 3) * draw(s, 4), draw(s, 5) * draw(s, 6), draw(s, 7) * draw(s, 8));
+        false -> case choice < 0.92 of {
+            true -> metal(p, small_radius(), light(draw(s, 3)), light(draw(s, 4)), light(draw(s, 5)), 0.5 * draw(s, 6));
+            false -> glass(p, small_radius())
+        }
+    }
+}
+
+// From 0.5 up to 1.
+fn light(u: float64) -> float64 {
+    half: float64 <- 0.5;
+    half + half * u
+}
+
+fn put(sphere: string, all: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        more: List[string, mem(normal)] <- prepend[string, mem(normal)](sphere, all)
+    produces
+        pure more
+    end
+}
+
+// Adds the small spheres from grid point (a, b) on, row by row, to all. s is the generator.
+fn field(a: int64, b: int64, s: int64, all: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case a > grid_high() of {
+        true -> all;
+        false -> case b > grid_high() of {
+            true -> field(a + 1, grid_low(), s, all);
+            false -> field(a, b + 1, later(s, draws()), maybe(small_place(a, b, s), s, all))
+        }
+    }
+}
+
+// The small sphere at p, unless it would touch one of the big three.
+fn maybe(p: { x: float64, y: float64, z: float64 }, s: int64, all: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case clear(p) of {
+        true -> put(small_sphere(p, s), all);
+        false -> all
+    }
+}
+
+fn joined(parts: List[string, mem(normal)]) -> string {
+    sequence proc[mem(normal), transport]
+        out: string <- join_bytes(parts)
+    produces
+        pure out
+    end
+}
+
+fn joined_two(a: List[string, mem(normal)], b: List[string, mem(normal)]) -> string {
+    concat(joined(a), joined(b))
+}
+
+// ---- what the kernel gets -------------------------------------------------------------------
+
+// All the spheres, 48 bytes each: the ground and the big three first, then the field.
+fn spheres() -> string {
+    joined_two(big_spheres(), field(grid_low(), grid_low(), start(), no_spheres()))
+}
+
+fn no_spheres() -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        none: List[string, mem(normal)] <- empty[string, mem(normal)]()
+    produces
+        pure none
+    end
+}
+
+fn sphere_count() -> int64 {
+    length_bytes(spheres()) / 48
+}
+
+// The camera, 16 numbers: where it is, what it looks at, which way is up, the vertical field of
+// view in degrees, the width of the lens, and the distance that is in focus. The last four are
+// padding.
+fn camera() -> string {
+    sequence proc[mem(normal)]
+        zero: float64 <- 0.0;
+        all: List[float64, mem(normal)] <- [13.0, 2.0, 3.0, zero, zero, zero, zero, 1.0, zero, 20.0, 0.1, 10.0, zero, zero, zero, zero]
+    produces
+        pure gpu@f32_bytes(all)
+    end
+}

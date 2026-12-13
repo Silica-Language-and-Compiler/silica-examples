@@ -1,0 +1,129 @@
+// kernels: the Metal source of the ray tracer, and the numbers the other modules share. It is pure:
+// dangerous_ray_tracer compiles the source and runs the kernels.
+//
+// The tracer follows Peter Shirley's "Ray Tracing in One Weekend": each ray bounces off spheres of
+// three materials until it flies off into the sky, which is the only light. Each pixel is the mean
+// of many such rays, each through a slightly different point of the pixel and of the lens.
+//
+// trace adds samples to accum, a float4 for each pixel: the sum of their colours, and how many.
+// finish turns accum into the bytes of a P6 picture, and the brightness of each pixel.
+module kernels;
+
+use gpu;
+
+export width/0;
+export height/0;
+export strips/0;
+export strip_rows/0;
+export samples_per_pass/0;
+export passes/0;
+export max_depth/0;
+export header_bytes/0;
+export header/0;
+export source/0;
+
+// ---- the numbers ----------------------------------------------------------------------------
+
+fn width() -> int64 { 960 }
+fn height() -> int64 { 540 }
+
+// The picture is drawn in four strips of rows, one by each actor.
+fn strips() -> int64 { 4 }
+fn strip_rows() -> int64 { 135 }
+
+// Each pass adds 8 samples to every pixel: 32 passes make 256.
+fn samples_per_pass() -> int64 { 8 }
+fn passes() -> int64 { 32 }
+
+// A ray that has bounced this many times is taken to be black.
+fn max_depth() -> int64 { 10 }
+
+// A P6 file starts with its kind, its size and its largest value, then 3 bytes for each pixel.
+fn header() -> string {
+    "P6\n960 540\n255\n"
+}
+
+fn header_bytes() -> int64 { 15 }
+
+// ---- the kernels ----------------------------------------------------------------------------
+
+// A sphere and the camera, as scene.silica writes them: plain floats, so that nothing is padded.
+fn preamble() -> string {
+    start: string <- "#include <metal_stdlib>\nusing namespace metal;\nstruct Sphere { float cx, cy, cz, radius, r, g, b, material, fuzz, ior, pad0, pad1; };\nstruct Camera { float from_x, from_y, from_z, at_x, at_y, at_z, up_x, up_y, up_z, vfov, aperture, focus_dist, pad0, pad1, pad2, pad3; };\n";
+    numbers: string <- concat(concat("constant int MAX_DEPTH = ", gpu@decimal(max_depth())), ";\nconstant float EPSILON = 1e-3f;\nconstant int MATTE = 0, METAL = 1, GLASS = 2;\n");
+    concat(start, numbers)
+}
+
+// Random numbers from a hash (PCG, as in Jarzynski and Olano, 2020). A seed made from the pixel,
+// the pass and the sample gives the same picture in every run.
+fn random() -> string {
+    hash: string <- "static uint pcg(uint v) {\n  uint s = v * 747796405u + 2891336453u;\n  uint w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;\n  return (w >> 22u) ^ w;\n}\n";
+    uniform: string <- "static float rnd(thread uint &seed) {\n  seed = pcg(seed);\n  return float(seed >> 8) * (1.0f / 16777216.0f);\n}\n";
+    concat(hash, uniform)
+}
+
+// A point on the sphere of radius 1, and a point in the disk of radius 1, both evenly spread.
+fn shapes() -> string {
+    on_sphere: string <- "static float3 random_unit_vector(thread uint &seed) {\n  float z = 2.0f * rnd(seed) - 1.0f, a = 2.0f * M_PI_F * rnd(seed);\n  float r = sqrt(max(0.0f, 1.0f - z * z));\n  return float3(r * cos(a), r * sin(a), z);\n}\n";
+    in_disk: string <- "static float2 random_in_disk(thread uint &seed) {\n  float a = 2.0f * M_PI_F * rnd(seed), r = sqrt(rnd(seed));\n  return r * float2(cos(a), sin(a));\n}\n";
+    concat(on_sphere, in_disk)
+}
+
+// The nearest sphere the ray meets, if any. The normal faces the ray, and front says whether the
+// ray comes from outside. A negative radius turns the normal inward, which makes a glass bubble.
+fn hit() -> string {
+    record: string <- "struct Hit { float3 p, normal; bool front; int index; };\n";
+    search: string <- "static bool hit_world(device const Sphere *spheres, int count, float3 o, float3 d, thread Hit &h) {\n  float nearest = INFINITY;\n  int best = -1;\n  for (int i = 0; i < count; i++) {\n    Sphere s = spheres[i];\n    float3 oc = o - float3(s.cx, s.cy, s.cz);\n    float a = dot(d, d), half_b = dot(oc, d), c = dot(oc, oc) - s.radius * s.radius;\n    float disc = half_b * half_b - a * c;\n    if (disc < 0.0f) continue;\n    float root = sqrt(disc), t = (-half_b - root) / a;\n    if (t < EPSILON || t > nearest) t = (-half_b + root) / a;\n    if (t < EPSILON || t > nearest) continue;\n    nearest = t;\n    best = i;\n  }\n  if (best < 0) return false;\n";
+    found: string <- "  Sphere s = spheres[best];\n  h.p = o + nearest * d;\n  float3 outward = (h.p - float3(s.cx, s.cy, s.cz)) / s.radius;\n  h.front = dot(d, outward) < 0.0f;\n  h.normal = h.front ? outward : -outward;\n  h.index = best;\n  return true;\n}\n";
+    concat(record, concat(search, found))
+}
+
+// Glass reflects more at a glancing angle: Schlick's approximation of how much.
+fn reflectance() -> string {
+    "static float reflectance(float cosine, float ratio) {\n  float r0 = (1.0f - ratio) / (1.0f + ratio);\n  r0 = r0 * r0;\n  return r0 + (1.0f - r0) * pow(1.0f - cosine, 5.0f);\n}\n"
+}
+
+// Where a ray goes after it hits a sphere, and how much of each colour is kept. It gives false
+// when the ray is absorbed. d is of length 1.
+//   matte: in a random direction near the normal (Lambertian)
+//   metal: reflected, then pushed a random way by fuzz; absorbed if that takes it into the surface
+//   glass: refracted, or reflected when it must be (total internal reflection) or by chance
+fn scatter() -> string {
+    start: string <- "static bool scatter(Sphere s, Hit h, thread float3 &d, thread float3 &colour, thread uint &seed) {\n  int material = int(s.material + 0.5f);\n  float3 albedo = float3(s.r, s.g, s.b);\n";
+    matte: string <- "  if (material == MATTE) {\n    d = h.normal + random_unit_vector(seed);\n    if (all(abs(d) < 1e-6f)) d = h.normal;\n    colour *= albedo;\n  } else if (material == METAL) {\n    d = reflect(d, h.normal) + clamp(s.fuzz, 0.0f, 1.0f) * random_unit_vector(seed);\n    if (dot(d, h.normal) <= 0.0f) return false;\n    colour *= albedo;\n";
+    glass: string <- "  } else {\n    float ratio = h.front ? 1.0f / s.ior : s.ior;\n    float cosine = min(dot(-d, h.normal), 1.0f), sine = sqrt(max(0.0f, 1.0f - cosine * cosine));\n    if (ratio * sine > 1.0f || reflectance(cosine, ratio) > rnd(seed)) d = reflect(d, h.normal);\n    else d = refract(d, h.normal, ratio);\n  }\n  d = normalize(d);\n  return true;\n}\n";
+    concat(start, concat(matte, glass))
+}
+
+// The light of the sky: white at the horizon, light blue overhead.
+fn sky() -> string {
+    "static float3 sky(float3 d) {\n  float a = 0.5f * (d.y + 1.0f);\n  return (1.0f - a) * float3(1.0f) + a * float3(0.5f, 0.7f, 1.0f);\n}\n"
+}
+
+// The colour a ray brings back: what is left of the sky's light after every bounce, or black when
+// it is absorbed or bounces too often.
+fn colour_of() -> string {
+    "static float3 colour_of(device const Sphere *spheres, int count, float3 o, float3 d, thread uint &seed) {\n  float3 colour = float3(1.0f);\n  for (int depth = 0; depth < MAX_DEPTH; depth++) {\n    Hit h;\n    if (!hit_world(spheres, count, o, d, h)) return colour * sky(d);\n    if (!scatter(spheres[h.index], h, d, colour, seed)) return float3(0.0f);\n    o = h.p;\n  }\n  return float3(0.0f);\n}\n"
+}
+
+// One thread for each pixel of the strip: samples rays, through random points of the pixel and of
+// the lens (whose size makes the depth of field), and adds their colours to accum. Row 0 is the
+// top of the picture.
+fn trace() -> string {
+    start: string <- "kernel void trace(device const Sphere *spheres [[buffer(0)]], device float4 *accum [[buffer(1)]], constant Camera &cam [[buffer(2)]], constant int &sphere_count [[buffer(3)]], constant int &width [[buffer(4)]], constant int &height [[buffer(5)]], constant int &band_y [[buffer(6)]], constant int &pass [[buffer(7)]], constant int &samples [[buffer(8)]], uint2 gid [[thread_position_in_grid]]) {\n  int x = int(gid.x), y = band_y + int(gid.y);\n  if (x >= width || y >= height) return;\n";
+    camera: string <- "  float3 from = float3(cam.from_x, cam.from_y, cam.from_z), at = float3(cam.at_x, cam.at_y, cam.at_z);\n  float3 w = normalize(from - at), u = normalize(cross(float3(cam.up_x, cam.up_y, cam.up_z), w)), v = cross(w, u);\n  float view_h = 2.0f * tan(cam.vfov * M_PI_F / 360.0f), view_w = view_h * float(width) / float(height);\n  float3 across = cam.focus_dist * view_w * u, down = -cam.focus_dist * view_h * v;\n  float3 top_left = from - cam.focus_dist * w - 0.5f * across - 0.5f * down;\n";
+    samples_part: string <- "  float3 sum = float3(0.0f);\n  for (int k = 0; k < samples; k++) {\n    uint seed = pcg(uint(x) + pcg(uint(y) + pcg(uint(pass) + pcg(uint(k)))));\n    float2 lens = 0.5f * cam.aperture * random_in_disk(seed);\n    float3 o = from + lens.x * u + lens.y * v;\n    float3 target = top_left + (float(x) + rnd(seed)) / float(width) * across + (float(y) + rnd(seed)) / float(height) * down;\n    float3 c = colour_of(spheres, sphere_count, o, normalize(target - o), seed);\n    if (any(isnan(c)) || any(isinf(c))) c = float3(0.0f);\n    sum += c;\n  }\n  accum[y * width + x] += float4(sum, float(samples));\n}\n";
+    concat(start, concat(camera, samples_part))
+}
+
+// One thread for each pixel: the mean colour, brighter in the dark parts (gamma 2) as screens
+// expect, to three bytes of the picture after its header; and how bright it looks, to light.
+fn finish() -> string {
+    "kernel void finish(device const float4 *accum [[buffer(0)]], device uchar *image [[buffer(1)]], device float *light [[buffer(2)]], constant int &width [[buffer(3)]], constant int &height [[buffer(4)]], constant int &header [[buffer(5)]], uint2 gid [[thread_position_in_grid]]) {\n  int x = int(gid.x), y = int(gid.y);\n  if (x >= width || y >= height) return;\n  int i = y * width + x;\n  float4 a = accum[i];\n  float3 c = a.w > 0.0f ? a.rgb / a.w : float3(0.0f);\n  c = clamp(sqrt(max(c, 0.0f)), 0.0f, 0.999f);\n  for (int k = 0; k < 3; k++) image[header + 3 * i + k] = uchar(int(256.0f * c[k]));\n  light[i] = dot(c, float3(0.2126f, 0.7152f, 0.0722f));\n}\n"
+}
+
+fn source() -> string {
+    helpers: string <- concat(concat(preamble(), random()), concat(shapes(), hit()));
+    tracing: string <- concat(concat(reflectance(), scatter()), concat(sky(), colour_of()));
+    concat(concat(helpers, tracing), concat(trace(), finish()))
+}
