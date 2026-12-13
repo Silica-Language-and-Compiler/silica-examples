@@ -1,0 +1,74 @@
+// A small Mac text editor: open a file, edit it, save it. See README.md.
+//
+//   $ silica run gui/text-editor                      an empty, untitled document
+//   $ silica run gui/text-editor -- notes.txt         that file (made by the first save if new)
+//   $ silica run gui/text-editor -- --self-test FILE  the test CI runs, with no one at the Mac
+//
+// This module starts the workers and the editor actor. editor.silica is the editor itself, and
+// editor_ui.silica what it shows. Four extensions do the work Silica has no built-in way to do:
+// gui (the window, through AppKit), io (reading files), process (opening a file for writing) and
+// their FFI workers, spawned here. A module that uses dangerous_* modules must be named
+// dangerous_* itself, hence this module's name.
+module dangerous_text_editor;
+
+use gui;
+use dangerous_gui;
+use dangerous_io;
+use dangerous_process;
+use editor;
+use editor_ui;
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// Any actor that fails ends the program, with its report on standard error.
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[device_io, concurrency]
+        _: atom <- println_stderr(report);
+        _: boolean <- cast_exit(1)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn self_test_file(rest: List[string, mem(normal)]) -> string {
+    case rest of {
+        []: List[string, mem(normal)] -> "/tmp/silica-text-editor-self-test.txt";
+        [h: string, _t: List[string, mem(normal)]] -> h
+    }
+}
+
+// The editor's first state, from the command line: a file to open, or --self-test and the file
+// the test may write.
+fn first_state(args: List[string, mem(normal)]) -> { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } {
+    case args of {
+        []: List[string, mem(normal)] -> editor@start("", 0, "");
+        [h: string, t: List[string, mem(normal)]] -> case h == "--self-test" of {
+            true -> editor@start("", 1, self_test_file(t));
+            false -> editor@start(h, 0, "")
+        }
+    }
+}
+
+// The menus and the window, in one request. Its reply (id 2) starts the editor.
+fn interface() -> string {
+    concat(editor_ui@menus(), editor_ui@window("Untitled", "", editor_ui@status("", false, "")))
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        rep: actor_ref <- spawn(0, reporter, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _: atom <- register_failure_reporter(rep);
+        _g: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_gui@worker, :dangerous_gui_worker, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _e: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_gui@worker, :dangerous_gui_events, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _i: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_io@worker, :dangerous_io_worker, stack_policy(0, :keep_high_water), state_policy(:keep_state_area));
+        _p: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_process@worker, :dangerous_process_worker, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        args: List[string, mem(normal)] <- program_args();
+        me: actor_ref <- spawn(first_state(args), editor@run, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _: boolean <- gui@apply(me, 2, interface());
+        code: int64 <- wait_for_exit()
+    produces
+        pure code
+    end
+}

@@ -1,0 +1,199 @@
+// editor_ui: what the editor shows, as gui commands, and the words in its title and status line.
+// It is pure: it only writes commands down, and the editor module sends them.
+//
+// The ids the program gives its widgets and dialogs:
+//
+//    1 the window        31 File > New        50 the "save changes?" alert
+//    2 the text area     32 File > Open...    60 the Open panel
+//    3 the status line   33 File > Save       61 the Save panel
+//                        34 File > Save As... 90 the self-test's time limit (a timer)
+module editor_ui;
+
+use gui;
+
+export window_id/0;
+export area_id/0;
+export status_id/0;
+export new_item/0;
+export open_item/0;
+export save_item/0;
+export save_as_item/0;
+export alert_id/0;
+export open_panel_id/0;
+export save_panel_id/0;
+export timer_id/0;
+export menus/0;
+export window/3;
+export base_name/1;
+export title/2;
+export counts/1;
+export status/3;
+export ask_to_save/2;
+
+fn window_id() -> int64 {
+    1
+}
+
+fn area_id() -> int64 {
+    2
+}
+
+fn status_id() -> int64 {
+    3
+}
+
+fn new_item() -> int64 {
+    31
+}
+
+fn open_item() -> int64 {
+    32
+}
+
+fn save_item() -> int64 {
+    33
+}
+
+fn save_as_item() -> int64 {
+    34
+}
+
+fn alert_id() -> int64 {
+    50
+}
+
+fn open_panel_id() -> int64 {
+    60
+}
+
+fn save_panel_id() -> int64 {
+    61
+}
+
+fn timer_id() -> int64 {
+    90
+}
+
+// The File menu, between the wrapper's own Edit and Window menus. A capital letter as the
+// shortcut adds Shift: "S" is Cmd-Shift-S.
+fn menus() -> string {
+    concat(
+        gui@set_app_name("Text Editor"),
+        gui@menu_bar(gui@menu("File", gui@join5(
+            gui@menu_item(new_item(), "New", "n"),
+            gui@menu_item(open_item(), "Open…", "o"),
+            gui@menu_separator(),
+            gui@menu_item(save_item(), "Save", "s"),
+            gui@menu_item(save_as_item(), "Save As…", "S")))))
+}
+
+// The window: the text area over the whole of it, and a thin status line along the bottom. The
+// window is the whole interface, so it is made again, with the same text, when the user closes
+// it and then cancels (see the editor module).
+fn window(name: string, text: string, status_text: string) -> string {
+    gui@join4(
+        gui@window(window_id(), name, 760, 540, gui@column(0, 0, gui@join3(
+            gui@text_area(area_id(), text),
+            gui@separator(),
+            gui@padded(6, gui@label(status_id(), status_text))))),
+        gui@set_min_size(window_id(), 360, 220),
+        gui@set_font(status_id(), 11, false),
+        gui@focus(area_id()))
+}
+
+// ---- words ----------------------------------------------------------------------------------
+
+fn byte(s: string, i: int64) -> int64 {
+    sequence proc[transport]
+        b: int64 <- byte_at(s, i)
+    produces
+        pure b
+    end
+}
+
+fn slice(s: string, start: int64, stop: int64) -> string {
+    sequence proc[mem(normal), transport]
+        out: string <- byte_slice(s, start, stop)
+    produces
+        pure out
+    end
+}
+
+// Where the last '/' of a path is, or -1.
+fn last_slash(path: string, i: int64) -> int64 {
+    case i < 0 of {
+        true -> i;
+        false -> case byte(path, i) == 47 of {
+            true -> i;
+            false -> last_slash(path, i - 1)
+        }
+    }
+}
+
+// The file's name without its folder; "Untitled" for a document never saved.
+fn base_name(path: string) -> string {
+    case path == "" of {
+        true -> "Untitled";
+        false -> slice(path, last_slash(path, length_bytes(path) - 1) + 1, length_bytes(path))
+    }
+}
+
+// The window's title, as a Mac application writes it: the file's name, and "Edited" while there
+// are changes that are not saved.
+fn title(path: string, modified: boolean) -> string {
+    case modified of {
+        true -> concat(base_name(path), " — Edited");
+        false -> base_name(path)
+    }
+}
+
+// Lines ('\n' + 1, none in an empty text) and characters (UTF-8 code points: every byte that does
+// not continue a character, so not 0x80 to 0xBF), in one pass.
+fn tally(s: string, i: int64, n: int64, lines: int64, chars: int64) -> (int64, int64) {
+    case i == n of {
+        true -> (lines, chars);
+        false -> {
+            b: int64 <- byte(s, i);
+            more_lines: int64 <- case b == 10 of { true -> 1; false -> 0 };
+            more_chars: int64 <- case b >= 128 and b < 192 of { true -> 0; false -> 1 };
+            tally(s, i + 1, n, lines + more_lines, chars + more_chars)
+        }
+    }
+}
+
+fn plural(n: int64, one: string, many: string) -> string {
+    case n == 1 of {
+        true -> concat("1 ", one);
+        false -> concat(concat(gui@decimal(n), " "), many)
+    }
+}
+
+fn counts_of(t: (int64, int64)) -> string {
+    (lines: int64, chars: int64) <- t;
+    concat(concat(plural(lines, "line", "lines"), ", "), plural(chars, "character", "characters"))
+}
+
+// "3 lines, 64 characters".
+fn counts(text: string) -> string {
+    case text == "" of {
+        true -> "0 lines, 0 characters";
+        false -> counts_of(tally(text, 0, length_bytes(text), 1, 0))
+    }
+}
+
+// The status line: a message first when there is one ("Saved", "Opened"), then "Edited" while
+// there are unsaved changes, then the counts.
+fn status(message: string, modified: boolean, text: string) -> string {
+    edited: string <- case modified of { true -> "Edited · "; false -> "" };
+    lead: string <- case message == "" of { true -> ""; false -> concat(message, " · ") };
+    concat(concat(lead, edited), counts(text))
+}
+
+// The question asked before changes would be lost: a sheet on the window while it is open, an
+// alert of its own (window 0) once the user has closed it. The answer comes as :answered, with
+// the button's index: 0 Save, 1 Don't Save, 2 Cancel.
+fn ask_to_save(path: string, on_window: boolean) -> string {
+    question: string <- concat(concat("Do you want to save the changes you made to “", base_name(path)), "”?");
+    window: int64 <- case on_window of { true -> window_id(); false -> 0 };
+    gui@alert(alert_id(), :warning, question, "Your changes will be lost if you don’t save them.", "Save\nDon’t Save\nCancel", window)
+}
