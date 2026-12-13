@@ -4,20 +4,22 @@ Small, runnable programs written in [Silica](https://github.com/Silica-Language-
 
 | Example | Shows |
 | ------- | ----- |
-| [`hello-world`](hello-world/) | Printing a line: the `device_io` effect inside a `sequence proc` block |
-| [`list-pipeline`](list-pipeline/) | `List[int64, mem(normal)]`, list patterns, and `map`/`filter`/`fold` with function literals |
-| [`shapes`](shapes/) | A sum type of tagged tuples, matched with `case`, with `float64` arithmetic |
-| [`countdown`](countdown/) | Timers: an actor that schedules its own messages with `send_after` and measures elapsed time |
-| [`simple-web-server`](simple-web-server/) | An HTTP server on `127.0.0.1:5173` that answers every request with one fixed response, built from actors and the standard library's `(:tcp)` carrier |
-| [`complex-web-server`](complex-web-server/) | A web server on `127.0.0.1:8080` with a static site read from `public/` at request time, through `(:store)` carriers started for each file, an LRU page cache with ETags, `304 Not Modified` and coalesced reads, and a JSON to-do API over an in-memory database |
-| [`ml-linear-regression`](ml-linear-regression/) | Least-squares linear regression over a CSV file, replayed from a `(:store)` storage carrier: records unframed, `decode`d and parsed, with flat memory however long the file is |
-| [`read-log-file`](read-log-file/) | Reading a text log through a `(:store)` storage carrier and printing its `[ERROR]` rows, with a byte-level parser and per-level counts |
-| [`local-persistence`](local-persistence/) | A log that survives between runs: each run appends to a `(:store)` carrier on a `(:backing)` file, syncs it to disk and replays everything stored so far |
-| [`self-healing-workers`](self-healing-workers/) | Let it crash: a `Supervisor` restarts workers that die on poisoned jobs, a `FailureReporter` prints each crash, and the work carries on |
-| [`kv-server`](kv-server/) | A small Redis-like key-value server on `127.0.0.1:6380` (`SET`, `GET`, `DEL`, `KEYS`): the `(:tcp)` carrier for clients and a `(:store)` log that restores the data after a restart |
-| [`route-planner`](route-planner/) | Dijkstra shortest paths and Prim's minimum spanning tree over a European road network, using the standard library's weighted graph and Brodal–Okasaki priority queue |
-| [`sensor-telemetry`](sensor-telemetry/) | Timer-driven sensor actors send `wire_etf`-encoded readings over the `(:udp)` carrier to a collector that prints a live min/max/mean dashboard |
-| [`parallel-wordcount`](parallel-wordcount/) | Map-reduce word count: one mapper actor pinned to each CPU core, merged by a reducer into totals and a top-10 list |
+| [`general/hello-world`](general/hello-world/) | Printing a line: the `device_io` effect inside a `sequence proc` block |
+| [`general/list-pipeline`](general/list-pipeline/) | `List[int64, mem(normal)]`, list patterns, and `map`/`filter`/`fold` with function literals |
+| [`general/shapes`](general/shapes/) | A sum type of tagged tuples, matched with `case`, with `float64` arithmetic |
+| [`general/countdown`](general/countdown/) | Timers: an actor that schedules its own messages with `send_after` and measures elapsed time |
+| [`general/simple-web-server`](general/simple-web-server/) | An HTTP server on `127.0.0.1:5173` that answers every request with one fixed response, built from actors and the standard library's `(:tcp)` carrier |
+| [`general/complex-web-server`](general/complex-web-server/) | A web server on `127.0.0.1:8080` with a static site read from `public/` at request time, through `(:store)` carriers started for each file, an LRU page cache with ETags, `304 Not Modified` and coalesced reads, and a JSON to-do API over an in-memory database |
+| [`general/ml-linear-regression`](general/ml-linear-regression/) | Least-squares linear regression over a CSV file, replayed from a `(:store)` storage carrier: records unframed, `decode`d and parsed, with flat memory however long the file is |
+| [`general/read-log-file`](general/read-log-file/) | Reading a text log through a `(:store)` storage carrier and printing its `[ERROR]` rows, with a byte-level parser and per-level counts |
+| [`general/local-persistence`](general/local-persistence/) | A log that survives between runs: each run appends to a `(:store)` carrier on a `(:backing)` file, syncs it to disk and replays everything stored so far |
+| [`general/self-healing-workers`](general/self-healing-workers/) | Let it crash: a `Supervisor` restarts workers that die on poisoned jobs, a `FailureReporter` prints each crash, and the work carries on |
+| [`general/kv-server`](general/kv-server/) | A small Redis-like key-value server on `127.0.0.1:6380` (`SET`, `GET`, `DEL`, `KEYS`): the `(:tcp)` carrier for clients and a `(:store)` log that restores the data after a restart |
+| [`general/route-planner`](general/route-planner/) | Dijkstra shortest paths and Prim's minimum spanning tree over a European road network, using the standard library's weighted graph and Brodal–Okasaki priority queue |
+| [`general/sensor-telemetry`](general/sensor-telemetry/) | Timer-driven sensor actors send `wire_etf`-encoded readings over the `(:udp)` carrier to a collector that prints a live min/max/mean dashboard |
+| [`general/parallel-wordcount`](general/parallel-wordcount/) | Map-reduce word count: one mapper actor pinned to each CPU core, merged by a reducer into totals and a top-10 list |
+| [`general/glass-mine`](general/glass-mine/) | A choose-your-own-adventure played from the keyboard: standard input through the `(:serial) (:stdin)` carrier, put back into lines with `wireframe`'s `:lines` framing (needs a compiler from `compiler-84b6e087` on; see its README) |
+| [`games/billiards`](games/billiards/) | Eight-ball pool for two at one Mac, ray-traced on the GPU at 60 frames a second: a Metal kernel draws each frame into a `gui` canvas, while Silica runs the physics, the rules and a camera that follows the shot, with mouse and keyboard controls and a self-test that plays the break. macOS only |
 | [`gpu/housing-prices`](gpu/housing-prices/) | A neural network that learns California house prices from a Kaggle dataset on a Mac's GPU: a CSV parser, a held-out test set, and backpropagation with Adam from matrix products and Metal kernels. macOS only |
 | [`gpu/linear-regression`](gpu/linear-regression/) | Gradient descent over a million rows on a Mac's GPU, through the `gpu` extension: a Metal kernel that makes the data, and matrix products joined into runs, with only the loss and the weights read back. macOS only |
 | [`gpu/mnist`](gpu/mnist/) | Handwritten digit recognition on a Mac's GPU: a neural network with softmax, trained in mini-batches on images that go from file to GPU without passing through Silica, and that draws the digits it reads. Downloads its images first. macOS only |
@@ -45,7 +47,6 @@ Small, runnable programs written in [Silica](https://github.com/Silica-Language-
 | [`unix/tr`](unix/tr/) | `tr` rewritten from scratch with every GNU option: `-c`, `-d`, `-s` and `-t`, with ranges, escapes, classes and repeats, byte for byte (NUL included) |
 | [`unix/uniq`](unix/uniq/) | `uniq` rewritten from scratch with GNU's options: `-c`, `-d`, `-D`, `-u`, `--group`, `-i`, `-f`, `-s`, `-w` and `-z`, keeping only the line it compares with |
 | [`unix/wc`](unix/wc/) | `wc` rewritten from scratch with every GNU option: lines, words, UTF-8 characters, bytes and display width, streaming in 64 KiB chunks, with `--files0-from` and `--total` |
-| [`glass-mine`](glass-mine/) | A choose-your-own-adventure played from the keyboard: standard input through the `(:serial) (:stdin)` carrier, put back into lines with `wireframe`'s `:lines` framing (needs a compiler from `compiler-84b6e087` on; see its README) |
 | [`tempus-viewer`](tempus-viewer/) | A larger project: a macOS viewer for TEMPUS networks, a SwiftUI app around a Silica core of supervised actors, with a local test network of Silica nodes built on BEES. Built with its own scripts, not the `silica` CLI, and needs [project-bees](https://github.com/Silica-Language-and-Compiler/project-bees) beside this repository; see its [RUNNING.md](tempus-viewer/RUNNING.md) |
 
 `glass-mine` is the one example you play yourself: it reads the keyboard through the standard-input carrier.
@@ -79,12 +80,12 @@ Clone this repository, and run an example from its root:
 ```console
 $ git clone https://github.com/Silica-Language-and-Compiler/silica-examples.git
 $ cd silica-examples
-$ silica run hello-world
+$ silica run general/hello-world
    Compiling hello-world (1 module) with silica-999921-macos-applesilicon
   Assembling hello-world
      Linking hello-world
-    Finished hello-world/.silica-build/hello-world/hello-world
-     Running hello-world/.silica-build/hello-world/hello-world
+    Finished general/hello-world/.silica-build/hello-world/hello-world
+     Running general/hello-world/.silica-build/hello-world/hello-world
 Hello, world!
 ```
 
@@ -95,23 +96,23 @@ A Silica `main` that returns an atom exits with that atom's index. `hello-world`
 To try the web server, run it in one terminal and query it from another:
 
 ```console
-$ silica run simple-web-server
+$ silica run general/simple-web-server
 $ curl http://localhost:5173
 Hello Web Server
 ```
 
-`complex-web-server` serves the files in `complex-web-server/public/`, so pack them first. Then open <http://localhost:8080>:
+`complex-web-server` serves the files in `general/complex-web-server/public/`, so pack them first. Then open <http://localhost:8080>:
 
 ```console
-$ python3 complex-web-server/pack_public.py
-$ silica run complex-web-server
+$ python3 general/complex-web-server/pack_public.py
+$ silica run general/complex-web-server
 ```
 
 `ml-linear-regression` reads its CSV through a storage log, so convert the CSV first, from the repository root:
 
 ```console
-$ python3 ml-linear-regression/csv_to_sildat.py
-$ silica run ml-linear-regression
+$ python3 general/ml-linear-regression/csv_to_sildat.py
+$ silica run general/ml-linear-regression
 ```
 
 `gpu/mnist` learns from images that are not in this repository, so download them first:
@@ -124,8 +125,8 @@ $ silica run gpu/mnist
 `read-log-file` reads a text log through the same kind of backing. `silica sildat` packs the log; `--capacity` is the size in the program's `(:backing)` link:
 
 ```console
-$ silica sildat read-log-file/app.log read-log-file/__ignore__app.sildat --capacity 1048576
-$ silica run read-log-file
+$ silica sildat general/read-log-file/app.log general/read-log-file/__ignore__app.sildat --capacity 1048576
+$ silica run general/read-log-file
 ```
 
 The `unix` commands (all but `echo`) reach the operating system through the extensions [`path`](https://github.com/Silica-Language-and-Compiler/extension-path), [`fs`](https://github.com/Silica-Language-and-Compiler/extension-fs), [`io`](https://github.com/Silica-Language-and-Compiler/extension-io) and [`process`](https://github.com/Silica-Language-and-Compiler/extension-process). Each lists the ones it uses in its `silica.bom`, and the first build installs them. Arguments after `--` go to the program:
@@ -134,9 +135,9 @@ The `unix` commands (all but `echo`) reach the operating system through the exte
 $ silica run unix/ls -- -lah unix
 ```
 
-`local-persistence` creates its own log file on the first run, so there is nothing to convert. Run it a few times to watch the log grow, and delete `local-persistence/__ignore__journal.sildat` to start over.
+`local-persistence` creates its own log file on the first run, so there is nothing to convert. Run it a few times to watch the log grow, and delete `general/local-persistence/__ignore__journal.sildat` to start over.
 
-See [`simple-web-server/README.md`](simple-web-server/README.md) for how the web server works.
+See [`general/simple-web-server/README.md`](general/simple-web-server/README.md) for how the web server works.
 
 ## Adding an example
 
@@ -151,14 +152,14 @@ If the example does not run on every platform, name those it does in a file call
 
 If the build needs anything else first, add a `ci-setup.sh`. It runs before step 1, with `bash` from the repository root, and it must exit 0.
 
-If an example needs setup first, never exits on its own (like a server), or prints output worth checking, add a `ci.sh` to its folder. It then runs in place of step 2, with `bash` from the repository root, and it must exit 0. Anything it leaves running is stopped afterwards. See [`read-log-file/ci.sh`](read-log-file/ci.sh) and [`simple-web-server/ci.sh`](simple-web-server/ci.sh) for examples.
+If an example needs setup first, never exits on its own (like a server), or prints output worth checking, add a `ci.sh` to its folder. It then runs in place of step 2, with `bash` from the repository root, and it must exit 0. Anything it leaves running is stopped afterwards. See [`general/read-log-file/ci.sh`](general/read-log-file/ci.sh) and [`general/simple-web-server/ci.sh`](general/simple-web-server/ci.sh) for examples.
 
 To run the same checks locally, from the repository root:
 
 ```console
-$ .github/scripts/run-examples.sh                 # every example
-$ .github/scripts/run-examples.sh hello-world     # just this one
-$ .github/scripts/run-examples.sh unix/ls         # a grouped example
+$ .github/scripts/run-examples.sh                      # every example
+$ .github/scripts/run-examples.sh general/hello-world  # just this one
+$ .github/scripts/run-examples.sh unix/ls              # one from another group
 ```
 
 ## Learn more

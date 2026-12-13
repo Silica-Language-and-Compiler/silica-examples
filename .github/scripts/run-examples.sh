@@ -2,7 +2,7 @@
 # Builds and runs every example in this repository and checks that each one works.
 #
 #   .github/scripts/run-examples.sh                      every example
-#   .github/scripts/run-examples.sh hello-world unix/ls  only these
+#   .github/scripts/run-examples.sh general/hello-world unix/ls  only these
 #
 # An example is a folder with a .silica file directly in it: a top-level folder, or a folder
 # one level down in a top-level folder that groups examples (unix/ls), so a new example is

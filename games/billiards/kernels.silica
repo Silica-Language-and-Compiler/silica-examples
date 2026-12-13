@@ -1,0 +1,164 @@
+// kernels: the Metal source of the billiards renderer, and the size of the picture. It is pure:
+// the app compiles the source, runs `render` once a frame and draws the bytes it makes.
+//
+// render is a ray tracer for one pixel a thread. Each ray meets the table, the balls and the cue
+// stick, worked out exactly (planes, boxes, spheres, a cone), and nothing else is stored on the
+// GPU: the frame and the balls come in as two small lists of numbers.
+//
+// - frame, 16 floats: the eye (0..2), the point looked at (3..5), the vertical field of view in
+//   degrees (6), the frame number (7), whether the cue is shown (8), its angle (9), its pull-back
+//   (10) and the length of the aim guide (11).
+// - balls, 8 floats a ball: x, z, live, n and the quaternion qw, qx, qy, qz that turns the ball.
+//
+// The light is one lamp over the table. Shadows of the balls and the cue are soft: each part of
+// the lamp is a disc, each ball a disc in front of it, and the shadow is how much one covers the
+// other. A ball also reflects the room once, so it shows the lamp, the felt and the other balls.
+// Four rays a pixel smooth the edges.
+module kernels;
+
+use gpu;
+
+export width/0;
+export height/0;
+export source/0;
+
+fn width() -> int64 { 960 }
+fn height() -> int64 { 540 }
+
+// The sizes of the table, in metres, as in the contract, and where the lamp hangs. The kinds
+// name what a ray hit.
+fn preamble() -> string {
+    part1: string <- concat(concat("#include <metal_stdlib>\nusing namespace metal;\nconstant int W = ", gpu@decimal(width())), concat(", H = ", concat(gpu@decimal(height()), ";\nconstant float HL = 1.27f, HW = 0.635f, R = 0.028575f;\nconstant float IN_X = 1.32f, IN_Z = 0.685f, OUT_X = 1.44f, OUT_Z = 0.805f;\nconstant float RAIL_TOP = 0.045f, RAIL_BOT = -0.17f, FLOOR_Y = -0.76f;\nconstant float LAMP_Y = 1.0f, LAMP_HX = 0.85f, LAMP_HZ = 0.2f, LAMP_POWER = 4.0f, LAMP_GLOW = 40.0f;\n")));
+    part2: string <- "constant float EXPOSURE = 1.1f;\nconstant float3 LAMP_TINT = float3(1.0f, 0.9f, 0.76f);\nconstant int K_NONE = 0, K_FELT = 1, K_CUSHION = 2, K_RAIL = 3, K_BALL = 4, K_CUE = 5, K_FLOOR = 6, K_BODY = 7, K_LAMP = 8, K_HOLE = 9;\nconstant float2 POCKET[6] = { float2(-1.27f, -0.635f), float2(0.0f, -0.665f), float2(1.27f, -0.635f), float2(-1.27f, 0.635f), float2(0.0f, 0.665f), float2(1.27f, 0.635f) };\n";
+    part3: string <- "constant uint GLYPH[10] = { 0x7b6fu, 0x2c97u, 0x73e7u, 0x73cfu, 0x5bc9u, 0x79cfu, 0x79efu, 0x7249u, 0x7befu, 0x7bcfu };\nstruct Hit { float t; float3 n; int kind; int id; };\nstruct Cue { bool on; float3 pa, pb; float ra, rb; };\n";
+    concat(part1, concat(part2, part3))
+}
+
+// Fixed noise from a hash of a point: the cloth, the grain of the wood and the dither are the
+// same in every frame, so a still picture does not flicker.
+fn noise() -> string {
+    part1: string <- "static float hash21(float2 p) {\n  p = fract(p * float2(123.34f, 456.21f));\n  p += dot(p, p + 45.32f);\n  return fract(p.x * p.y);\n}\nstatic float vnoise(float2 p) {\n  float2 i = floor(p), f = fract(p);\n  f = f * f * (3.0f - 2.0f * f);\n  float a = hash21(i), b = hash21(i + float2(1.0f, 0.0f)), c = hash21(i + float2(0.0f, 1.0f)), d = hash21(i + float2(1.0f, 1.0f));\n  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);\n}\n";
+    part2: string <- "static float fbm(float2 p) {\n  return 0.5f * vnoise(p) + 0.3f * vnoise(p * 2.03f + 7.1f) + 0.2f * vnoise(p * 4.01f + 3.7f);\n}\n";
+    concat(part1, part2)
+}
+
+// The pocket a point of the table is over, or -1. grow widens each hole, for its rim.
+fn pockets() -> string {
+    "static float pocket_r(int i) { return (i == 1 || i == 4) ? 0.06f : 0.065f; }\nstatic int pocket_at(float2 p, float grow) {\n  for (int i = 0; i < 6; i++) {\n    float r = pocket_r(i) + grow;\n    if (distance_squared(p, POCKET[i]) < r * r) return i;\n  }\n  return -1;\n}\n"
+}
+
+// Where a ray first meets a sphere, a box, and a cushion: a prism cut by seven planes, in the
+// cushion's own frame (u along it, y up, s outward from its nose). Each gives true and keeps the
+// nearer hit when it is nearer than t.
+fn shapes() -> string {
+    part1: string <- "static uint live_balls(constant float *balls, int skip) {\n  uint m = 0u;\n  for (int i = 0; i < 16; i++) if (i != skip && balls[i * 8 + 2] > 0.5f) m |= 1u << i;\n  return m;\n}\nstatic float hit_sphere(float3 ro, float3 rd, float3 c, float r) {\n  float3 oc = ro - c;\n  float b = dot(oc, rd), h = b * b - dot(oc, oc) + r * r;\n  if (h < 0.0f) return -1.0f;\n  return -b - sqrt(h);\n}\n";
+    part2: string <- "static bool hit_box(float3 ro, float3 rd, float3 lo, float3 hi, thread float &t, thread float3 &n) {\n  float3 inv = 1.0f / rd;\n  float3 t0 = (lo - ro) * inv, t1 = (hi - ro) * inv;\n  float3 a = min(t0, t1), b = max(t0, t1);\n  float tn = max(max(a.x, a.y), a.z), tf = min(min(b.x, b.y), b.z);\n  if (tn > tf || tn < 1e-4f || tn >= t) return false;\n  t = tn;\n  n = tn == a.x ? float3(-sign(rd.x), 0.0f, 0.0f) : (tn == a.y ? float3(0.0f, -sign(rd.y), 0.0f) : float3(0.0f, 0.0f, -sign(rd.z)));\n  return true;\n}\n";
+    part3: string <- "static void clip(float3 lo, float3 ld, float3 pn, float pd, thread float &tn, thread float &tf, thread float3 &nn) {\n  float den = dot(pn, ld), dist = pd - dot(pn, lo);\n  if (fabs(den) < 1e-9f) { if (dist < 0.0f) tf = -1.0f; return; }\n  float tt = dist / den;\n  if (den < 0.0f) { if (tt > tn) { tn = tt; nn = pn; } }\n  else tf = min(tf, tt);\n}\n";
+    part4: string <- "static bool hit_cushion(float3 ro, float3 rd, int i, thread float &t, thread float3 &n) {\n  float2 o, a, s;\n  float u0, u1, k0, k1;\n  if (i < 4) {\n    float side = i < 2 ? 1.0f : -1.0f, right = (i & 1) ? 1.0f : -1.0f;\n    o = float2(0.0f, side * HW); a = float2(1.0f, 0.0f); s = float2(0.0f, side);\n    u0 = right > 0.0f ? 0.075f : -(HL - 0.075f); u1 = right > 0.0f ? HL - 0.075f : -0.075f;\n    k0 = right > 0.0f ? 0.3f : 0.55f; k1 = right > 0.0f ? 0.55f : 0.3f;\n  } else {\n    float side = i == 4 ? 1.0f : -1.0f;\n    o = float2(side * HL, 0.0f); a = float2(0.0f, 1.0f); s = float2(side, 0.0f);\n    u0 = -(HW - 0.075f); u1 = HW - 0.075f; k0 = 0.55f; k1 = 0.55f;\n  }\n  float2 rel = ro.xz - o;\n  float3 lo = float3(dot(rel, a), ro.y, dot(rel, s)), ld = float3(dot(rd.xz, a), rd.y, dot(rd.xz, s));\n  float tn = -1e9f, tf = 1e9f;\n  float3 nn = float3(0.0f);\n";
+    part5: string <- "  clip(lo, ld, float3(0.0f, -1.0f, 0.0f), 0.0f, tn, tf, nn);\n  clip(lo, ld, float3(0.0f, 0.0f, 1.0f), 0.05f, tn, tf, nn);\n  clip(lo, ld, float3(0.0f, 1.0f, -0.04f), 0.04f, tn, tf, nn);\n  clip(lo, ld, float3(0.0f, -0.441f, -1.0f), -0.015f, tn, tf, nn);\n  clip(lo, ld, float3(0.0f, 1.667f, -1.0f), 0.05667f, tn, tf, nn);\n  clip(lo, ld, float3(-1.0f, 0.0f, -k0), -u0, tn, tf, nn);\n  clip(lo, ld, float3(1.0f, 0.0f, -k1), u1, tn, tf, nn);\n  if (tn > tf || tn < 1e-4f || tn >= t) return false;\n  t = tn;\n  n = normalize(float3(nn.x * a.x + nn.z * s.x, nn.y, nn.x * a.y + nn.z * s.y));\n  return true;\n}\n";
+    concat(concat(part1, part2), concat(part3, concat(part4, part5)))
+}
+
+// The cue stick: a cone cut at both ends (Inigo Quilez's capped cone). It gives the distance and
+// the normal, and along says how far from the tip, from 0 to 1.
+fn cue_shape() -> string {
+    part1: string <- "static float hit_cone(float3 ro, float3 rd, float3 pa, float3 pb, float ra, float rb, thread float3 &n, thread float &along) {\n  float3 ba = pb - pa, oa = ro - pa, ob = ro - pb;\n  float m0 = dot(ba, ba), m1 = dot(oa, ba), m2 = dot(rd, ba), m3 = dot(rd, oa), m5 = dot(oa, oa), m9 = dot(ob, ba);\n  if (m1 < 0.0f) {\n    float3 q = oa * m2 - rd * m1;\n    if (dot(q, q) < ra * ra * m2 * m2) { n = -ba * rsqrt(m0); along = 0.0f; return -m1 / m2; }\n  } else if (m9 > 0.0f) {\n    float t = -m9 / m2;\n    float3 q = ob + rd * t;\n    if (dot(q, q) < rb * rb) { n = ba * rsqrt(m0); along = 1.0f; return t; }\n  }\n  float rr = ra - rb, hy = m0 + rr * rr;\n  float k2 = m0 * m0 - m2 * m2 * hy;\n  float k1 = m0 * m0 * m3 - m1 * m2 * hy + m0 * ra * (rr * m2);\n  float k0 = m0 * m0 * m5 - m1 * m1 * hy + m0 * ra * (rr * m1 * 2.0f - m0 * ra);\n  float h = k1 * k1 - k2 * k0;\n  if (h < 0.0f) return -1.0f;\n";
+    part2: string <- "  float t = (-k1 - sqrt(h)) / k2, y = m1 + t * m2;\n  if (y < 0.0f || y > m0) return -1.0f;\n  n = normalize(m0 * (m0 * (oa + t * rd) + rr * ba * ra) - ba * hy * y);\n  along = y / m0;\n  return t;\n}\nstatic bool near_cue(float3 ro, float3 rd, thread const Cue &cue, float tmax) {\n  float3 u = cue.pb - cue.pa, w0 = cue.pa - ro;\n  float uu = dot(u, u), ul = dot(u, rd), wu = dot(w0, u), wl = dot(w0, rd);\n  float den = uu - ul * ul;\n  float sc = den > 1e-8f ? clamp((ul * wl - wu) / den, 0.0f, 1.0f) : 0.0f;\n  float3 c = cue.pa + sc * u;\n  float tc = dot(c - ro, rd);\n  if (tc < -0.05f || tc > tmax + 0.05f) return false;\n  return length(ro + tc * rd - c) < cue.rb + 1e-3f;\n}\n";
+    part3: string <- "static Cue make_cue(constant float *frame, constant float *balls) {\n  Cue c;\n  c.on = frame[8] > 0.5f && balls[2] > 0.5f;\n  float3 centre = float3(balls[0], R, balls[1]);\n  float2 d = float2(cos(frame[9]), sin(frame[9]));\n  float3 axis = normalize(float3(-d.x * 0.9962f, 0.0872f, -d.y * 0.9962f));\n  c.pa = centre + axis * (R + clamp(frame[10], 0.0f, 0.5f));\n  c.pb = c.pa + axis * 1.45f;\n  c.ra = 0.0062f; c.rb = 0.0145f;\n  return c;\n}\n";
+    concat(part1, concat(part2, part3))
+}
+
+// The nearest thing a ray meets. mask says which balls to try (a bit for each); the lamp
+// is seen only in reflections, so that it never hides the table from the camera. A hit on the
+// table inside a pocket's circle is the hole.
+fn trace() -> string {
+    part1: string <- "static Hit trace(float3 ro, float3 rd, constant float *balls, thread const Cue &cue, uint mask, bool lamp) {\n  Hit h;\n  h.t = 1e9f; h.n = float3(0.0f, 1.0f, 0.0f); h.kind = K_NONE; h.id = -1;\n  if (rd.y < 0.0f && ro.y > 0.0f) {\n    float t = -ro.y / rd.y;\n    float2 p = ro.xz + t * rd.xz;\n    if (fabs(p.x) < IN_X && fabs(p.y) < IN_Z) { h.t = t; h.kind = K_FELT; }\n  }\n  for (uint m = mask; m != 0u; m &= m - 1u) {\n    int i = ctz(m);\n    float3 c = float3(balls[i * 8], R, balls[i * 8 + 1]);\n    float t = hit_sphere(ro, rd, c, R);\n    if (t > 1e-4f && t < h.t) { h.t = t; h.kind = K_BALL; h.id = i; h.n = (ro + t * rd - c) / R; }\n  }\n  float3 n;\n  float tb = h.t;\n  bool low = ro.y < RAIL_TOP || rd.y < 0.0f;\n  if (low && h.t < 1e8f) {\n    float te = ro.y > RAIL_TOP ? (RAIL_TOP - ro.y) / rd.y : 0.0f;\n    float2 e = ro.xz + te * rd.xz, f = ro.xz + h.t * rd.xz;\n    float fy = ro.y + h.t * rd.y;\n";
+    part2: string <- "    bool inner = fy > RAIL_TOP || (fabs(e.x) < HL && fabs(e.y) < HW && fabs(f.x) < HL && fabs(f.y) < HW);\n    if (inner) {\n      low = false;\n      if (h.kind == K_FELT) { int k = pocket_at(f, 0.0f); if (k >= 0) { h.kind = K_HOLE; h.id = k; } }\n    }\n  }\n  if (low) {\n    for (int i = 0; i < 6; i++) if (hit_cushion(ro, rd, i, tb, n)) { h.t = tb; h.n = n; h.kind = K_CUSHION; }\n    if (hit_box(ro, rd, float3(-OUT_X, RAIL_BOT, IN_Z), float3(OUT_X, RAIL_TOP, OUT_Z), tb, n)) { h.t = tb; h.n = n; h.kind = K_RAIL; }\n    if (hit_box(ro, rd, float3(-OUT_X, RAIL_BOT, -OUT_Z), float3(OUT_X, RAIL_TOP, -IN_Z), tb, n)) { h.t = tb; h.n = n; h.kind = K_RAIL; }\n    if (hit_box(ro, rd, float3(IN_X, RAIL_BOT, -IN_Z), float3(OUT_X, RAIL_TOP, IN_Z), tb, n)) { h.t = tb; h.n = n; h.kind = K_RAIL; }\n";
+    part3: string <- "    if (hit_box(ro, rd, float3(-OUT_X, RAIL_BOT, -IN_Z), float3(-IN_X, RAIL_TOP, IN_Z), tb, n)) { h.t = tb; h.n = n; h.kind = K_RAIL; }\n    if (h.kind == K_FELT || h.kind == K_CUSHION || h.kind == K_RAIL) {\n      float2 p = ro.xz + h.t * rd.xz;\n      int k = pocket_at(p, h.kind == K_RAIL || fabs(p.x) > HL || fabs(p.y) > HW ? 0.012f : 0.0f);\n      if (k >= 0) { h.kind = K_HOLE; h.id = k; }\n    }\n  }\n  if (cue.on && near_cue(ro, rd, cue, h.t)) {\n    float along;\n    float t = hit_cone(ro, rd, cue.pa, cue.pb, cue.ra, cue.rb, n, along);\n    if (t > 1e-4f && t < h.t) { h.t = t; h.n = n; h.kind = K_CUE; h.id = int(along * 1000.0f); }\n  }\n  if (h.kind == K_NONE && rd.y < 0.0f) {\n    tb = h.t;\n    if (hit_box(ro, rd, float3(-1.36f, -0.62f, -0.72f), float3(1.36f, RAIL_BOT + 0.001f, 0.72f), tb, n)) { h.t = tb; h.n = n; h.kind = K_BODY; }\n    for (int i = 0; i < 4; i++) {\n";
+    part4: string <- "      float sx = (i & 1) ? 1.0f : -1.0f, sz = (i & 2) ? 1.0f : -1.0f;\n      float3 c = float3(sx * 1.2f, 0.0f, sz * 0.58f);\n      if (hit_box(ro, rd, float3(c.x - 0.07f, FLOOR_Y, c.z - 0.07f), float3(c.x + 0.07f, -0.62f, c.z + 0.07f), tb, n)) { h.t = tb; h.n = n; h.kind = K_BODY; }\n    }\n    if (h.kind == K_NONE && ro.y > FLOOR_Y) { h.t = (FLOOR_Y - ro.y) / rd.y; h.n = float3(0.0f, 1.0f, 0.0f); h.kind = K_FLOOR; }\n  }\n  if (lamp && rd.y > 0.0f && ro.y < LAMP_Y) {\n    float t = (LAMP_Y - ro.y) / rd.y;\n    float2 p = ro.xz + t * rd.xz;\n    if (t < h.t && fabs(p.x) < LAMP_HX + 0.04f && fabs(p.y) < LAMP_HZ + 0.04f) { h.t = t; h.n = float3(0.0f, -1.0f, 0.0f); h.kind = K_LAMP; }\n  }\n  return h;\n}\n";
+    concat(concat(part1, part2), concat(part3, part4))
+}
+
+// How much of one part of the lamp a point sees past the balls and the cue. Seen from the point,
+// the part of the lamp is a disc of angular radius a and a ball a disc of angular radius b; the
+// shadow is how much the second covers the first, with a smooth edge: soft shadows with no noise.
+fn shadows() -> string {
+    part1: string <- "static float visibility(float3 p, float3 l, float a, constant float *balls, thread const Cue &cue, uint mask) {\n  float vis = 1.0f;\n  for (uint m = mask; m != 0u; m &= m - 1u) {\n    int i = ctz(m);\n    float3 oc = float3(balls[i * 8], R, balls[i * 8 + 1]) - p;\n    float d2 = dot(oc, oc), along = dot(oc, l);\n    if (along <= 0.0f || d2 < R * R) continue;\n    float reach = R + a * along;\n    if (d2 - along * along > reach * reach) continue;\n    float d = sqrt(d2), b = asin(R / d);\n    float th = acos(clamp(along / d, -1.0f, 1.0f));\n    if (th >= a + b) continue;\n    float cover = min(b * b / (a * a), 1.0f) * (1.0f - smoothstep(fabs(a - b), a + b, th));\n    vis *= 1.0f - cover;\n  }\n  if (cue.on) {\n    float3 u = cue.pb - cue.pa, w0 = p - cue.pa;\n    float uu = dot(u, u), ul = dot(u, l), wu = dot(w0, u), wl = dot(w0, l);\n    float den = uu - ul * ul;\n";
+    part2: string <- "    float sc = den > 1e-8f ? clamp((wu - ul * wl) / den, 0.0f, 1.0f) : 0.0f;\n    float tc = max(dot(cue.pa + sc * u - p, l), 0.0f);\n    float3 q = p + tc * l - (cue.pa + sc * u);\n    float r = mix(cue.ra, cue.rb, sc), pen = a * tc + 1e-4f;\n    float cover = (1.0f - smoothstep(-pen, pen, length(q) - r)) * min(1.0f, r / pen);\n    vis *= 1.0f - cover;\n  }\n  return vis;\n}\n";
+    concat(part1, part2)
+}
+
+// The light that falls on a point from the lamp, which is four squares in a row; with shadows or
+// not. The lamp faces down.
+fn lamp() -> string {
+    "static float3 lamp_light(float3 p, float3 n, constant float *balls, thread const Cue &cue, uint mask, bool shadows) {\n  float e = 0.0f;\n  for (int k = 0; k < 4; k++) {\n    float3 l = float3(-LAMP_HX + (float(k) + 0.5f) * 0.5f * LAMP_HX, LAMP_Y, 0.0f) - p;\n    float d2 = dot(l, l), d = sqrt(d2);\n    l /= d;\n    float c = dot(n, l);\n    if (c <= 0.0f) continue;\n    float v = shadows ? visibility(p, l, 0.24f / d, balls, cue, mask) : 1.0f;\n    e += c * l.y * l.y / d2 * v;\n  }\n  return LAMP_POWER * e * LAMP_TINT;\n}\n"
+}
+
+// The balls of mask that can shade a point: those near enough to stand between it and the lamp,
+// or to darken it.
+fn near() -> string {
+    "static uint near_balls(float3 p, constant float *balls, uint mask) {\n  float slope = length(fabs(p.xz) + float2(LAMP_HX, LAMP_HZ)) / (LAMP_Y - p.y);\n  float reach = max(max(2.0f * R - p.y, 0.0f) * slope + 2.0f * R, 0.12f);\n  uint near = 0u;\n  for (uint m = mask; m != 0u; m &= m - 1u) {\n    int i = ctz(m);\n    if (distance_squared(float2(balls[i * 8], balls[i * 8 + 1]), p.xz) < reach * reach) near |= 1u << i;\n  }\n  return near;\n}\n"
+}
+
+// Darkness near the balls, where little light from the room comes (ambient occlusion).
+fn occlusion() -> string {
+    "static float ball_ao(float3 p, float3 n, constant float *balls, uint mask) {\n  float occ = 0.0f;\n  for (uint m = mask; m != 0u; m &= m - 1u) {\n    int i = ctz(m);\n    float3 r = float3(balls[i * 8], R, balls[i * 8 + 1]) - p;\n    float l2 = dot(r, r), l = sqrt(l2);\n    occ += clamp(dot(n, r) * R * R / (l2 * l), 0.0f, 1.0f) * (1.0f - smoothstep(0.08f, 0.12f, l));\n  }\n  return clamp(1.0f - occ, 0.0f, 1.0f);\n}\n"
+}
+
+// The lamp as a varnished surface shows it: a soft, bright patch where the reflected ray meets it.
+fn sheen() -> string {
+    "static float3 lamp_sheen(float3 p, float3 r, float soft) {\n  if (r.y <= 0.0f) return float3(0.0f);\n  float2 q = p.xz + (LAMP_Y - p.y) / r.y * r.xz;\n  float m = (1.0f - smoothstep(LAMP_HX - soft, LAMP_HX + soft, fabs(q.x))) * (1.0f - smoothstep(LAMP_HZ - soft, LAMP_HZ + soft, fabs(q.y)));\n  return m * LAMP_GLOW * LAMP_TINT;\n}\n"
+}
+
+// The colour of ball n at a point given in the ball's own frame. 1 to 7 are solids, 9 to 15 the
+// same colours as stripes on white, 8 is black and 0 the white cue ball. The number sits in a white
+// circle on each side (the ball's own x axis), drawn from a 3 by 5 font.
+fn balls() -> string {
+    part1: string <- "static float3 ball_colour(int n) {\n  switch (n) {\n    case 1: return float3(0.92f, 0.60f, 0.02f);\n    case 2: return float3(0.02f, 0.07f, 0.50f);\n    case 3: return float3(0.70f, 0.03f, 0.02f);\n    case 4: return float3(0.22f, 0.04f, 0.38f);\n    case 5: return float3(0.95f, 0.25f, 0.02f);\n    case 6: return float3(0.01f, 0.30f, 0.08f);\n    case 7: return float3(0.30f, 0.03f, 0.025f);\n    default: return float3(0.012f, 0.012f, 0.014f);\n  }\n}\n";
+    part2: string <- "static bool glyph(int num, float u, float v) {\n  int digits = num >= 10 ? 2 : 1;\n  float cell = digits == 2 ? 0.05f : 0.065f;\n  float x = (u + float(digits * 4 - 1) * cell * 0.5f) / cell, y = (2.5f * cell - v) / cell;\n  if (x < 0.0f || y < 0.0f || x >= float(digits * 4 - 1) || y >= 5.0f) return false;\n  int cx = int(x), cy = int(y);\n  int d = digits == 2 ? (cx < 4 ? 1 : num - 10) : num;\n  int col = digits == 2 && cx >= 4 ? cx - 4 : cx;\n  if (col == 3) return false;\n  return ((GLYPH[d] >> uint(14 - (cy * 3 + col))) & 1u) != 0u;\n}\n";
+    part3: string <- "static float3 rotate_back(float4 q, float3 v) {\n  float3 u = -q.yzw;\n  float3 t = 2.0f * cross(u, v);\n  return v + q.x * t + cross(u, t);\n}\nstatic float3 ball_albedo(int num, float3 nl) {\n  float3 white = float3(0.82f, 0.80f, 0.72f);\n  if (num <= 0) return white;\n  float3 c = (num > 8 && fabs(nl.y) > 0.45f) ? white : ball_colour(num > 8 ? num - 8 : num);\n  if (fabs(nl.x) > 0.925f) {\n    c = white;\n    if (glyph(num, nl.x > 0.0f ? -nl.z : nl.z, nl.y)) c = float3(0.015f);\n  }\n  return c;\n}\n";
+    concat(part1, concat(part2, part3))
+}
+
+// The colours of the table: felt with a fine noise in it, wood with grain along the rail, and
+// mother-of-pearl diamonds on the rails. The felt is darker under the cushions' edge and near holes.
+fn surfaces() -> string {
+    part1: string <- "static float3 felt_albedo(float2 p) {\n  float cloth = 0.9f + 0.1f * fbm(p * 14.0f);\n  float fine = 0.9f + 0.2f * vnoise(p * float2(520.0f, 470.0f));\n  return float3(0.012f, 0.17f, 0.05f) * cloth * fine;\n}\nstatic float3 wood(float along, float across) {\n  float g = fbm(float2(along * 3.0f, across * 60.0f));\n  float rings = 0.5f + 0.5f * sin(across * 260.0f + g * 9.0f + along * 0.8f);\n  float3 dark = float3(0.05f, 0.014f, 0.006f), light = float3(0.16f, 0.055f, 0.02f);\n  return mix(dark, light, rings * 0.7f + 0.3f * vnoise(float2(along * 6.0f, across * 300.0f)));\n}\n";
+    part2: string <- "static float3 rail_albedo(float3 p, thread float3 &n) {\n  bool long_side = fabs(p.z) > IN_Z;\n  float along = long_side ? p.x : p.z, across = long_side ? fabs(p.z) - IN_Z : fabs(p.x) - IN_X;\n  float3 c = wood(along, across + (long_side ? 0.0f : 3.0f));\n  if (n.y > 0.5f) {\n    float edge = long_side ? OUT_Z - fabs(p.z) : OUT_X - fabs(p.x);\n    float3 out = long_side ? float3(0.0f, 0.0f, sign(p.z)) : float3(sign(p.x), 0.0f, 0.0f);\n    if (edge < 0.03f) n = normalize(n + out * (1.0f - edge / 0.03f) * 2.0f);\n    float inner = across;\n    if (inner < 0.008f) n = normalize(n - out * (1.0f - inner / 0.008f) * 1.5f);\n    float m = long_side ? 0.3175f : 0.3175f;\n    float2 dq = float2(fabs(along - m * round(along / m)), fabs(across - 0.06f));\n    bool spot = long_side ? fabs(p.x) < 1.2f && fabs(p.x) > 0.1f : fabs(p.z) < 0.5f;\n";
+    part3: string <- "    if (spot && dq.x / 0.011f + dq.y / 0.0055f < 1.0f) c = float3(0.75f, 0.72f, 0.66f);\n    if (pocket_at(p.xz, 0.022f) >= 0) c = float3(0.012f, 0.009f, 0.008f);\n  } else if (p.y > RAIL_TOP - 0.03f && fabs(n.y) < 0.5f) {\n    n = normalize(n + float3(0.0f, (p.y - (RAIL_TOP - 0.03f)) / 0.03f * 2.0f, 0.0f));\n  }\n  return c;\n}\n";
+    concat(part1, concat(part2, part3))
+}
+
+// Inside a pocket: the ray goes on down the hole to its wall. The wall is lit a little near the top,
+// on the side that faces the lamp, and goes black further down.
+fn hole() -> string {
+    "static float3 hole_colour(float3 p, float3 rd, int k) {\n  float2 o = p.xz - POCKET[k], d = rd.xz;\n  float r = pocket_r(k), a = dot(d, d), b = dot(o, d), c = dot(o, o) - r * r;\n  r = max(r, length(o) + 1e-4f);\n  c = dot(o, o) - r * r;\n  float t = a > 1e-8f ? (-b + sqrt(max(b * b - a * c, 0.0f))) / a : 10.0f;\n  float y = p.y + t * rd.y;\n  float2 w = normalize(o + t * d);\n  float facing = 0.35f + 0.65f * max(dot(-w, normalize(-POCKET[k] + float2(1e-3f))), 0.0f);\n  float depth = exp(35.0f * (y - RAIL_TOP));\n  return float3(0.016f, 0.012f, 0.01f) * facing * depth;\n}\n"
+}
+
+// The colour a ray brings back from what it hit, lit by the lamp, with shadows when full is true.
+// refl is set to how much of the reflected ray to add (balls only). pix is the angle of a pixel.
+fn shade() -> string {
+    part1: string <- "static float3 shade(Hit h, float3 ro, float3 rd, constant float *frame, constant float *balls, thread const Cue &cue, bool full, float pix, thread float &refl) {\n  refl = 0.0f;\n  float3 p = ro + h.t * rd, n = h.n;\n  float3 amb = float3(0.05f, 0.05f, 0.045f);\n  if (h.kind == K_NONE) return float3(0.003f, 0.0025f, 0.002f) * (1.0f + rd.y);\n  if (h.kind == K_LAMP) {\n    float2 q = fabs(p.xz);\n    bool inside = q.x < LAMP_HX && q.y < LAMP_HZ;\n    return inside ? LAMP_GLOW * LAMP_TINT : float3(0.02f, 0.03f, 0.02f);\n  }\n  if (h.kind == K_HOLE) return hole_colour(p, rd, h.id);\n  if (h.kind == K_FLOOR) {\n    float2 q = p.xz + (0.0f - p.y) / (LAMP_Y - p.y) * (-p.xz);\n    float sh = smoothstep(-0.3f, 0.3f, max(fabs(q.x) - OUT_X, fabs(q.y) - OUT_Z));\n    float plank = vnoise(float2(p.x * 2.0f, floor(p.z * 6.0f) * 13.0f));\n    float3 c = float3(0.05f, 0.028f, 0.016f) * (0.7f + 0.6f * plank);\n";
+    part2: string <- "    return c * (lamp_light(p, n, balls, cue, 0u, false) * sh * 0.3f + amb * 0.3f);\n  }\n  float3 albedo;\n  float ao = 1.0f;\n  float3 extra = float3(0.0f);\n  if (h.kind == K_FELT || h.kind == K_CUSHION) {\n    albedo = felt_albedo(p.xz + (h.kind == K_CUSHION ? float2(p.y * 7.0f) : float2(0.0f)));\n    if (h.kind == K_FELT) {\n      float edge = min(HL - fabs(p.x), HW - fabs(p.z));\n      ao = mix(0.45f, 1.0f, smoothstep(-0.01f, 0.05f, edge));\n      for (int k = 0; k < 6; k++) ao *= mix(0.4f, 1.0f, smoothstep(0.0f, 0.02f, distance(p.xz, POCKET[k]) - pocket_r(k)));\n      if (frame[11] > 0.0f && balls[2] > 0.5f) {\n        float2 dir = float2(cos(frame[9]), sin(frame[9])), rel = p.xz - float2(balls[0], balls[1]);\n        float along = dot(rel, dir), across = fabs(rel.x * dir.y - rel.y * dir.x);\n        float w = max(0.0012f, 0.8f * h.t * pix);\n        float len = frame[11];\n";
+    part3: string <- "        float line = (1.0f - smoothstep(w * 0.5f, w * 1.5f, across)) * smoothstep(R, R + 0.01f, along) * (1.0f - smoothstep(len * 0.6f, len, along));\n        float glow = exp(-across / (w * 3.0f)) * 0.25f * step(R, along) * (1.0f - smoothstep(len * 0.6f, len, along));\n        extra = float3(0.85f, 0.95f, 1.0f) * (line * 1.2f + glow * 0.3f);\n      }\n    } else {\n      ao = mix(0.7f, 1.0f, smoothstep(0.0f, 0.03f, p.y));\n      amb *= 2.0f;\n    }\n  } else if (h.kind == K_RAIL) {\n    albedo = rail_albedo(p, n);\n  } else if (h.kind == K_BODY) {\n    albedo = wood(p.x + p.z, p.y) * 0.5f;\n    amb *= 0.3f;\n  } else if (h.kind == K_CUE) {\n    float d = float(h.id) * 0.00145f;\n    if (d < 0.004f) albedo = float3(0.05f, 0.15f, 0.45f);\n    else if (d < 0.026f) albedo = float3(0.85f, 0.83f, 0.76f);\n";
+    part4: string <- "    else if (d < 0.95f) albedo = float3(0.80f, 0.58f, 0.32f) * (0.85f + 0.15f * vnoise(float2(d * 30.0f, 0.0f)));\n    else if (d < 0.975f) albedo = (fmod(d, 0.006f) < 0.003f) ? float3(0.7f, 0.68f, 0.62f) : float3(0.02f);\n    else if (d < 1.42f) albedo = float3(0.07f, 0.025f, 0.015f) * (0.8f + 0.4f * vnoise(float2(d * 20.0f, 3.0f)));\n    else albedo = float3(0.015f);\n  } else {\n    float4 q = float4(balls[h.id * 8 + 4], balls[h.id * 8 + 5], balls[h.id * 8 + 6], balls[h.id * 8 + 7]);\n    albedo = ball_albedo(int(balls[h.id * 8 + 3] + 0.5f), rotate_back(q, n));\n    ao = 0.55f + 0.45f * clamp(n.y + 0.4f, 0.0f, 1.0f);\n    float cosv = clamp(dot(n, -rd), 0.0f, 1.0f);\n    refl = 0.04f + 0.96f * pow(1.0f - cosv, 5.0f);\n  }\n  uint near = near_balls(p, balls, live_balls(balls, h.kind == K_BALL ? h.id : -1));\n  ao *= ball_ao(p, n, balls, near);\n";
+    part5: string <- "  float3 light = lamp_light(p + n * 1e-4f, n, balls, cue, near, full);\n  float3 c = albedo * (light * (1.0f / M_PI_F) + amb * ao) + extra;\n  if (h.kind == K_RAIL || h.kind == K_CUE) {\n    float3 r = reflect(rd, n);\n    float f = 0.04f + 0.3f * pow(1.0f - clamp(dot(n, -rd), 0.0f, 1.0f), 5.0f);\n    c += f * lamp_sheen(p, r, h.kind == K_RAIL ? 0.4f : 0.1f) * (h.kind == K_RAIL ? 0.05f : 0.25f);\n  }\n  return c;\n}\n";
+    concat(concat(part1, part2), concat(part3, concat(part4, part5)))
+}
+
+// One thread for each pixel: four rays through the pixel (a rotated grid). When all four meet the
+// same thing only one is shaded, else each is: so edges are smooth and the rest costs one ray.
+// A ball is reflected once more. The mean is tone-mapped (ACES, by Krzysztof Narkowicz), made
+// sRGB and written as RGBA, row 0 at the top.
+fn render() -> string {
+    part1: string <- "static float3 radiance(Hit h, float3 ro, float3 rd, constant float *frame, constant float *balls, thread const Cue &cue, float pix) {\n  float refl;\n  float3 c = shade(h, ro, rd, frame, balls, cue, true, pix, refl);\n  if (refl > 0.0f) {\n    float3 p = ro + h.t * rd, r = reflect(rd, h.n);\n    Hit h2 = trace(p + h.n * 1e-4f, r, balls, cue, live_balls(balls, h.id), true);\n    float unused;\n    float3 c2 = shade(h2, p, r, frame, balls, cue, false, pix, unused);\n    c = mix(c, c2, refl);\n  }\n  return c;\n}\n";
+    part2: string <- "static float3 aces(float3 x) {\n  return clamp((x * (2.51f * x + 0.03f)) / (x * (2.43f * x + 0.59f) + 0.14f), 0.0f, 1.0f);\n}\nstatic float3 to_srgb(float3 c) {\n  return select(1.055f * pow(c, float3(1.0f / 2.4f)) - 0.055f, 12.92f * c, c < 0.0031308f);\n}\nkernel void render(device uchar4 *out [[buffer(0)]], constant float *frame [[buffer(1)]], constant float *balls [[buffer(2)]], uint2 gid [[thread_position_in_grid]]) {\n  if (int(gid.x) >= W || int(gid.y) >= H) return;\n  float3 eye = float3(frame[0], frame[1], frame[2]), at = float3(frame[3], frame[4], frame[5]);\n  float3 w = normalize(eye - at), side = cross(float3(0.0f, 1.0f, 0.0f), w);\n  float3 u = length(side) > 1e-4f ? normalize(side) : float3(1.0f, 0.0f, 0.0f), v = cross(w, u);\n  float hh = tan(frame[6] * M_PI_F / 360.0f), ww = hh * float(W) / float(H);\n  float pix = 2.0f * hh / float(H);\n  Cue cue = make_cue(frame, balls);\n";
+    part3: string <- "  const float2 offs[4] = { float2(0.125f, 0.375f), float2(0.375f, -0.125f), float2(-0.125f, -0.375f), float2(-0.375f, 0.125f) };\n  float3 centre = normalize((2.0f * (float(gid.x) + 0.5f) / float(W) - 1.0f) * ww * u + (1.0f - 2.0f * (float(gid.y) + 0.5f) / float(H)) * hh * v - w);\n  uint mask = 0u;\n  for (uint m = live_balls(balls, -1); m != 0u; m &= m - 1u) {\n    int i = ctz(m);\n    float3 oc = float3(balls[i * 8], R, balls[i * 8 + 1]) - eye;\n    float tc = dot(oc, centre), reach = R + 1.5f * pix * tc;\n    if (tc > 0.0f && dot(oc, oc) - tc * tc < reach * reach) mask |= 1u << i;\n  }\n  float3 rds[4];\n  Hit hits[4];\n  bool same = true;\n  for (int s = 0; s < 4; s++) {\n    float2 q = (float2(gid) + 0.5f + offs[s]) / float2(W, H);\n    rds[s] = normalize((2.0f * q.x - 1.0f) * ww * u + (1.0f - 2.0f * q.y) * hh * v - w);\n    hits[s] = trace(eye, rds[s], balls, cue, mask, false);\n";
+    part4: string <- "    same = same && hits[s].kind == hits[0].kind && (hits[s].id == hits[0].id || hits[s].kind == K_CUE);\n  }\n  float3 sum = float3(0.0f);\n  int n = same ? 1 : 4;\n  for (int s = 0; s < n; s++) sum += aces(max(radiance(hits[s], eye, rds[s], frame, balls, cue, pix), 0.0f) * EXPOSURE);\n  float3 c = to_srgb(sum / float(n)) + (hash21(float2(gid)) - 0.5f) / 255.0f;\n  c = clamp(c, 0.0f, 1.0f);\n  out[gid.y * uint(W) + gid.x] = uchar4(uchar(c.x * 255.0f + 0.5f), uchar(c.y * 255.0f + 0.5f), uchar(c.z * 255.0f + 0.5f), 255);\n}\n";
+    concat(concat(part1, part2), concat(part3, part4))
+}
+
+// The whole source, in the order above.
+fn source() -> string {
+    concat(concat(concat(concat(preamble(), noise()), concat(pockets(), shapes())), concat(concat(cue_shape(), trace()), concat(shadows(), lamp()))), concat(concat(concat(near(), occlusion()), concat(sheen(), balls())), concat(concat(surfaces(), hole()), concat(shade(), render()))))
+}

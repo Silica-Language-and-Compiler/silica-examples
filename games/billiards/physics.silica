@@ -1,0 +1,949 @@
+// physics: how the balls move. It is pure.
+//
+// The table is the plane y = 0, in metres: x runs along it from -1.27 to 1.27 (the noses of the
+// short cushions), z across it from -0.635 to 0.635 (the noses of the long ones). Each cushion
+// stops 0.075 short of every pocket, and its two ends are round knuckles, the jaws of the pocket.
+// A ball falls in when its centre comes within the hole of a pocket, or leaves the table.
+//
+// A ball is a record:
+//
+//     { n, live, x, z, vx, vz, qw, qx, qy, qz }
+//
+// n is its number (0 is the cue ball), live is false once it is pocketed, (x, z) is its centre and
+// (vx, vz) its velocity in metres per second. q is a unit quaternion that turns the ball's own
+// frame into the world, so that the renderer can paint the numbers on it as it rolls. A list of
+// balls always holds all 16, in order of n.
+//
+// A step (1/60 s) is cut into 1 to 32 sub-steps, as many as the fastest ball needs to move at most
+// a quarter of its radius in one (a fifth at the top speed): a ball never passes through another
+// ball or a cushion. In each sub-step every ball rolls (it slows by 0.15 m/s each second, and stops
+// when it would turn back), falls into a pocket or meets the cushions (restitution 0.75); then all
+// the pairs of balls that meet are dealt with together (see "balls that meet" below: one ball
+// struck into two shares the blow equally, as in a real rack, and energy never grows), and last
+// every pair that still overlaps is pushed apart. When nothing moves, a step does nothing.
+//
+// Two things the compiler of today asks for, and this module keeps to: a float literal is written
+// alone or after a float64 name (a literal first in an argument is taken as a float32), and the
+// last float64 bound in a block is never one that only the call ending the block uses: such a value
+// is written into the call's arguments instead.
+//
+// The language has no square root, sine or cosine, so they are here: the root by Newton's method
+// from a guess made of the float's bits, the sine by its series.
+module physics;
+
+export rack/0;
+export shoot/3;
+export step/2;
+export moving/1;
+export respot_cue/1;
+export render_floats/1;
+
+// ---- the table ------------------------------------------------------------------------------
+
+// Half the length and half the width of the play area, to the noses of the cushions.
+fn hl() -> float64 { 1.27 }
+fn hw() -> float64 { 0.635 }
+
+fn radius() -> float64 { 0.028575 }
+fn diameter() -> float64 { 0.05715 }
+
+// How far each cushion stops short of a pocket's centre line.
+fn gap() -> float64 { 0.075 }
+
+fn corner_hole() -> float64 { 0.065 }
+fn side_hole() -> float64 { 0.06 }
+
+// The side pockets sit this far from the centre line, a little outside the cushion's nose.
+fn side_z() -> float64 { 0.665 }
+
+// A ball this far past a cushion's line has left the table.
+fn margin() -> float64 { 0.04 }
+
+// ---- how the balls behave -------------------------------------------------------------------
+
+// The slowing of a rolling ball, in m/s each second.
+fn rolling() -> float64 { 0.15 }
+
+// Half of (1 + restitution) between two balls: the share of the closing speed that goes over.
+fn ball_share() -> float64 { 0.975 }
+
+// 1 + the restitution of a cushion, 0.75.
+fn cushion_bounce() -> float64 { 1.75 }
+
+// The fastest a shot can be, in m/s.
+fn top_speed() -> float64 { 10.0 }
+
+// ---- numbers the language lacks -------------------------------------------------------------
+
+// The square root of x, for x >= 0. The guess halves the exponent through the bits (within 6%),
+// and each of three Newton steps squares the error: 6% → 0.2% → 2e-6 → 2e-12.
+fn root(x: float64) -> float64 {
+    case x > 0.0 of {
+        true -> newton(x, newton(x, newton(x, guess(x))));
+        false -> 0.0
+    }
+}
+
+fn guess(x: float64) -> float64 {
+    float64_of_bits(float64_bits(x) / 2 + 2303591209400008704)
+}
+
+fn newton(x: float64, y: float64) -> float64 {
+    0.5 * (y + x / y)
+}
+
+fn pi() -> float64 { 3.141592653589793 }
+fn half_pi() -> float64 { 1.5707963267948966 }
+fn two_pi() -> float64 { 6.283185307179586 }
+
+// a moved by whole turns into -pi .. pi.
+fn wrap(a: float64) -> float64 {
+    case a > pi() of {
+        true -> wrap(a - two_pi());
+        false -> case a < 0.0 - pi() of {
+            true -> wrap(a + two_pi());
+            false -> a
+        }
+    }
+}
+
+// The sine's series up to x^15, for x in -pi/2 .. pi/2, where it is good to 1e-11.
+fn series(x: float64) -> float64 {
+    s: float64 <- x * x;
+    x * (1.0 - s / 6.0 * (1.0 - s / 20.0 * (1.0 - s / 42.0 * (1.0 - s / 72.0 * (1.0 - s / 110.0 * (1.0 - s / 156.0 * (1.0 - s / 210.0)))))))
+}
+
+fn sine(a: float64) -> float64 {
+    x: float64 <- wrap(a);
+    case x > half_pi() of {
+        true -> series(pi() - x);
+        false -> case x < 0.0 - half_pi() of {
+            true -> series(0.0 - pi() - x);
+            false -> series(x)
+        }
+    }
+}
+
+fn cosine(a: float64) -> float64 {
+    sine(a + half_pi())
+}
+
+// The float64 of a small whole number.
+fn whole(n: int64) -> float64 {
+    case n <= 0 of {
+        true -> 0.0;
+        false -> whole(n - 1) + 1.0
+    }
+}
+
+fn negate(x: float64) -> float64 {
+    0.0 - x
+}
+
+fn sign(x: float64) -> float64 {
+    case x < 0.0 of {
+        true -> -1.0;
+        false -> 1.0
+    }
+}
+
+fn still(b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }) -> boolean {
+    (b.vx == 0.0) and (b.vz == 0.0)
+}
+
+// ---- making balls ---------------------------------------------------------------------------
+
+// Ball n at rest at (x, z), not yet turned.
+fn placed(n: int64, x: float64, z: float64) -> { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 } {
+    { n: n, live: true, x: x, z: z, vx: 0.0, vz: 0.0, qw: 1.0, qx: 0.0, qy: 0.0, qz: 0.0 }
+}
+
+fn with_motion(b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, x: float64, z: float64, vx: float64, vz: float64) -> { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 } {
+    { n: b.n, live: b.live, x: x, z: z, vx: vx, vz: vz, qw: b.qw, qx: b.qx, qy: b.qy, qz: b.qz }
+}
+
+fn with_velocity(b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, vx: float64, vz: float64) -> { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 } {
+    with_motion(b, b.x, b.z, vx, vz)
+}
+
+fn with_turn(b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, qw: float64, qx: float64, qy: float64, qz: float64) -> { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 } {
+    { n: b.n, live: b.live, x: b.x, z: b.z, vx: b.vx, vz: b.vz, qw: qw, qx: qx, qy: qy, qz: qz }
+}
+
+fn pocketed(b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }) -> { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 } {
+    { n: b.n, live: false, x: b.x, z: b.z, vx: 0.0, vz: 0.0, qw: b.qw, qx: b.qx, qy: b.qy, qz: b.qz }
+}
+
+// ---- the rack -------------------------------------------------------------------------------
+
+// The balls of the rack stand this far apart, centre to centre: a hair more than touching, so that
+// none of them starts inside another.
+fn spacing() -> float64 { 0.05735 }
+
+fn half_spacing() -> float64 { 0.028675 }
+
+// The foot spot, where the apex ball stands.
+fn foot_x() -> float64 { 0.635 }
+
+// The distance between two rows of the triangle: spacing * sqrt(3) / 2.
+fn row_step() -> float64 { 0.049666 }
+
+// A ball of the triangle: row 0 is the apex on the foot spot, and the rows widen toward +x. side
+// counts half spacings from the long axis, -row .. row in steps of 2.
+fn racked(n: int64, row: float64, side: float64) -> { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 } {
+    placed(n, foot_x() + row * row_step(), side * half_spacing())
+}
+
+//   row 0:            1
+//   row 1:          10  2
+//   row 2:         3  8  11
+//   row 3:      12  4  13  5
+//   row 4:     9  6  14  15  7
+fn rack_ball(n: int64) -> { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 } {
+    case n of {
+        1 -> racked(n, 0.0, 0.0);
+        2 -> racked(n, 1.0, 1.0);
+        3 -> racked(n, 2.0, -2.0);
+        4 -> racked(n, 3.0, -1.0);
+        5 -> racked(n, 3.0, 3.0);
+        6 -> racked(n, 4.0, -2.0);
+        7 -> racked(n, 4.0, 4.0);
+        8 -> racked(n, 2.0, 0.0);
+        9 -> racked(n, 4.0, -4.0);
+        10 -> racked(n, 1.0, -1.0);
+        11 -> racked(n, 2.0, 2.0);
+        12 -> racked(n, 3.0, -3.0);
+        13 -> racked(n, 3.0, 1.0);
+        14 -> racked(n, 4.0, 0.0);
+        15 -> racked(n, 4.0, 2.0);
+        _: int64 -> placed(0, -0.635, 0.0)
+    }
+}
+
+// The balls from n to 15.
+fn rack_from(n: int64) -> List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)] {
+    case n > 15 of {
+        true -> no_balls();
+        false -> {
+            sequence proc[mem(normal)]
+                all: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)] <- prepend[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)](rack_ball(n), rack_from(n + 1))
+            produces
+                pure all
+            end
+        }
+    }
+}
+
+fn no_balls() -> List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)] {
+    sequence proc[mem(normal)]
+        none: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)] <- empty[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)]()
+    produces
+        pure none
+    end
+}
+
+fn no_numbers() -> List[int64, mem(normal)] {
+    sequence proc[mem(normal)]
+        none: List[int64, mem(normal)] <- empty[int64, mem(normal)]()
+    produces
+        pure none
+    end
+}
+
+// A new rack, and the cue ball on the head spot.
+fn rack() -> List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)] {
+    rack_from(0)
+}
+
+// ---- the shot -------------------------------------------------------------------------------
+
+fn clamp_speed(speed: float64) -> float64 {
+    case speed > top_speed() of {
+        true -> top_speed();
+        false -> case speed < 0.0 of {
+            true -> 0.0;
+            false -> speed
+        }
+    }
+}
+
+fn shot_ball(b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, vx: float64, vz: float64) -> { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 } {
+    case b.n == 0 of {
+        true -> with_velocity(b, vx, vz);
+        false -> b
+    }
+}
+
+fn shoot_all(balls: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)], vx: float64, vz: float64) -> List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)] {
+    case balls of {
+        []: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)] -> balls;
+        [b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, rest: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)]] -> {
+            sequence proc[mem(normal)]
+                all: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)] <- prepend[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)](shot_ball(b, vx, vz), shoot_all(rest, vx, vz))
+            produces
+                pure all
+            end
+        }
+    }
+}
+
+// The cue ball sent off at speed (m/s, 0 to 10; the game gives at most 5) in the direction (cos angle, sin angle).
+fn shoot(balls: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)], angle: float64, speed: float64) -> List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)] {
+    aim(balls, clamp_speed(speed), angle)
+}
+
+fn aim(balls: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)], v: float64, angle: float64) -> List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)] {
+    shoot_all(balls, v * cosine(angle), v * sine(angle))
+}
+
+// ---- one ball on its own: rolling, pockets, cushions ----------------------------------------
+
+// q turned by the rolling of the ball for h seconds at (vx, vz): q + h/2 (0, w) q, with the angular
+// velocity w = (vz, 0, -vx) / R, then made unit again. (The work is cut into small functions
+// because the compiler keeps at most eight float64 names of one function in registers.)
+fn roll(b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, h: float64) -> { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 } {
+    k: float64 <- 0.5 * h / radius();
+    turn(b, b.vz * k, negate(b.vx) * k)
+}
+
+// (wx, wz) is h/2 times the angular velocity.
+fn turn(b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, wx: float64, wz: float64) -> { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 } {
+    unit_turn(b, b.qw - (wx * b.qx + wz * b.qz), b.qx + (b.qw * wx - wz * b.qy), b.qy + (wz * b.qx - wx * b.qz), b.qz + (b.qw * wz + wx * b.qy))
+}
+
+fn unit_turn(b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, qw: float64, qx: float64, qy: float64, qz: float64) -> { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 } {
+    scaled(b, qw, qx, qy, qz, root(qw * qw + qx * qx + qy * qy + qz * qz))
+}
+
+fn scaled(b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, qw: float64, qx: float64, qy: float64, qz: float64, size: float64) -> { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 } {
+    with_turn(b, qw / size, qx / size, qy / size, qz / size)
+}
+
+// Whether a ball centred at (x, z) has fallen in. The table is the same in all four quarters, so
+// only |x| and |z| matter.
+fn in_pocket(x: float64, z: float64) -> boolean {
+    ax: float64 <- x * sign(x);
+    az: float64 <- z * sign(z);
+    cx: float64 <- ax - hl();
+    cz: float64 <- az - hw();
+    sz: float64 <- az - side_z();
+    case (ax > hl() + margin()) or (az > hw() + margin()) of {
+        true -> true;
+        false -> (cx * cx + cz * cz < corner_hole() * corner_hole()) or (ax * ax + sz * sz < side_hole() * side_hole())
+    }
+}
+
+// A ball folded into the quarter x >= 0, z >= 0: its place and velocity there.
+//
+// After a bounce the velocity along the normal n (from the cushion into the table) is turned back
+// and shrunk to 0.75 of itself; the ball is put back where it just touches.
+
+// A knuckle at (px, pz), the round end of a cushion.
+fn knuckle(f: { x: float64, z: float64, vx: float64, vz: float64 }, px: float64, pz: float64) -> { x: float64, z: float64, vx: float64, vz: float64 } {
+    dx: float64 <- f.x - px;
+    dz: float64 <- f.z - pz;
+    d2: float64 <- dx * dx + dz * dz;
+    case (d2 < radius() * radius()) and (d2 > 0.0) of {
+        false -> f;
+        true -> knock_at(f, px, pz, dx, dz, root(d2))
+    }
+}
+
+// (dx, dz) is the way from the knuckle to the ball's centre, d long.
+fn knock_at(f: { x: float64, z: float64, vx: float64, vz: float64 }, px: float64, pz: float64, dx: float64, dz: float64, d: float64) -> { x: float64, z: float64, vx: float64, vz: float64 } {
+    knock(f, px, pz, dx / d, dz / d)
+}
+
+// The ball put back to touch the knuckle at (px, pz), along the unit normal (nx, nz).
+fn knock(f: { x: float64, z: float64, vx: float64, vz: float64 }, px: float64, pz: float64, nx: float64, nz: float64) -> { x: float64, z: float64, vx: float64, vz: float64 } {
+    vn: float64 <- f.vx * nx + f.vz * nz;
+    back: float64 <- case vn < 0.0 of {
+        true -> cushion_bounce() * vn;
+        false -> 0.0
+    };
+    { x: px + nx * radius(), z: pz + nz * radius(), vx: f.vx - back * nx, vz: f.vz - back * nz }
+}
+
+fn bounce(v: float64) -> float64 {
+    case v > 0.0 of {
+        true -> v - cushion_bounce() * v;
+        false -> v
+    }
+}
+
+// The short cushion, along x = HL for z below HW - gap, and its knuckle.
+fn short_cushion(f: { x: float64, z: float64, vx: float64, vz: float64 }) -> { x: float64, z: float64, vx: float64, vz: float64 } {
+    case f.z < hw() - gap() of {
+        true -> case f.x + radius() > hl() of {
+            true -> { x: hl() - radius(), z: f.z, vx: bounce(f.vx), vz: f.vz };
+            false -> f
+        };
+        false -> knuckle(f, hl(), hw() - gap())
+    }
+}
+
+// The long cushion, along z = HW for x from gap to HL - gap, and its two knuckles.
+fn long_cushion(f: { x: float64, z: float64, vx: float64, vz: float64 }) -> { x: float64, z: float64, vx: float64, vz: float64 } {
+    case f.x <= gap() of {
+        true -> knuckle(f, gap(), hw());
+        false -> case f.x >= hl() - gap() of {
+            true -> knuckle(f, hl() - gap(), hw());
+            false -> case f.z + radius() > hw() of {
+                true -> { x: f.x, z: hw() - radius(), vx: f.vx, vz: bounce(f.vz) };
+                false -> f
+            }
+        }
+    }
+}
+
+// Whether the ball might reach a cushion at all: only near the edge is there work to do.
+fn near_edge(x: float64, z: float64) -> boolean {
+    (x * sign(x) + radius() > hl() - gap()) or (z * sign(z) + radius() > hw() - gap())
+}
+
+fn cushions(b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }) -> { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 } {
+    case near_edge(b.x, b.z) of {
+        false -> b;
+        true -> {
+            sx: float64 <- sign(b.x);
+            sz: float64 <- sign(b.z);
+            f: { x: float64, z: float64, vx: float64, vz: float64 } <- long_cushion(short_cushion({ x: b.x * sx, z: b.z * sz, vx: b.vx * sx, vz: b.vz * sz }));
+            with_motion(b, f.x * sx, f.z * sz, f.vx * sx, f.vz * sz)
+        }
+    }
+}
+
+// The ball after h seconds on its own.
+fn advance(b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, h: float64) -> { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 } {
+    case (not b.live) or still(b) of {
+        true -> b;
+        false -> {
+            speed: float64 <- root(b.vx * b.vx + b.vz * b.vz);
+            slower: float64 <- speed - rolling() * h;
+            case slower <= 0.0 of {
+                true -> with_velocity(b, 0.0, 0.0);
+                false -> {
+                    f: float64 <- slower / speed;
+                    vx: float64 <- b.vx * f;
+                    vz: float64 <- b.vz * f;
+                    moved: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 } <- roll(with_motion(b, b.x + vx * h, b.z + vz * h, vx, vz), h);
+                    case in_pocket(moved.x, moved.z) of {
+                        true -> pocketed(moved);
+                        false -> cushions(moved)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn advance_all(balls: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)], h: float64) -> List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)] {
+    case balls of {
+        []: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)] -> balls;
+        [b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, rest: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)]] -> {
+            sequence proc[mem(normal)]
+                all: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)] <- prepend[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)](advance(b, h), advance_all(rest, h))
+            produces
+                pure all
+            end
+        }
+    }
+}
+
+// ---- balls that meet ------------------------------------------------------------------------
+//
+// In a sub-step all the pairs that are closing are dealt with at once, as in the packed rack,
+// where one ball can strike two or three others at the same moment. Each pair is first worked out
+// on its own, from the velocities at the start of the sub-step: the time t since the two touched
+// (going back along their relative velocity until the centres are a diameter apart), the line n
+// between the centres at that moment, and the change of velocity p n that two equal masses with a
+// restitution of 0.95 would make (the part of the relative velocity along n turned back and shrunk
+// to 0.95 of itself, half of the change to each). Each ball sums the changes of its pairs, and the
+// changes of place (p n t) that make it as if it had gone on from the moment of touching.
+//
+// Summed like that, the changes are too big when a ball strikes several at once: the energy would
+// grow. So all of them are scaled by one number s, at most 1, chosen so that the energy after is
+// the energy before less what each pair on its own would have lost. A pair alone gets s = 1, the
+// exact answer, so the angle of a cut does not depend on the sub-step; a ball driven into two
+// others gives each the same share, as the real collision does, and the rack spreads.
+//
+// Last, every pair that still overlaps is pushed apart along the line between the centres.
+
+// A ball, and the sums of the changes its pairs make: of velocity (dvx, dvz) and of place (dx, dz).
+fn wrapped(b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }) -> { b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, dvx: float64, dvz: float64, dx: float64, dz: float64 } {
+    w: { b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, dvx: float64, dvz: float64, dx: float64, dz: float64 } <- { b: b, dvx: 0.0, dvz: 0.0, dx: 0.0, dz: 0.0 };
+    w
+}
+
+fn wrap_all(balls: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)]) -> List[{ b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, dvx: float64, dvz: float64, dx: float64, dz: float64 }, mem(normal)] {
+    case balls of {
+        []: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)] -> no_wrapped();
+        [b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, rest: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)]] -> {
+            sequence proc[mem(normal)]
+                all: List[{ b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, dvx: float64, dvz: float64, dx: float64, dz: float64 }, mem(normal)] <- prepend[{ b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, dvx: float64, dvz: float64, dx: float64, dz: float64 }, mem(normal)](wrapped(b), wrap_all(rest))
+            produces
+                pure all
+            end
+        }
+    }
+}
+
+fn no_wrapped() -> List[{ b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, dvx: float64, dvz: float64, dx: float64, dz: float64 }, mem(normal)] {
+    sequence proc[mem(normal)]
+        none: List[{ b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, dvx: float64, dvz: float64, dx: float64, dz: float64 }, mem(normal)] <- empty[{ b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, dvx: float64, dvz: float64, dx: float64, dz: float64 }, mem(normal)]()
+    produces
+        pure none
+    end
+}
+
+// Whether a and b overlap and are closing: then they meet in this sub-step.
+fn closing(a: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }) -> boolean {
+    dx: float64 <- b.x - a.x;
+    dz: float64 <- b.z - a.z;
+    far: boolean <- (dx > diameter()) or (dx < 0.0 - diameter()) or (dz > diameter()) or (dz < 0.0 - diameter());
+    case far or (not a.live) or (not b.live) or (still(a) and still(b)) of {
+        true -> false;
+        false -> (dx * dx + dz * dz < diameter() * diameter()) and (dx * (b.vx - a.vx) + dz * (b.vz - a.vz) < 0.0)
+    }
+}
+
+fn any_closing_with(a: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, rest: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)]) -> boolean {
+    case rest of {
+        []: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)] -> false;
+        [b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, more: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)]] -> case closing(a, b) of {
+            true -> true;
+            false -> any_closing_with(a, more)
+        }
+    }
+}
+
+// Whether any two balls meet in this sub-step.
+fn any_closing(balls: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)]) -> boolean {
+    case balls of {
+        []: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)] -> false;
+        [a: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, rest: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)]] -> case any_closing_with(a, rest) of {
+            true -> true;
+            false -> any_closing(rest)
+        }
+    }
+}
+
+// The pair a, b worked out on its own, if they meet. a comes before b in the list, so only a can
+// be the cue ball; hit is the first ball the cue ball has touched so far, or -1. loss sums what the
+// pairs on their own would take from the energy (as the sum of the squares of the speeds).
+fn impulse(a: { b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, dvx: float64, dvz: float64, dx: float64, dz: float64 }, b: { b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, dvx: float64, dvz: float64, dx: float64, dz: float64 }, hit: int64, loss: float64) -> { a: { b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, dvx: float64, dvz: float64, dx: float64, dz: float64 }, b: { b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, dvx: float64, dvz: float64, dx: float64, dz: float64 }, hit: int64, loss: float64, touched: boolean } {
+    case closing(a.b, b.b) of {
+        false -> { a: a, b: b, hit: hit, loss: loss, touched: false };
+        true -> impulse_since(a, b, hit, loss, since(a.b, b.b))
+    }
+}
+
+// The time since the closing balls a and b touched.
+fn since(a: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }) -> float64 {
+    dx: float64 <- b.x - a.x;
+    dz: float64 <- b.z - a.z;
+    ux: float64 <- b.vx - a.vx;
+    uz: float64 <- b.vz - a.vz;
+    du: float64 <- dx * ux + dz * uz;
+    uu: float64 <- ux * ux + uz * uz;
+    (du + root(du * du - uu * (dx * dx + dz * dz - diameter() * diameter()))) / uu
+}
+
+fn impulse_since(a: { b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, dvx: float64, dvz: float64, dx: float64, dz: float64 }, b: { b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, dvx: float64, dvz: float64, dx: float64, dz: float64 }, hit: int64, loss: float64, t: float64) -> { a: { b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, dvx: float64, dvz: float64, dx: float64, dz: float64 }, b: { b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, dvx: float64, dvz: float64, dx: float64, dz: float64 }, hit: int64, loss: float64, touched: boolean } {
+    case t < 0.02 of {
+        false -> { a: a, b: b, hit: hit, loss: loss, touched: false };
+        true -> impulse_along(a, b, hit, loss, t, ((b.b.x - b.b.vx * t) - (a.b.x - a.b.vx * t)) / diameter(), ((b.b.z - b.b.vz * t) - (a.b.z - a.b.vz * t)) / diameter())
+    }
+}
+
+// (nx, nz) is the line between the centres at the moment of touching.
+fn impulse_along(a: { b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, dvx: float64, dvz: float64, dx: float64, dz: float64 }, b: { b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, dvx: float64, dvz: float64, dx: float64, dz: float64 }, hit: int64, loss: float64, t: float64, nx: float64, nz: float64) -> { a: { b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, dvx: float64, dvz: float64, dx: float64, dz: float64 }, b: { b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, dvx: float64, dvz: float64, dx: float64, dz: float64 }, hit: int64, loss: float64, touched: boolean } {
+    vn: float64 <- (b.b.vx - a.b.vx) * nx + (b.b.vz - a.b.vz) * nz;
+    p: float64 <- ball_share() * vn;
+    new_hit: int64 <- case (hit < 0) and (a.b.n == 0) of {
+        true -> b.b.n;
+        false -> hit
+    };
+    {
+        a: nudge(a, p * nx, p * nz, t),
+        b: nudge(b, negate(p) * nx, negate(p) * nz, t),
+        hit: new_hit,
+        loss: loss + ball_loss() * vn * vn,
+        touched: true
+    }
+}
+
+// (1 - 0.95^2) / 2: the share of the square of the closing speed that a pair loses.
+fn ball_loss() -> float64 { 0.04875 }
+
+fn nudge(w: { b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, dvx: float64, dvz: float64, dx: float64, dz: float64 }, ex: float64, ez: float64, t: float64) -> { b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, dvx: float64, dvz: float64, dx: float64, dz: float64 } {
+    { b: w.b, dvx: w.dvx + ex, dvz: w.dvz + ez, dx: w.dx + ex * t, dz: w.dz + ez * t }
+}
+
+// a against every ball of rest. rest is the same list itself when nothing met.
+fn impulse_sweep(a: { b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, dvx: float64, dvz: float64, dx: float64, dz: float64 }, rest: List[{ b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, dvx: float64, dvz: float64, dx: float64, dz: float64 }, mem(normal)], hit: int64, loss: float64) -> { first: { b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, dvx: float64, dvz: float64, dx: float64, dz: float64 }, rest: List[{ b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, dvx: float64, dvz: float64, dx: float64, dz: float64 }, mem(normal)], hit: int64, loss: float64, touched: boolean } {
+    case rest of {
+        []: List[{ b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, dvx: float64, dvz: float64, dx: float64, dz: float64 }, mem(normal)] -> { first: a, rest: rest, hit: hit, loss: loss, touched: false };
+        [b: { b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, dvx: float64, dvz: float64, dx: float64, dz: float64 }, more: List[{ b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, dvx: float64, dvz: float64, dx: float64, dz: float64 }, mem(normal)]] -> {
+            c: { a: { b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, dvx: float64, dvz: float64, dx: float64, dz: float64 }, b: { b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, dvx: float64, dvz: float64, dx: float64, dz: float64 }, hit: int64, loss: float64, touched: boolean } <- impulse(a, b, hit, loss);
+            s: { first: { b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, dvx: float64, dvz: float64, dx: float64, dz: float64 }, rest: List[{ b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, dvx: float64, dvz: float64, dx: float64, dz: float64 }, mem(normal)], hit: int64, loss: float64, touched: boolean } <- impulse_sweep(c.a, more, c.hit, c.loss);
+            case c.touched or s.touched of {
+                false -> { first: a, rest: rest, hit: hit, loss: loss, touched: false };
+                true -> {
+                    sequence proc[mem(normal)]
+                        all: List[{ b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, dvx: float64, dvz: float64, dx: float64, dz: float64 }, mem(normal)] <- prepend[{ b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, dvx: float64, dvz: float64, dx: float64, dz: float64 }, mem(normal)](c.b, s.rest)
+                    produces
+                        pure { first: s.first, rest: all, hit: s.hit, loss: s.loss, touched: true }
+                    end
+                }
+            }
+        }
+    }
+}
+
+fn impulse_all(ws: List[{ b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, dvx: float64, dvz: float64, dx: float64, dz: float64 }, mem(normal)], hit: int64, loss: float64) -> { balls: List[{ b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, dvx: float64, dvz: float64, dx: float64, dz: float64 }, mem(normal)], hit: int64, loss: float64 } {
+    case ws of {
+        []: List[{ b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, dvx: float64, dvz: float64, dx: float64, dz: float64 }, mem(normal)] -> { balls: ws, hit: hit, loss: loss };
+        [a: { b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, dvx: float64, dvz: float64, dx: float64, dz: float64 }, rest: List[{ b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, dvx: float64, dvz: float64, dx: float64, dz: float64 }, mem(normal)]] -> {
+            s: { first: { b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, dvx: float64, dvz: float64, dx: float64, dz: float64 }, rest: List[{ b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, dvx: float64, dvz: float64, dx: float64, dz: float64 }, mem(normal)], hit: int64, loss: float64, touched: boolean } <- impulse_sweep(a, rest, hit, loss);
+            others: { balls: List[{ b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, dvx: float64, dvz: float64, dx: float64, dz: float64 }, mem(normal)], hit: int64, loss: float64 } <- impulse_all(s.rest, s.hit, s.loss);
+            sequence proc[mem(normal)]
+                all: List[{ b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, dvx: float64, dvz: float64, dx: float64, dz: float64 }, mem(normal)] <- prepend[{ b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, dvx: float64, dvz: float64, dx: float64, dz: float64 }, mem(normal)](s.first, others.balls)
+            produces
+                pure { balls: all, hit: others.hit, loss: others.loss }
+            end
+        }
+    }
+}
+
+// The sum of the squares of the changes of velocity.
+fn change_squared(ws: List[{ b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, dvx: float64, dvz: float64, dx: float64, dz: float64 }, mem(normal)]) -> float64 {
+    case ws of {
+        []: List[{ b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, dvx: float64, dvz: float64, dx: float64, dz: float64 }, mem(normal)] -> 0.0;
+        [w: { b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, dvx: float64, dvz: float64, dx: float64, dz: float64 }, rest: List[{ b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, dvx: float64, dvz: float64, dx: float64, dz: float64 }, mem(normal)]] -> w.dvx * w.dvx + w.dvz * w.dvz + change_squared(rest)
+    }
+}
+
+// The sum of the dot products of each velocity and its change.
+fn change_along(ws: List[{ b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, dvx: float64, dvz: float64, dx: float64, dz: float64 }, mem(normal)]) -> float64 {
+    case ws of {
+        []: List[{ b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, dvx: float64, dvz: float64, dx: float64, dz: float64 }, mem(normal)] -> 0.0;
+        [w: { b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, dvx: float64, dvz: float64, dx: float64, dz: float64 }, rest: List[{ b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, dvx: float64, dvz: float64, dx: float64, dz: float64 }, mem(normal)]] -> w.b.vx * w.dvx + w.b.vz * w.dvz + change_along(rest)
+    }
+}
+
+fn at_most_one(s: float64) -> float64 {
+    case s > 1.0 of {
+        true -> 1.0;
+        false -> case s < 0.0 of {
+            true -> 0.0;
+            false -> s
+        }
+    }
+}
+
+// The energy (sum of the squares of the speeds) after the changes scaled by s is
+// E + 2 s along + s^2 squared; it should be E - loss. Of the two roots of
+// squared s^2 + 2 along s + loss = 0 the larger is the one (it is 1 for a pair alone). If there is
+// no root, s is where the energy is least, which is still less than before.
+fn scale(squared: float64, along: float64, loss: float64) -> float64 {
+    disc: float64 <- along * along - squared * loss;
+    case squared <= 0.0 of {
+        true -> 0.0;
+        false -> case disc < 0.0 of {
+            true -> at_most_one(negate(along) / squared);
+            false -> at_most_one((root(disc) - along) / squared)
+        }
+    }
+}
+
+fn applied(w: { b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, dvx: float64, dvz: float64, dx: float64, dz: float64 }, s: float64) -> { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 } {
+    with_motion(w.b, w.b.x + s * w.dx, w.b.z + s * w.dz, w.b.vx + s * w.dvx, w.b.vz + s * w.dvz)
+}
+
+fn apply_all(ws: List[{ b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, dvx: float64, dvz: float64, dx: float64, dz: float64 }, mem(normal)], s: float64) -> List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)] {
+    case ws of {
+        []: List[{ b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, dvx: float64, dvz: float64, dx: float64, dz: float64 }, mem(normal)] -> no_balls();
+        [w: { b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, dvx: float64, dvz: float64, dx: float64, dz: float64 }, rest: List[{ b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, dvx: float64, dvz: float64, dx: float64, dz: float64 }, mem(normal)]] -> {
+            sequence proc[mem(normal)]
+                all: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)] <- prepend[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)](applied(w, s), apply_all(rest, s))
+            produces
+                pure all
+            end
+        }
+    }
+}
+
+fn finish(j: { balls: List[{ b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, dvx: float64, dvz: float64, dx: float64, dz: float64 }, mem(normal)], hit: int64, loss: float64 }, s: float64) -> { balls: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)], hit: int64 } {
+    { balls: apply_all(j.balls, s), hit: j.hit }
+}
+
+fn finish_scaled(j: { balls: List[{ b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, dvx: float64, dvz: float64, dx: float64, dz: float64 }, mem(normal)], hit: int64, loss: float64 }) -> { balls: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)], hit: int64 } {
+    finish(j, scale(change_squared(j.balls), change_along(j.balls), j.loss))
+}
+
+// All the pairs that meet in this sub-step, at once.
+fn collide(balls: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)], hit: int64) -> { balls: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)], hit: int64 } {
+    case any_closing(balls) of {
+        false -> { balls: balls, hit: hit };
+        true -> finish_scaled(impulse_all(wrap_all(balls), hit, 0.0))
+    }
+}
+
+// ---- balls that overlap ---------------------------------------------------------------------
+
+// a and b pushed apart if they overlap. touched says whether anything changed.
+fn pair(a: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }) -> { a: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, touched: boolean } {
+    dx: float64 <- b.x - a.x;
+    dz: float64 <- b.z - a.z;
+    far: boolean <- (dx > diameter()) or (dx < 0.0 - diameter()) or (dz > diameter()) or (dz < 0.0 - diameter());
+    case far or (not a.live) or (not b.live) or (dx * dx + dz * dz >= diameter() * diameter()) of {
+        true -> { a: a, b: b, touched: false };
+        false -> apart(a, b, dx * dx + dz * dz)
+    }
+}
+
+// Two balls that overlap, d2 the square of the distance between their centres: pushed apart along
+// the line between them, half the overlap each.
+fn apart(a: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, d2: float64) -> { a: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, touched: boolean } {
+    d: float64 <- root(d2);
+    nx: float64 <- case d > 0.0 of {
+        true -> (b.x - a.x) / d;
+        false -> 1.0
+    };
+    nz: float64 <- case d > 0.0 of {
+        true -> (b.z - a.z) / d;
+        false -> 0.0
+    };
+    push: float64 <- 0.5 * (diameter() - d);
+    {
+        a: with_motion(a, a.x - push * nx, a.z - push * nz, a.vx, a.vz),
+        b: with_motion(b, b.x + push * nx, b.z + push * nz, b.vx, b.vz),
+        touched: true
+    }
+}
+
+// a against every ball of rest, in turn. first is a afterwards; rest is the same list itself when
+// nothing touched, so that nothing is built for nothing.
+fn sweep(a: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, rest: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)]) -> { first: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, rest: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)], touched: boolean } {
+    case rest of {
+        []: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)] -> { first: a, rest: rest, touched: false };
+        [b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, more: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)]] -> {
+            c: { a: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, touched: boolean } <- pair(a, b);
+            s: { first: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, rest: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)], touched: boolean } <- sweep(c.a, more);
+            case c.touched or s.touched of {
+                false -> { first: a, rest: rest, touched: false };
+                true -> {
+                    sequence proc[mem(normal)]
+                        all: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)] <- prepend[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)](c.b, s.rest)
+                    produces
+                        pure { first: s.first, rest: all, touched: true }
+                    end
+                }
+            }
+        }
+    }
+}
+
+// Every pair of balls that overlap pushed apart, one pair after another.
+fn separate(balls: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)]) -> List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)] {
+    case balls of {
+        []: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)] -> balls;
+        [a: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, rest: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)]] -> {
+            s: { first: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, rest: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)], touched: boolean } <- sweep(a, rest);
+            sequence proc[mem(normal)]
+                all: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)] <- prepend[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)](s.first, separate(s.rest))
+            produces
+                pure all
+            end
+        }
+    }
+}
+
+// ---- a step ---------------------------------------------------------------------------------
+
+// The largest square of a speed among the balls.
+fn fastest(balls: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)], best: float64) -> float64 {
+    case balls of {
+        []: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)] -> best;
+        [b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, rest: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)]] -> {
+            s: float64 <- b.vx * b.vx + b.vz * b.vz;
+            case b.live and (s > best) of {
+                true -> fastest(rest, s);
+                false -> fastest(rest, best)
+            }
+        }
+    }
+}
+
+// How many sub-steps, and the share of the step each takes, for balls that go at most reach
+// metres in the whole step (reach2 is its square): enough that no ball moves more than a quarter
+// of its radius in one.
+fn substeps(reach2: float64) -> { count: int64, share: float64 } {
+    r: float64 <- radius() * radius();
+    case reach2 < 0.0625 * r of {
+        true -> { count: 1, share: 1.0 };
+        false -> case reach2 < 0.25 * r of {
+            true -> { count: 2, share: 0.5 };
+            false -> case reach2 < r of {
+                true -> { count: 4, share: 0.25 };
+                false -> case reach2 < 4.0 * r of {
+                    true -> { count: 8, share: 0.125 };
+                    false -> case reach2 < 16.0 * r of {
+                        true -> { count: 16, share: 0.0625 };
+                        false -> { count: 32, share: 0.03125 }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn run(balls: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)], h: float64, k: int64, hit: int64) -> { balls: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)], hit: int64 } {
+    case k <= 0 of {
+        true -> { balls: balls, hit: hit };
+        false -> {
+            c: { balls: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)], hit: int64 } <- collide(advance_all(balls, h), hit);
+            run(separate(c.balls), h, k - 1, c.hit)
+        }
+    }
+}
+
+// The numbers of the balls live in before and not in after, in order.
+fn newly_pocketed(before: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)], after: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)]) -> List[int64, mem(normal)] {
+    case before of {
+        []: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)] -> no_numbers();
+        [b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, rest: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)]] -> case after of {
+            []: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)] -> no_numbers();
+            [a: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, others: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)]] -> {
+                tail: List[int64, mem(normal)] <- newly_pocketed(rest, others);
+                case b.live and (not a.live) of {
+                    false -> tail;
+                    true -> {
+                        sequence proc[mem(normal)]
+                            all: List[int64, mem(normal)] <- prepend[int64, mem(normal)](b.n, tail)
+                        produces
+                            pure all
+                        end
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The balls dt seconds later, the balls pocketed meanwhile, and the first ball the cue ball
+// touched (or -1).
+fn step(balls: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)], dt: float64) -> { balls: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)], pocketed: List[int64, mem(normal)], first_hit: int64 } {
+    case moving(balls) of {
+        false -> { balls: balls, pocketed: no_numbers(), first_hit: 0 - 1 };
+        true -> {
+            cut: { count: int64, share: float64 } <- substeps(fastest(balls, 0.0) * dt * dt);
+            done: { balls: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)], hit: int64 } <- run(balls, dt * cut.share, cut.count, 0 - 1);
+            { balls: done.balls, pocketed: newly_pocketed(balls, done.balls), first_hit: done.hit }
+        }
+    }
+}
+
+// Whether any ball on the table is still moving.
+fn moving(balls: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)]) -> boolean {
+    case balls of {
+        []: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)] -> false;
+        [b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, rest: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)]] -> case b.live and (not still(b)) of {
+            true -> true;
+            false -> moving(rest)
+        }
+    }
+}
+
+// ---- the cue ball back on the table ---------------------------------------------------------
+
+// Whether a ball at (x, 0) would touch no other ball on the table.
+fn free_at(balls: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)], x: float64) -> boolean {
+    case balls of {
+        []: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)] -> true;
+        [b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, rest: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)]] -> {
+            dx: float64 <- b.x - x;
+            room: float64 <- diameter() + 0.001;
+            case (b.n != 0) and b.live and (dx * dx + b.z * b.z < room * room) of {
+                true -> false;
+                false -> free_at(rest, x)
+            }
+        }
+    }
+}
+
+// The first free place from x toward -x, or the head spot if there is none.
+fn free_place(balls: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)], x: float64) -> float64 {
+    case x < radius() - hl() of {
+        true -> -0.635;
+        false -> case free_at(balls, x) of {
+            true -> x;
+            false -> free_place(balls, x - 0.005)
+        }
+    }
+}
+
+fn put_cue(balls: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)], x: float64) -> List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)] {
+    case balls of {
+        []: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)] -> balls;
+        [b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, rest: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)]] -> case b.n == 0 of {
+            false -> {
+                sequence proc[mem(normal)]
+                    all: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)] <- prepend[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)](b, put_cue(rest, x))
+                produces
+                    pure all
+                end
+            };
+            true -> {
+                sequence proc[mem(normal)]
+                    all: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)] <- prepend[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)](placed(0, x, 0.0), rest)
+                produces
+                    pure all
+                end
+            }
+        }
+    }
+}
+
+// After a scratch: the cue ball live again and at rest, on the head spot or the nearest free
+// place along z = 0 toward -x.
+fn respot_cue(balls: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)]) -> List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)] {
+    put_cue(balls, free_place(balls, -0.635))
+}
+
+// ---- for the renderer -----------------------------------------------------------------------
+
+fn alive(b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }) -> float64 {
+    case b.live of {
+        true -> 1.0;
+        false -> 0.0
+    }
+}
+
+// 8 numbers for each ball, in order of n: x, z, live (1 or 0), n, qw, qx, qy, qz.
+fn render_floats(balls: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)]) -> List[float64, mem(normal)] {
+    case balls of {
+        []: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)] -> {
+            sequence proc[mem(normal)]
+                none: List[float64, mem(normal)] <- empty[float64, mem(normal)]()
+            produces
+                pure none
+            end
+        };
+        [b: { n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, rest: List[{ n: int64, live: boolean, x: float64, z: float64, vx: float64, vz: float64, qw: float64, qx: float64, qy: float64, qz: float64 }, mem(normal)]] -> {
+            sequence proc[mem(normal)]
+                l7: List[float64, mem(normal)] <- prepend[float64, mem(normal)](b.qz, render_floats(rest));
+                l6: List[float64, mem(normal)] <- prepend[float64, mem(normal)](b.qy, l7);
+                l5: List[float64, mem(normal)] <- prepend[float64, mem(normal)](b.qx, l6);
+                l4: List[float64, mem(normal)] <- prepend[float64, mem(normal)](b.qw, l5);
+                l3: List[float64, mem(normal)] <- prepend[float64, mem(normal)](whole(b.n), l4);
+                l2: List[float64, mem(normal)] <- prepend[float64, mem(normal)](alive(b), l3);
+                l1: List[float64, mem(normal)] <- prepend[float64, mem(normal)](b.z, l2);
+                l0: List[float64, mem(normal)] <- prepend[float64, mem(normal)](b.x, l1)
+            produces
+                pure l0
+            end
+        }
+    }
+}

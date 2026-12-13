@@ -1,0 +1,238 @@
+// camera: where the eye is, and the numbers the GPU is given for each frame. It is pure.
+//
+// There are three places to look from, and the eye glides from one to the next:
+//
+//   aiming    low behind the cue ball, looking along the aim, as a player bends over a shot
+//   rolling   higher and further back, over the cue ball and the middle of the table, so that
+//             the whole shot can be followed
+//   top       high over the middle of the table, looking down on all of it
+//
+// Silica has no sin, cos or conversions between whole numbers and floats, so they are written
+// here too.
+module camera;
+
+export pi/0;
+export sine/1;
+export cosine/1;
+export wrap/1;
+export clamp/3;
+export whole/1;
+export rounded/1;
+export ball_radius/0;
+export start/1;
+export target/4;
+export glide/3;
+export same/2;
+export frame/3;
+
+fn pi() -> float64 { 3.141592653589793 }
+
+fn ball_radius() -> float64 { 0.028575 }
+
+// ---- numbers --------------------------------------------------------------------------------
+
+fn clamp(x: float64, low: float64, high: float64) -> float64 {
+    case x < low of {
+        true -> low;
+        false -> case x > high of {
+            true -> high;
+            false -> x
+        }
+    }
+}
+
+fn absolute(x: float64) -> float64 {
+    case x < 0.0 of {
+        true -> 0.0 - x;
+        false -> x
+    }
+}
+
+// The angle a, moved by whole turns into -pi to pi.
+fn wrap(a: float64) -> float64 {
+    turn: float64 <- 2.0 * pi();
+    case a > pi() of {
+        true -> wrap(a - turn);
+        false -> case a < 0.0 - pi() of {
+            true -> wrap(a + turn);
+            false -> a
+        }
+    }
+}
+
+// Taylor's series, for -pi/2 to pi/2, where it is good to 1e-8 by the x^13 term.
+fn sine_near(x: float64) -> float64 {
+    x2: float64 <- x * x;
+    x * (1.0 - x2 / 6.0 * (1.0 - x2 / 20.0 * (1.0 - x2 / 42.0 * (1.0 - x2 / 72.0 * (1.0 - x2 / 110.0 * (1.0 - x2 / 156.0))))))
+}
+
+// sin(a) = sin(pi - a) brings any angle into the range of sine_near.
+fn sine(a: float64) -> float64 {
+    w: float64 <- wrap(a);
+    half: float64 <- pi() / 2.0;
+    other: float64 <- pi() - w;
+    below: float64 <- 0.0 - pi() - w;
+    out: float64 <- case w > half of {
+        true -> sine_near(other);
+        false -> case w < 0.0 - half of {
+            true -> sine_near(below);
+            false -> sine_near(w)
+        }
+    };
+    out
+}
+
+fn cosine(a: float64) -> float64 {
+    quarter: float64 <- a + pi() / 2.0;
+    out: float64 <- sine(quarter);
+    out
+}
+
+// The float64 of n, for abs(n) below 2^52. The bits of 2^52 + n, as a float64, are those of 2^52
+// with n in the low bits of the fraction; taking 2^52 off again leaves n.
+fn whole(n: int64) -> float64 {
+    case n < 0 of {
+        true -> 0.0 - whole(0 - n);
+        false -> float64_of_bits(4841369599423283200 + n) - 4503599627370496.0
+    }
+}
+
+// x rounded to the nearest whole number, for abs(x) below 2^51: adding 2^52 pushes the fraction
+// out of the float, and what is left in the low bits is the number.
+fn rounded(x: float64) -> int64 {
+    case x < 0.0 of {
+        true -> {
+            minus: float64 <- 0.0 - x;
+            out: int64 <- 0 - rounded(minus);
+            out
+        };
+        false -> float64_bits(x + 4503599627370496.0) - 4841369599423283200
+    }
+}
+
+// ---- where to look from ---------------------------------------------------------------------
+
+fn spot(ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, fov: float64) -> { ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, fov: float64 } {
+    { ex: ex, ey: ey, ez: ez, lx: lx, ly: ly, lz: lz, fov: fov }
+}
+
+// Behind the cue ball at (cx, cz), d metres back, looking along the aim at a point ahead of it.
+fn aiming(cx: float64, cz: float64, aim: float64, d: float64) -> { ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, fov: float64 } {
+    fx: float64 <- cosine(aim);
+    fz: float64 <- sine(aim);
+    ahead: float64 <- 0.2 + 0.3 * d;
+    high: float64 <- 0.09 + 0.33 * d;
+    out: { ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, fov: float64 } <- spot(cx - fx * d, high, cz - fz * d, cx + fx * ahead, ball_radius(), cz + fz * ahead, 48.0);
+    out
+}
+
+// Over the shot: looking at the point halfway between the cue ball and the middle of the table,
+// from behind it along the aim and well above it.
+fn rolling(cx: float64, cz: float64, aim: float64, zoom: float64) -> { ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, fov: float64 } {
+    fx: float64 <- cosine(aim);
+    fz: float64 <- sine(aim);
+    lx: float64 <- cx * 0.45;
+    lz: float64 <- cz * 0.45;
+    back: float64 <- 0.6 + 0.9 * zoom;
+    high: float64 <- 0.55 + 0.95 * zoom;
+    out: { ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, fov: float64 } <- spot(lx - fx * back, high, lz - fz * back, lx, 0.0, lz, 55.0);
+    out
+}
+
+// High over the table, a little toward the near long side so that the cushions show.
+fn overhead(zoom: float64) -> { ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, fov: float64 } {
+    h: float64 <- 1.25 + 1.1 * zoom;
+    near: float64 <- h * 0.18;
+    out: { ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, fov: float64 } <- spot(0.0, h, near, 0.0, 0.0, 0.02, 45.0);
+    out
+}
+
+// Where the eye should be: mode is :aiming, :rolling or :over; the top view comes first.
+fn target(view: { aim: float64, power: float64, zoom: float64, top: boolean, ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, fov: float64 }, cx: float64, cz: float64, mode: atom) -> { ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, fov: float64 } {
+    case view.top of {
+        true -> overhead(view.zoom);
+        false -> case mode == :rolling of {
+            true -> rolling(cx, cz, view.aim, view.zoom);
+            false -> aiming(cx, cz, view.aim, view.zoom)
+        }
+    }
+}
+
+// The first view: at the aiming spot behind the head spot, looking at the rack.
+fn start(zoom: float64) -> { aim: float64, power: float64, zoom: float64, top: boolean, ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, fov: float64 } {
+    head: float64 <- 0.0 - 0.635;
+    t: { ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, fov: float64 } <- aiming(head, 0.0, 0.0, zoom);
+    { aim: 0.0, power: 0.0, zoom: zoom, top: false, ex: t.ex, ey: t.ey, ez: t.ez, lx: t.lx, ly: t.ly, lz: t.lz, fov: t.fov }
+}
+
+// One step of the glide toward t: a fraction k of the way, or all of it once it is very close
+// (so that the eye comes to rest and no more frames are needed).
+fn toward(c: float64, t: float64, k: float64) -> float64 {
+    d: float64 <- t - c;
+    case absolute(d) < 0.0001 of {
+        true -> t;
+        false -> c + d * k
+    }
+}
+
+fn gap(view: { aim: float64, power: float64, zoom: float64, top: boolean, ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, fov: float64 }, t: { ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, fov: float64 }) -> float64 {
+    absolute(t.ex - view.ex) + absolute(t.ey - view.ey) + absolute(t.ez - view.ez) + absolute(t.lx - view.lx) + absolute(t.lz - view.lz)
+}
+
+// Moves the eye toward t. Close to it the eye follows tightly (aiming must feel direct); from
+// further away it glides, so that a change of view is a smooth flight. slow makes the glide
+// slower still (the rise when the balls start rolling).
+fn glide(view: { aim: float64, power: float64, zoom: float64, top: boolean, ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, fov: float64 }, t: { ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, fov: float64 }, slow: boolean) -> { aim: float64, power: float64, zoom: float64, top: boolean, ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, fov: float64 } {
+    far: boolean <- gap(view, t) > 0.08;
+    k: float64 <- case far of {
+        false -> 0.5;
+        true -> case slow of {
+            true -> 0.06;
+            false -> 0.14
+        }
+    };
+    out: { aim: float64, power: float64, zoom: float64, top: boolean, ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, fov: float64 } <- { aim: view.aim, power: view.power, zoom: view.zoom, top: view.top, ex: toward(view.ex, t.ex, k), ey: toward(view.ey, t.ey, k), ez: toward(view.ez, t.ez, k), lx: toward(view.lx, t.lx, k), ly: toward(view.ly, t.ly, k), lz: toward(view.lz, t.lz, k), fov: toward(view.fov, t.fov, k) };
+    out
+}
+
+// ---- the frame ------------------------------------------------------------------------------
+
+// The 16 numbers of kernels' frame buffer (see the contract): the eye, where it looks, the field
+// of view, the frame number, the cue, the aim, the cue's pull-back and the aim guide.
+fn frame(view: { aim: float64, power: float64, zoom: float64, top: boolean, ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, fov: float64 }, cue: boolean, number: int64) -> List[float64, mem(normal)] {
+    shown: float64 <- case cue of {
+        true -> 1.0;
+        false -> 0.0
+    };
+    pull: float64 <- 0.012 + 0.288 * view.power;
+    guide: float64 <- case cue of {
+        false -> 0.0;
+        true -> case view.top of {
+            true -> 2.6;
+            false -> 1.2
+        }
+    };
+    sequence proc[mem(normal)]
+        all: List[float64, mem(normal)] <- [view.ex, view.ey, view.ez, view.lx, view.ly, view.lz, view.fov, whole(number), shown, view.aim, pull, guide, 0.0, 0.0, 0.0, 0.0]
+    produces
+        pure all
+    end
+}
+
+// Whether two frames are the same, but for the frame number (element 7).
+fn same(a: List[float64, mem(normal)], b: List[float64, mem(normal)]) -> boolean {
+    same_from(a, b, 0)
+}
+
+fn same_from(a: List[float64, mem(normal)], b: List[float64, mem(normal)], i: int64) -> boolean {
+    case a of {
+        []: List[float64, mem(normal)] -> case b of {
+            []: List[float64, mem(normal)] -> true;
+            _: List[float64, mem(normal)] -> false
+        };
+        [x: float64, xs: List[float64, mem(normal)]] -> case b of {
+            []: List[float64, mem(normal)] -> false;
+            [y: float64, ys: List[float64, mem(normal)]] -> (i == 7 or x == y) and same_from(xs, ys, i + 1)
+        }
+    }
+}
