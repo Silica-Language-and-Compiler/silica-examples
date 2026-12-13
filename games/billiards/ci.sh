@@ -46,10 +46,12 @@ paste -d '\n' <(printf '%s\n' "$expected") <(printf '%s\n' "$actual") | while IF
 done
 
 # The cue ball must have hit something on the break, and frames must have kept coming while
-# the balls rolled: at least 20 a second.
+# the balls rolled. The rate is not a speed test: a CI runner's virtual GPU draws a frame in
+# 13 ms where an M4 takes 4, and has given 14 a second where an M4 gives 60. At least 5 a
+# second only says the frames did not stop.
 grep -qE 'the cue ball hit first: [1-9][0-9]*$' <<< "$out" || { echo "the cue ball hit nothing on the break" >&2; exit 1; }
 rate="$(sed -n 's/.* while the balls rolled: \([0-9]*\)\..*/\1/p' <<< "$out")"
-[ "$rate" -ge 20 ] || { echo "only $rate frames a second while the balls rolled; expected 20 or more" >&2; exit 1; }
+[ "$rate" -ge 5 ] || { echo "only $rate frames a second while the balls rolled; expected 5 or more" >&2; exit 1; }
 
 # The snapshot is a PNG of the window.
 [ "$(head -c 8 "$snapshot" | od -An -tx1 | tr -d ' \n')" = 89504e470d0a1a0a ] \

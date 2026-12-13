@@ -84,7 +84,7 @@ every Mac, so the break ends the same way. Without a file name the snapshot goes
 | [`picture.jpg`](picture.jpg) | The self-test's snapshot, for this README |
 | [`silica.bom`](silica.bom) | The extensions, which a build installs |
 | [`platforms`](platforms) | Tells CI to run this example on macOS only |
-| [`ci.sh`](ci.sh) | Runs the self-test, and checks its lines, the frame rate and the snapshot |
+| [`ci.sh`](ci.sh) | Runs the self-test, and checks its lines, that frames kept coming while the balls rolled, and the snapshot |
 
 Two extensions do what Silica has no built-in way to do, each with FFI workers over a little C, so
 this example has no C of its own:
