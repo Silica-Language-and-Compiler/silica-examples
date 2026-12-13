@@ -1,0 +1,823 @@
+// editor: the editor itself, one actor that every reply comes to. It asks the gui workers for the
+// next event, one at a time, and does what each event asks; it reads and writes files through the
+// io and process workers, one request after another.
+//
+//   the gui events worker ──(:gui_reply)────▶ editor ──wait_event──▶ (the next event)
+//   editor ──apply / get──▶ the gui worker ──(:gui_reply)──▶ editor
+//   editor ──:open / :read / :write / :close──▶ io worker ──(:io_reply)──▶ editor
+//   editor ──:open for writing──▶ process worker ──(:process_reply)──▶ editor
+//
+// Its state:
+//
+//   path       the document's file, "" while it has none
+//   text       the text, as the last :changed event gave it (or as opened); used once the window
+//              is closed, when the text area can no longer be asked
+//   modified   whether there are changes that are not saved
+//   shown      whether the window is open
+//   busy       :idle, :asking (the alert is up), :choosing (a panel is up), :reading, :writing,
+//              or :exiting
+//   after      what to do once a save, or the alert, is done: :to_new, :to_open, :to_exit,
+//              :to_start (the file named on the command line is being opened), or :to_none
+//   target     the file being read or written
+//   fd         its descriptor
+//   got        what has been read of it so far, or what is being written
+//   test       the self-test's step; 0 when it is not running
+//   test_file  the file the self-test saves and opens again
+//
+// Request ids. gui: 1 wait_event, 2 the first apply, 3 any other apply, 4 the text to save,
+// 5 the self-test's checks, 7 the apply that shows a file just read, 8 the self-test's snapshot.
+// io: 1 open, 2 read, 3 close after reading, 4 write, 5 close after writing, 9 a close whose
+// answer does not matter. process: 1 open for writing.
+module editor;
+
+use gui;
+use io;
+use process;
+use editor_ui;
+
+export run/2;
+export start/3;
+
+// Files larger than this are not opened.
+fn largest_file() -> int64 {
+    16777216
+}
+
+
+// ---- small things ---------------------------------------------------------------------------
+
+fn say(s: string) -> atom {
+    sequence proc[device_io]
+        o: atom <- println(s)
+    produces
+        pure o
+    end
+}
+
+fn complain(s: string) -> atom {
+    sequence proc[device_io]
+        o: atom <- println_stderr(s)
+    produces
+        pure o
+    end
+}
+
+fn finish(code: int64) -> boolean {
+    sequence proc[concurrency]
+        r: boolean <- cast_exit(code)
+    produces
+        pure r
+    end
+}
+
+fn exiting(s: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string }, code: int64) -> { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } {
+    _: boolean <- finish(code);
+    with_busy(s, :exiting)
+}
+
+fn show(me: actor_ref, commands: string) -> boolean {
+    gui@apply(me, 3, commands)
+}
+
+fn write_args(path: string) -> string {
+    sequence proc[mem(normal)]
+        parts: List[string, mem(normal)] <- ["wct", "644", path]
+    produces
+        pure process@pack(parts)
+    end
+}
+
+// ---- the state ------------------------------------------------------------------------------
+
+// The state when the program starts. file is the file named on the command line, or "".
+fn start(file: string, test: int64, test_file: string) -> { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } {
+    { path: "", text: "", modified: false, shown: true, busy: :idle, after: :to_none, target: file, fd: 0 - 1, got: "", test: test, test_file: test_file }
+}
+
+fn with_busy(s: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string }, busy: atom) -> { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } {
+    { path: s.path, text: s.text, modified: s.modified, shown: s.shown, busy: busy, after: s.after, target: s.target, fd: s.fd, got: s.got, test: s.test, test_file: s.test_file }
+}
+
+fn with_after(s: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string }, busy: atom, after: atom) -> { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } {
+    { path: s.path, text: s.text, modified: s.modified, shown: s.shown, busy: busy, after: after, target: s.target, fd: s.fd, got: s.got, test: s.test, test_file: s.test_file }
+}
+
+fn with_text(s: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string }, text: string) -> { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } {
+    { path: s.path, text: text, modified: true, shown: s.shown, busy: s.busy, after: s.after, target: s.target, fd: s.fd, got: s.got, test: s.test, test_file: s.test_file }
+}
+
+fn with_shown(s: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string }, shown: boolean) -> { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } {
+    { path: s.path, text: s.text, modified: s.modified, shown: shown, busy: s.busy, after: s.after, target: s.target, fd: s.fd, got: s.got, test: s.test, test_file: s.test_file }
+}
+
+fn with_file(s: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string }, fd: int64, got: string) -> { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } {
+    { path: s.path, text: s.text, modified: s.modified, shown: s.shown, busy: s.busy, after: s.after, target: s.target, fd: fd, got: got, test: s.test, test_file: s.test_file }
+}
+
+fn with_test(s: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string }, test: int64) -> { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } {
+    { path: s.path, text: s.text, modified: s.modified, shown: s.shown, busy: s.busy, after: s.after, target: s.target, fd: s.fd, got: s.got, test: test, test_file: s.test_file }
+}
+
+// A file operation begins on target.
+fn working(s: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string }, busy: atom, target: string, after: atom) -> { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } {
+    { path: s.path, text: s.text, modified: s.modified, shown: s.shown, busy: busy, after: after, target: target, fd: 0 - 1, got: "", test: s.test, test_file: s.test_file }
+}
+
+// The document is now path, holding text, with nothing unsaved.
+fn document(s: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string }, path: string, text: string) -> { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } {
+    { path: path, text: text, modified: false, shown: s.shown, busy: :idle, after: s.after, target: "", fd: 0 - 1, got: "", test: s.test, test_file: s.test_file }
+}
+
+// The title and status line, after the document changed.
+fn refresh(me: actor_ref, s: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string }, message: string) -> boolean {
+    show(me, concat(
+        gui@set_text(editor_ui@window_id(), editor_ui@title(s.path, s.modified)),
+        gui@set_text(editor_ui@status_id(), editor_ui@status(message, s.modified, s.text))))
+}
+
+fn tell(me: actor_ref, message: string) -> boolean {
+    show(me, gui@set_text(editor_ui@status_id(), message))
+}
+
+// ---- the actor ------------------------------------------------------------------------------
+
+// Every reply comes here. Each is re-created first, as anything from a dangerous worker must be,
+// with room for 64 MiB: a get or a :changed event carries the whole text.
+fn run(msg: (:gui_reply, string) | (:io_reply, string) | (:process_reply, string), s: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string }) -> (:no_reply, { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string }) {
+    case msg of {
+        (:gui_reply, raw: string) -> {
+            sequence proc[transport, concurrency]
+                me: actor_ref <- self();
+                rc: (:ok, string) | (:rejected, atom) <- recreate(raw, { max_bytes: 67108864 });
+                next: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } <- case rc of {
+                    (:ok, text: string) -> on_gui(gui@decode(text), me, s);
+                    (:rejected, why: atom) -> rejected(s, why)
+                }
+            produces
+                pure (:no_reply, next)
+            end
+        };
+        (:io_reply, raw: string) -> {
+            sequence proc[transport, concurrency]
+                me: actor_ref <- self();
+                rc: (:ok, string) | (:rejected, atom) <- recreate(raw, { max_bytes: 67108864 });
+                next: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } <- case rc of {
+                    (:ok, text: string) -> on_io(io@decode(text), me, s);
+                    (:rejected, why: atom) -> rejected(s, why)
+                }
+            produces
+                pure (:no_reply, next)
+            end
+        };
+        (:process_reply, raw: string) -> {
+            sequence proc[transport, concurrency]
+                me: actor_ref <- self();
+                rc: (:ok, string) | (:rejected, atom) <- recreate(raw, { max_bytes: 67108864 });
+                next: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } <- case rc of {
+                    (:ok, text: string) -> on_opened_for_writing(process@decode(text), me, s);
+                    (:rejected, why: atom) -> rejected(s, why)
+                }
+            produces
+                pure (:no_reply, next)
+            end
+        }
+    }
+}
+
+// A reply that could not be re-created: which request it answered is unknown, so the program
+// cannot go on safely.
+fn rejected(s: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string }, why: atom) -> { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } {
+    _: atom <- complain(concat("text-editor: a reply was refused by recreate: ", atom_name(why)));
+    exiting(s, 1)
+}
+
+// ---- gui replies ----------------------------------------------------------------------------
+
+fn on_gui(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }, me: actor_ref, s: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string }) -> { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } {
+    case r.id of {
+        1 -> case r.ok of {
+            true -> on_event(gui@event_of(r.info), me, s);
+            false -> gui_failed(r, s)
+        };
+        2 -> case r.ok of {
+            true -> started(me, s);
+            false -> gui_failed(r, s)
+        };
+        4 -> case r.ok of {
+            true -> write_text(me, s, gui@state_of(r.info).text);
+            false -> write_failed(me, s, r.error_text)
+        };
+        5 -> test_check(r, me, s);
+        7 -> loaded(r, me, s);
+        8 -> test_snapshot(r, me, s);
+        _: int64 -> {
+            _: atom <- case r.ok of {
+                true -> :ok;
+                false -> complain(concat("text-editor: ", r.error_text))
+            };
+            s
+        }
+    }
+}
+
+// Without a window server (over SSH, or in CI without a session) every request answers
+// :no_display.
+fn gui_failed(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }, s: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string }) -> { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } {
+    case r.error == :no_display of {
+        true -> case s.test > 0 of {
+            true -> {
+                _: atom <- say("self-test: skipped, there is no window server (log in to a macOS desktop session)");
+                exiting(s, 2)
+            };
+            false -> {
+                _: atom <- complain("text-editor: there is no window server; log in to a macOS desktop session");
+                exiting(s, 1)
+            }
+        };
+        false -> {
+            _: atom <- complain(concat("text-editor: ", r.error_text));
+            exiting(s, 1)
+        }
+    }
+}
+
+// The window is up: ask for the first event, then open the file named on the command line, or
+// start the self-test.
+fn started(me: actor_ref, s: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string }) -> { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } {
+    _: boolean <- gui@wait_event(me, 1, 0 - 1);
+    case s.test > 0 of {
+        true -> test_begin(me, s);
+        false -> case s.target == "" of {
+            true -> s;
+            false -> open_file(me, s, s.target, :to_start)
+        }
+    }
+}
+
+// ---- events ---------------------------------------------------------------------------------
+
+// Handles one event, then asks for the next.
+fn on_event(e: { kind: atom, widget: int64, value: int64, x: int64, y: int64, key: int64, modifiers: int64, text: string }, me: actor_ref, s: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string }) -> { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } {
+    next: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } <- handle(e, me, s);
+    _: boolean <- case s.test > 0 of {
+        true -> test_after(e, me, s, next);
+        false -> true
+    };
+    _: boolean <- case next.busy == :exiting of {
+        true -> true;
+        false -> gui@wait_event(me, 1, 0 - 1)
+    };
+    next
+}
+
+fn handle(e: { kind: atom, widget: int64, value: int64, x: int64, y: int64, key: int64, modifiers: int64, text: string }, me: actor_ref, s: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string }) -> { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } {
+    case e.kind of {
+        :changed -> case e.widget == editor_ui@area_id() of {
+            true -> edited(me, s, e.text);
+            false -> s
+        };
+        :clicked -> clicked(e.widget, me, s);
+        :answered -> answered(e.value, me, s);
+        :chosen -> chosen(e, me, s);
+        :closed -> closed(me, s);
+        :quit -> ask(me, s, :to_exit);
+        :timer -> test_failed(s, "the self-test took more than a minute");
+        _: atom -> s
+    }
+}
+
+// The user typed: keep the text, and say so in the title (the first time) and the status line.
+fn edited(me: actor_ref, s: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string }, text: string) -> { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } {
+    next: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } <- with_text(s, text);
+    _: boolean <- case s.modified of {
+        true -> tell(me, editor_ui@status("", true, text));
+        false -> refresh(me, next, "")
+    };
+    next
+}
+
+fn clicked(widget: int64, me: actor_ref, s: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string }) -> { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } {
+    case widget == editor_ui@new_item() of {
+        true -> ask(me, s, :to_new);
+        false -> case widget == editor_ui@open_item() of {
+            true -> ask(me, s, :to_open);
+            false -> case widget == editor_ui@save_item() of {
+                true -> save(me, s, :to_none);
+                false -> case widget == editor_ui@save_as_item() of {
+                    true -> save_as(me, s, :to_none);
+                    false -> s
+                }
+            }
+        }
+    }
+}
+
+// The red button, or Window > Close. The window is gone already; its text is not.
+fn closed(me: actor_ref, s: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string }) -> { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } {
+    gone: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } <- with_shown(s, false);
+    case s.busy == :idle of {
+        true -> ask(me, gone, :to_exit);
+        false -> with_after(gone, s.busy, :to_exit)
+    }
+}
+
+// New, Open, closing and Quit come here: with unsaved changes, ask first.
+fn ask(me: actor_ref, s: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string }, action: atom) -> { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } {
+    case s.busy == :idle of {
+        false -> {
+            _: boolean <- show(me, gui@beep());
+            s
+        };
+        true -> case s.modified of {
+            false -> perform(me, s, action);
+            true -> {
+                _: boolean <- show(me, editor_ui@ask_to_save(s.path, s.shown));
+                with_after(s, :asking, action)
+            }
+        }
+    }
+}
+
+// The alert's answer: 0 Save, 1 Don't Save, 2 Cancel.
+fn answered(button: int64, me: actor_ref, s: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string }) -> { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } {
+    free: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } <- with_busy(s, :idle);
+    case button of {
+        0 -> save(me, free, s.after);
+        1 -> perform(me, free, s.after);
+        _: int64 -> settle(me, free)
+    }
+}
+
+// What was asked for is not happening after all (Cancel, or a panel cancelled). If the user had
+// closed the window, it comes back, with the text.
+fn settle(me: actor_ref, s: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string }) -> { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } {
+    free: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } <- with_after(s, :idle, :to_none);
+    case s.shown of {
+        true -> free;
+        false -> {
+            _: boolean <- show(me, editor_ui@window(editor_ui@title(s.path, s.modified), s.text, editor_ui@status("", s.modified, s.text)));
+            with_shown(free, true)
+        }
+    }
+}
+
+// Does it, now that nothing unsaved stands in the way.
+fn perform(me: actor_ref, s: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string }, action: atom) -> { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } {
+    free: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } <- with_after(s, :idle, :to_none);
+    case action of {
+        :to_new -> blank(me, free);
+        :to_open -> {
+            _: boolean <- show(me, gui@open_panel(editor_ui@open_panel_id(), "Open", "", false, false));
+            with_busy(free, :choosing)
+        };
+        :to_exit -> test_ended(free);
+        _: atom -> free
+    }
+}
+
+fn blank(me: actor_ref, s: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string }) -> { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } {
+    next: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } <- document(s, "", "");
+    _: boolean <- show(me, gui@set_text(editor_ui@area_id(), ""));
+    _: boolean <- refresh(me, next, "");
+    case s.test == 2 or s.test == 8 of {
+        true -> test_cleared(me, next);
+        false -> next
+    }
+}
+
+// A panel's answer: value is how many files were chosen, 0 when it was cancelled.
+fn chosen(e: { kind: atom, widget: int64, value: int64, x: int64, y: int64, key: int64, modifiers: int64, text: string }, me: actor_ref, s: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string }) -> { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } {
+    case e.value > 0 of {
+        false -> settle(me, s);
+        true -> case e.widget == editor_ui@open_panel_id() of {
+            true -> open_file(me, with_busy(s, :idle), first_line(e.text), :to_none);
+            false -> start_write(me, with_busy(s, :idle), e.text, s.after)
+        }
+    }
+}
+
+fn first_of(xs: List[string, mem(normal)]) -> string {
+    case xs of {
+        []: List[string, mem(normal)] -> "";
+        [h: string, _t: List[string, mem(normal)]] -> h
+    }
+}
+
+fn first_line(text: string) -> string {
+    first_of(gui@split_lines(text))
+}
+
+// ---- saving ---------------------------------------------------------------------------------
+
+fn save(me: actor_ref, s: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string }, after: atom) -> { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } {
+    case s.busy == :idle of {
+        false -> {
+            _: boolean <- show(me, gui@beep());
+            s
+        };
+        true -> case s.path == "" of {
+            true -> save_as(me, s, after);
+            false -> start_write(me, s, s.path, after)
+        }
+    }
+}
+
+fn save_as(me: actor_ref, s: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string }, after: atom) -> { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } {
+    case s.busy == :idle of {
+        false -> {
+            _: boolean <- show(me, gui@beep());
+            s
+        };
+        true -> {
+            name: string <- case s.path == "" of { true -> "Untitled.txt"; false -> editor_ui@base_name(s.path) };
+            _: boolean <- show(me, gui@save_panel(editor_ui@save_panel_id(), "Save", name));
+            with_after(s, :choosing, after)
+        }
+    }
+}
+
+// Saving to path. The text comes from the text area itself while the window is open (gui@get),
+// else from the last :changed event.
+fn start_write(me: actor_ref, s: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string }, path: string, after: atom) -> { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } {
+    next: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } <- working(s, :writing, path, after);
+    case s.shown of {
+        true -> {
+            _: boolean <- gui@get(me, 4, editor_ui@area_id());
+            next
+        };
+        false -> write_text(me, next, s.text)
+    }
+}
+
+// Opens the file for writing (made if need be, emptied if not) with the process worker: the io
+// worker only opens files to read them.
+fn write_text(me: actor_ref, s: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string }, text: string) -> { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } {
+    _: boolean <- process@request(:open, me, 1, write_args(s.target));
+    with_file(s, 0 - 1, text)
+}
+
+fn on_opened_for_writing(r: { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string }, me: actor_ref, s: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string }) -> { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } {
+    case r.ok of {
+        false -> write_failed(me, s, r.error_text);
+        true -> {
+            _: boolean <- case s.got == "" of {
+                true -> io@request(:close, me, 5, r.value, 0, "");
+                false -> io@request(:write, me, 4, r.value, 0, s.got)
+            };
+            with_file(s, r.value, s.got)
+        }
+    }
+}
+
+fn written(r: { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string }, me: actor_ref, s: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string }) -> { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } {
+    case r.ok of {
+        true -> {
+            _: boolean <- io@request(:close, me, 5, s.fd, 0, "");
+            s
+        };
+        false -> {
+            _: boolean <- io@request(:close, me, 9, s.fd, 0, "");
+            write_failed(me, s, r.error_text)
+        }
+    }
+}
+
+// The file is closed, so its bytes are with the system: the document is saved.
+fn saved(r: { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string }, me: actor_ref, s: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string }) -> { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } {
+    case r.ok of {
+        false -> write_failed(me, s, r.error_text);
+        true -> {
+            next: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } <- document(s, s.target, s.got);
+            _: boolean <- refresh(me, next, concat("Saved ", editor_ui@base_name(s.target)));
+            _: atom <- case s.test > 0 of {
+                true -> say(concat(concat(concat(concat("self-test: saved ", s.target), " ("), gui@decimal(length_bytes(s.got))), " bytes) through the editor's own save"));
+                false -> :ok
+            };
+            done: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } <- perform(me, next, s.after);
+            case s.test == 1 of {
+                true -> test_saved(me, done);
+                false -> done
+            }
+        }
+    }
+}
+
+fn write_failed(me: actor_ref, s: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string }, why: string) -> { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } {
+    message: string <- concat(concat(concat("Could not save ", editor_ui@base_name(s.target)), ": "), why);
+    _: boolean <- tell(me, message);
+    case s.test > 0 of {
+        true -> test_failed(s, message);
+        false -> settle(me, with_file(s, 0 - 1, ""))
+    }
+}
+
+// ---- opening --------------------------------------------------------------------------------
+
+// Reads the whole file: :open reads up to 1 MiB ahead, then :read until the end, then :close.
+fn open_file(me: actor_ref, s: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string }, path: string, after: atom) -> { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } {
+    _: boolean <- io@request(:open, me, 1, 0, 1048576, path);
+    working(s, :reading, path, after)
+}
+
+fn on_io(r: { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string }, me: actor_ref, s: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string }) -> { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } {
+    case r.id of {
+        1 -> opened(r, me, s);
+        2 -> read_more(r, me, s);
+        3 -> {
+            _: boolean <- gui@apply(me, 7, gui@set_text(editor_ui@area_id(), s.got));
+            s
+        };
+        4 -> written(r, me, s);
+        5 -> saved(r, me, s);
+        _: int64 -> s
+    }
+}
+
+fn opened(r: { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string }, me: actor_ref, s: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string }) -> { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } {
+    case r.ok of {
+        false -> case r.error_name == "ENOENT" and s.after == :to_start of {
+            true -> new_file(me, s);
+            false -> read_failed(me, s, r.error_text)
+        };
+        true -> opened_ok(io@description(r.body), io@ahead(r.body), r.value, me, s)
+    }
+}
+
+fn opened_ok(d: { kind: atom, dev: int64, inode: int64, size: int64, position: int64, append: boolean, terminal: boolean }, ahead: string, fd: int64, me: actor_ref, s: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string }) -> { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } {
+    next: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } <- with_file(s, fd, ahead);
+    case d.kind == :file of {
+        false -> give_up_reading(me, next, "it is not a plain file");
+        true -> case d.size > largest_file() of {
+            true -> give_up_reading(me, next, "it is larger than 16 MB");
+            false -> case length_bytes(ahead) >= d.size of {
+                true -> {
+                    _: boolean <- io@request(:close, me, 3, fd, 0, "");
+                    next
+                };
+                false -> {
+                    _: boolean <- io@request(:read, me, 2, fd, 1048576, "");
+                    next
+                }
+            }
+        }
+    }
+}
+
+fn read_more(r: { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string }, me: actor_ref, s: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string }) -> { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } {
+    case r.ok of {
+        false -> give_up_reading(me, s, r.error_text);
+        true -> case r.value == 0 of {
+            true -> {
+                _: boolean <- io@request(:close, me, 3, s.fd, 0, "");
+                s
+            };
+            false -> {
+                got: string <- concat(s.got, io@text(r.body));
+                case length_bytes(got) > largest_file() of {
+                    true -> give_up_reading(me, s, "it is larger than 16 MB");
+                    false -> {
+                        _: boolean <- io@request(:read, me, 2, s.fd, 1048576, "");
+                        with_file(s, s.fd, got)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn give_up_reading(me: actor_ref, s: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string }, why: string) -> { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } {
+    _: boolean <- io@request(:close, me, 9, s.fd, 0, "");
+    read_failed(me, s, why)
+}
+
+fn read_failed(me: actor_ref, s: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string }, why: string) -> { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } {
+    message: string <- concat(concat(concat("Could not open ", editor_ui@base_name(s.target)), ": "), why);
+    _: boolean <- tell(me, message);
+    case s.test > 0 of {
+        true -> test_failed(s, message);
+        false -> with_after(with_file(s, 0 - 1, ""), :idle, :to_none)
+    }
+}
+
+// The file named on the command line does not exist yet: it is made by the first save.
+fn new_file(me: actor_ref, s: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string }) -> { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } {
+    next: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } <- with_after(document(s, s.target, ""), :idle, :to_none);
+    _: boolean <- refresh(me, next, "New file");
+    next
+}
+
+// The text area has the file's text, or refused it (AppKit takes no NUL byte).
+fn loaded(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }, me: actor_ref, s: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string }) -> { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } {
+    case r.ok of {
+        false -> read_failed(me, s, "it holds bytes a text view cannot show");
+        true -> {
+            next: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } <- with_after(document(s, s.target, s.got), :idle, :to_none);
+            _: boolean <- refresh(me, next, concat("Opened ", editor_ui@base_name(s.target)));
+            case s.test == 3 of {
+                true -> test_reopened(me, next);
+                false -> next
+            }
+        }
+    }
+}
+
+// ---- the self-test --------------------------------------------------------------------------
+//
+// --self-test [file] runs the editor without a person, through the menus and dialogs a person
+// would use. It clicks File menu items with gui@click; when the Save or Open panel comes up it
+// dismisses it with gui@choose, and when the "save changes?" alert comes up it presses a button
+// with gui@answer, so the real :chosen and :answered events come back. Typing and closing the
+// window need a person, so for those it sets the text (or closes the window) and hands the
+// handler the :changed (or :closed) event they would send. The steps (s.test):
+//
+//    1  text in, File > Save As..., the Save panel chooses file; saved
+//    2  File > New: the text area is empty
+//    3  File > Open..., the Open panel chooses file; read back
+//    4  the text area holds the text saved, 5 the window's title, 6 the status line
+//    7  an edit, File > New, Cancel in the alert: the edit stays
+//    8  File > New, Don't Save in the alert: the text area is empty
+//    9  an edit, the window closed, Cancel in the alert: the window is back, with the edit
+//   10  a snapshot of the window; it closed again, Don't Save: the program exits with 2
+
+fn sample() -> string {
+    "Hello from Silica.\nThis line has accents: café, naïve, über.\nThe end."
+}
+
+fn an_edit() -> string {
+    "An edit that is not saved."
+}
+
+fn test_failed(s: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string }, why: string) -> { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } {
+    _: atom <- say(concat("self-test: FAILED: ", why));
+    exiting(s, 1)
+}
+
+fn test_event(kind: atom, widget: int64, text: string) -> { kind: atom, widget: int64, value: int64, x: int64, y: int64, key: int64, modifiers: int64, text: string } {
+    { kind: kind, widget: widget, value: 0, x: 0, y: 0, key: 0, modifiers: 0, text: text }
+}
+
+// Handles an event the self-test makes up, as on_event would (but without asking for another).
+fn test_feed(e: { kind: atom, widget: int64, value: int64, x: int64, y: int64, key: int64, modifiers: int64, text: string }, me: actor_ref, s: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string }) -> { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } {
+    next: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } <- handle(e, me, s);
+    _: boolean <- test_after(e, me, s, next);
+    next
+}
+
+// Types text: sets it, and hands over the :changed event a keystroke would send.
+fn test_type(text: string, me: actor_ref, s: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string }) -> { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } {
+    _: boolean <- show(me, gui@set_text(editor_ui@area_id(), text));
+    test_feed(test_event(:changed, editor_ui@area_id(), text), me, s)
+}
+
+// Closes the window: it goes, and then :closed comes, as when the red button is clicked.
+fn test_close(me: actor_ref, s: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string }) -> { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } {
+    _: boolean <- show(me, gui@close(editor_ui@window_id()));
+    test_feed(test_event(:closed, editor_ui@window_id(), ""), me, s)
+}
+
+fn test_click(item: int64, me: actor_ref, s: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string }) -> { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } {
+    _: boolean <- show(me, gui@click(item));
+    s
+}
+
+// After each event: a panel or the alert that just came up is answered, and Cancel's outcome is
+// checked.
+fn test_after(e: { kind: atom, widget: int64, value: int64, x: int64, y: int64, key: int64, modifiers: int64, text: string }, me: actor_ref, before: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string }, next: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string }) -> boolean {
+    case (next.busy == :choosing) and (before.busy != :choosing) of {
+        true -> test_choose(me, next);
+        false -> case (next.busy == :asking) and (before.busy != :asking) of {
+            true -> test_answer(me, next);
+            false -> case (e.kind == :answered) and (next.test == 7 or next.test == 9) of {
+                true -> gui@get(me, 5, editor_ui@area_id());
+                false -> true
+            }
+        }
+    }
+}
+
+fn test_choose(me: actor_ref, s: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string }) -> boolean {
+    saving: boolean <- s.test == 1;
+    panel: int64 <- case saving of { true -> editor_ui@save_panel_id(); false -> editor_ui@open_panel_id() };
+    name: string <- case saving of { true -> "Save"; false -> "Open" };
+    _: atom <- say(gui@join4("self-test: the ", name, " panel is up; gui@choose chooses ", s.test_file));
+    show(me, gui@choose(panel, s.test_file))
+}
+
+// 0 Save, 1 Don't Save, 2 Cancel.
+fn test_button(step: int64) -> int64 {
+    case step == 8 or step == 10 of {
+        true -> 1;
+        false -> 2
+    }
+}
+
+fn button_name(button: int64) -> string {
+    case button of {
+        0 -> "Save";
+        1 -> "Don't Save";
+        _: int64 -> "Cancel"
+    }
+}
+
+fn test_answer(me: actor_ref, s: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string }) -> boolean {
+    button: int64 <- test_button(s.test);
+    _: atom <- say(concat("self-test: the alert asks to save the changes; gui@answer presses ", button_name(button)));
+    show(me, gui@answer(editor_ui@alert_id(), button))
+}
+
+// Step 1: text in, then File > Save As.... The timer fails the test if it hangs.
+fn test_begin(me: actor_ref, s: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string }) -> { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } {
+    _: boolean <- show(me, gui@timer(editor_ui@timer_id(), 60000, false));
+    _: atom <- say(concat("self-test: put text in the text area: ", editor_ui@counts(sample())));
+    test_click(editor_ui@save_as_item(), me, test_type(sample(), me, s))
+}
+
+// Step 2: saved; File > New.
+fn test_saved(me: actor_ref, s: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string }) -> { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } {
+    test_click(editor_ui@new_item(), me, with_test(s, 2))
+}
+
+// Steps 2 and 8, once New has run: the text area must be empty.
+fn test_cleared(me: actor_ref, s: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string }) -> { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } {
+    _: boolean <- gui@get(me, 5, editor_ui@area_id());
+    s
+}
+
+// Step 4: the file is open again; ask the text area for its text.
+fn test_reopened(me: actor_ref, s: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string }) -> { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } {
+    _: boolean <- gui@get(me, 5, editor_ui@area_id());
+    with_test(s, 4)
+}
+
+fn test_check(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }, me: actor_ref, s: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string }) -> { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } {
+    case r.ok of {
+        false -> test_failed(s, r.error_text);
+        true -> test_step(gui@state_of(r.info).text, me, s)
+    }
+}
+
+fn test_step(got: string, me: actor_ref, s: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string }) -> { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } {
+    case s.test of {
+        2 -> expect(got == "", "File > New (clicked with gui@click) emptied the text area", "File > New left text in the text area", me, with_test(s, 3));
+        4 -> expect(got == sample(), "opened it again; gui@get says the text area holds the same text, byte for byte", "the text read back is not the text saved", me, with_test(s, 5));
+        5 -> expect(got == editor_ui@base_name(s.test_file), concat("the window's title is ", got), concat("the window's title is ", got), me, with_test(s, 6));
+        6 -> expect(got == editor_ui@status(concat("Opened ", editor_ui@base_name(s.test_file)), false, sample()), concat("the status line reads: ", got), concat("the status line reads: ", got), me, with_test(s, 7));
+        7 -> expect(got == an_edit(), "an edit, File > New, Cancel: the edit is still in the text area", concat("after Cancel the text area holds: ", got), me, with_test(s, 8));
+        8 -> expect(got == "", "File > New, Don't Save: the text area is empty", "Don't Save left text in the text area", me, with_test(s, 9));
+        9 -> expect(got == an_edit(), "an edit, the window closed, Cancel: the window is back, with the edit in it", concat("after closing and Cancel the text area holds: ", got), me, with_test(s, 10));
+        _: int64 -> s
+    }
+}
+
+fn expect(ok: boolean, good: string, bad: string, me: actor_ref, s: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string }) -> { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } {
+    case ok of {
+        false -> test_failed(s, bad);
+        true -> {
+            _: atom <- say(concat("self-test: ", good));
+            test_next(me, s)
+        }
+    }
+}
+
+// What each step asks for once the one before has passed.
+fn test_next(me: actor_ref, s: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string }) -> { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } {
+    case s.test of {
+        3 -> test_click(editor_ui@open_item(), me, s);
+        5 -> {
+            _: boolean <- gui@get(me, 5, editor_ui@window_id());
+            s
+        };
+        6 -> {
+            _: boolean <- gui@get(me, 5, editor_ui@status_id());
+            s
+        };
+        7 -> test_click(editor_ui@new_item(), me, test_type(an_edit(), me, s));
+        8 -> test_click(editor_ui@new_item(), me, s);
+        9 -> test_close(me, test_type(an_edit(), me, s));
+        _: int64 -> {
+            _: boolean <- gui@apply(me, 8, gui@snapshot(editor_ui@window_id(), concat(s.test_file, ".png")));
+            s
+        }
+    }
+}
+
+// Step 10: the snapshot is taken; close the window again (the alert answers Don't Save).
+fn test_snapshot(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }, me: actor_ref, s: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string }) -> { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } {
+    _: atom <- case r.ok of {
+        true -> say(concat(concat("self-test: snapshot of the window in ", s.test_file), ".png"));
+        false -> say(concat("self-test: no snapshot: ", r.error_text))
+    };
+    test_close(me, s)
+}
+
+// The editor ends (closed, quit, or the alert answered Don't Save), with :ok.
+fn test_ended(s: { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string }) -> { path: string, text: string, modified: boolean, shown: boolean, busy: atom, after: atom, target: string, fd: int64, got: string, test: int64, test_file: string } {
+    _: atom <- case s.test == 10 of {
+        true -> {
+            _: atom <- say("self-test: the window closed, Don't Save: the editor ends");
+            say("self-test: passed")
+        };
+        false -> :ok
+    };
+    exiting(s, 2)
+}
