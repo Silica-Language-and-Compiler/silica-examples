@@ -1,0 +1,501 @@
+// Draws a field of glass, metal and matte spheres on the GPU, by tracing rays.
+//
+//   $ silica run gpu/ray-tracer
+//
+// scene.silica says where the spheres are, kernels.silica has the GPU's code, and this module is
+// the actors that run it:
+//
+//   director ──cast──▶ tile_0 .. tile_3     (a job: eight more passes over the tile's strip)
+//   tile_k   ──run───▶ the GPU worker ──reply──▶ tile_k
+//   tile_k   ──cast──▶ director             (the job is done)
+//   studio (supervisor) ──report──▶ sink ──cast──▶ director   (a tile crashed and was restarted)
+//
+// The tiles are children of the supervisor `Studio`. tile_2 crashes on purpose, once, when its
+// second job comes: the supervisor starts it again, the sink tells the director, and the director
+// sends the job again. The picture is the same as without the crash. See README.md.
+module dangerous_ray_tracer;
+
+use Supervisor;
+use gpu;
+use dangerous_gpu;
+use kernels;
+use scene;
+
+impl Studio for Supervisor;
+
+// ---- what can be changed --------------------------------------------------------------------
+
+// Passes in one job. kernels@passes() must be a multiple of it.
+fn passes_per_job() -> int64 {
+    8
+}
+
+// Whether tile_2 crashes once, to show the supervisor at work.
+fn crash_once() -> boolean {
+    true
+}
+
+fn crash_strip() -> int64 {
+    2
+}
+
+// ---- small things ---------------------------------------------------------------------------
+
+fn say(s: string) -> atom {
+    sequence proc[device_io]
+        o: atom <- println(s)
+    produces
+        pure o
+    end
+}
+
+fn finish(code: int64) -> boolean {
+    sequence proc[concurrency]
+        r: boolean <- cast_exit(code)
+    produces
+        pure r
+    end
+}
+
+fn give_up(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }) -> boolean {
+    _: atom <- say(concat(concat(atom_name(r.op), " failed: "), r.error_text));
+    finish(1)
+}
+
+fn pixels() -> int64 {
+    kernels@width() * kernels@height()
+}
+
+// Element i of a list, or 0.
+fn nth(xs: List[int64, mem(normal)], i: int64) -> int64 {
+    case xs of {
+        []: List[int64, mem(normal)] -> 0;
+        [h: int64, t: List[int64, mem(normal)]] -> case i == 0 of {
+            true -> h;
+            false -> nth(t, i - 1)
+        }
+    }
+}
+
+// The list with element i set to x.
+fn set_nth(xs: List[int64, mem(normal)], i: int64, x: int64) -> List[int64, mem(normal)] {
+    case xs of {
+        []: List[int64, mem(normal)] -> xs;
+        [h: int64, t: List[int64, mem(normal)]] -> put_first(case i == 0 of {
+            true -> x;
+            false -> h
+        }, case i == 0 of {
+            true -> t;
+            false -> set_nth(t, i - 1, x)
+        })
+    }
+}
+
+fn put_first(h: int64, t: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
+    sequence proc[mem(normal)]
+        all: List[int64, mem(normal)] <- prepend[int64, mem(normal)](h, t)
+    produces
+        pure all
+    end
+}
+
+fn smallest(xs: List[int64, mem(normal)], best: int64) -> int64 {
+    case xs of {
+        []: List[int64, mem(normal)] -> best;
+        [h: int64, t: List[int64, mem(normal)]] -> smallest(t, case h < best of {
+            true -> h;
+            false -> best
+        })
+    }
+}
+
+// n copies of x.
+fn copies(n: int64, x: int64) -> List[int64, mem(normal)] {
+    case n == 0 of {
+        true -> no_numbers();
+        false -> put_first(x, copies(n - 1, x))
+    }
+}
+
+fn no_numbers() -> List[int64, mem(normal)] {
+    sequence proc[mem(normal)]
+        none: List[int64, mem(normal)] <- empty[int64, mem(normal)]()
+    produces
+        pure none
+    end
+}
+
+fn tile_name(strip: int64) -> atom {
+    case strip of {
+        0 -> :tile_0;
+        1 -> :tile_1;
+        2 -> :tile_2;
+        _: int64 -> :tile_3
+    }
+}
+
+fn strip_of(name: atom) -> int64 {
+    case name of {
+        :tile_0 -> 0;
+        :tile_1 -> 1;
+        :tile_2 -> 2;
+        :tile_3 -> 3;
+        _: atom -> 0 - 1
+    }
+}
+
+// ---- the tiles ------------------------------------------------------------------------------
+//
+// A tile draws one strip of the picture: kernels@strip_rows() rows. A job is the handles it needs,
+// the passes to make, and how many times this job has been sent. A tile keeps no handles of its
+// own, so a new one can take over at once.
+
+fn trace_pass(strip: int64, tracer: int64, spheres: int64, accum: int64, count: int64, at: int64) -> string {
+    first: string <- concat(concat(gpu@bind_buffer(0, spheres, 0), gpu@bind_buffer(1, accum, 0)), concat(gpu@bind_bytes(2, scene@camera()), gpu@bind_i32(3, count)));
+    sizes: string <- concat(concat(gpu@bind_i32(4, kernels@width()), gpu@bind_i32(5, kernels@height())), gpu@bind_i32(6, strip * kernels@strip_rows()));
+    ending: string <- concat(gpu@bind_i32(7, at), gpu@bind_i32(8, kernels@samples_per_pass()));
+    gpu@dispatch_2d(tracer, kernels@width(), kernels@strip_rows(), concat(first, concat(sizes, ending)))
+}
+
+// The passes from pass to last, as one run.
+fn trace_passes(strip: int64, tracer: int64, spheres: int64, accum: int64, count: int64, at: int64, last: int64) -> string {
+    case at > last of {
+        true -> "";
+        false -> concat(trace_pass(strip, tracer, spheres, accum, count, at), trace_passes(strip, tracer, spheres, accum, count, at + 1, last))
+    }
+}
+
+// The deliberate bug: tile_2 cannot take the first try of its second job. The division by zero
+// ends the actor; nothing has been sent to the GPU yet.
+fn check_job(strip: int64, first: int64, attempt: int64) -> int64 {
+    bad: boolean <- crash_once() and (strip == crash_strip() and (first == passes_per_job() and attempt == 1));
+    case bad of {
+        true -> 1 / (strip - strip);
+        false -> 0
+    }
+}
+
+fn start_job(strip: int64, me: actor_ref, job: { tracer: int64, spheres: int64, accum: int64, count: int64, first: int64, last: int64, attempt: int64 }) -> boolean {
+    _: int64 <- check_job(strip, job.first, job.attempt);
+    gpu@run(me, job.last, trace_passes(strip, job.tracer, job.spheres, job.accum, job.count, job.first, job.last))
+}
+
+fn tell_director(msg: (:chunk_done, int64, int64, int64) | (:restarted, int64)) -> boolean {
+    sequence proc[concurrency]
+        sent: boolean <- cast_registered(:director, msg impl ActorMessage {})
+    produces
+        pure sent
+    end
+}
+
+// The reply's id is the job's last pass.
+fn job_done(strip: int64, r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }) -> boolean {
+    case r.ok of {
+        true -> tell_director((:chunk_done, strip, r.id, r.value));
+        false -> give_up(r)
+    }
+}
+
+fn tile(msg: (:gpu_reply, string) | (:job, int64, int64, int64, int64, int64, int64, int64), strip: int64) -> (:no_reply, int64) {
+    case msg of {
+        (:gpu_reply, raw: string) -> {
+            sequence proc[transport]
+                rc: (:ok, string) | (:rejected, atom) <- recreate(raw, { max_bytes: 65536 });
+                _: boolean <- case rc of {
+                    (:ok, text: string) -> job_done(strip, gpu@decode(text));
+                    (:rejected, _why: atom) -> finish(1)
+                }
+            produces
+                pure (:no_reply, strip)
+            end
+        };
+        (:job, tracer: int64, spheres: int64, accum: int64, count: int64, first: int64, last: int64, attempt: int64) -> {
+            sequence proc[concurrency]
+                me: actor_ref <- self();
+                _: boolean <- start_job(strip, me, { tracer: tracer, spheres: spheres, accum: accum, count: count, first: first, last: last, attempt: attempt })
+            produces
+                pure (:no_reply, strip)
+            end
+        }
+    }
+}
+
+// ---- the supervisor -------------------------------------------------------------------------
+//
+// One for one: a tile that crashes is started again, by itself, under the same name. At most 3
+// restarts in 60 seconds; after that the supervisor gives up, and the sink ends the program.
+
+fn tile_spec(strip: int64) -> { id: atom, agent_type: :worker | :supervisor, initial_state: int64, behavior: fn(msg: (:gpu_reply, string) | (:job, int64, int64, int64, int64, int64, int64, int64), state: int64) -> (:no_reply, int64), restart: :permanent | :temporary | :transient, shutdown: int64, flavor: :plain | :dangerous, state_policy: state_policy } {
+    { id: tile_name(strip), agent_type: :worker, initial_state: strip, behavior: tile, restart: :permanent, shutdown: 0, flavor: :plain, state_policy: state_policy(:keep_state_area) }
+}
+
+fn init(initial_state: int64) -> (
+    { strategy: :one_for_one | :one_for_all | :rest_for_one, allowed_restart_count: int64, restarts_time_frame: int64 },
+    List[{ id: atom, agent_type: :worker | :supervisor, initial_state: int64, behavior: fn(msg: (:gpu_reply, string) | (:job, int64, int64, int64, int64, int64, int64, int64), state: int64) -> (:no_reply, int64), restart: :permanent | :temporary | :transient, shutdown: int64, flavor: :plain | :dangerous, state_policy: state_policy }, mem(normal)]
+) {
+    sequence proc[mem(normal)]
+        flags: { strategy: :one_for_one | :one_for_all | :rest_for_one, allowed_restart_count: int64, restarts_time_frame: int64 } <- { strategy: :one_for_one, allowed_restart_count: 3, restarts_time_frame: 60 };
+        children: List[{ id: atom, agent_type: :worker | :supervisor, initial_state: int64, behavior: fn(msg: (:gpu_reply, string) | (:job, int64, int64, int64, int64, int64, int64, int64), state: int64) -> (:no_reply, int64), restart: :permanent | :temporary | :transient, shutdown: int64, flavor: :plain | :dangerous, state_policy: state_policy }, mem(normal)] <- [
+            tile_spec(initial_state),
+            tile_spec(initial_state + 1),
+            tile_spec(initial_state + 2),
+            tile_spec(initial_state + 3)
+        ]
+    produces pure (flags, children) end
+}
+
+// The supervisor's report sink: one report for each tile that ended, sent after the restart.
+fn sink(r: { child: actor_ref, child_id: atom, failure_reason: :normal | :language_error | :memory_fault | (:explicit, atom) | :noproc | :unknown, restarted: boolean, new_child: actor_ref }, state: int64) -> (:no_reply, int64) {
+    _: boolean <- case r.restarted of {
+        true -> tell_director((:restarted, strip_of(r.child_id)));
+        false -> {
+            _: atom <- say(concat(atom_name(r.child_id), " ended and was not started again"));
+            finish(1)
+        }
+    };
+    (:no_reply, state + 1)
+}
+
+// ---- the director ---------------------------------------------------------------------------
+//
+// Makes everything the tiles need, gives each its jobs one after the other, and puts the picture
+// together at the end. Its handles, in order: trace, finish, spheres, accum, image, light, total.
+
+fn trace_h(s: { handles: List[int64, mem(normal)], done: List[int64, mem(normal)], tries: List[int64, mem(normal)], shown: int64, gpu_time: int64 }) -> int64 { nth(s.handles, 0) }
+fn finish_h(s: { handles: List[int64, mem(normal)], done: List[int64, mem(normal)], tries: List[int64, mem(normal)], shown: int64, gpu_time: int64 }) -> int64 { nth(s.handles, 1) }
+fn spheres_h(s: { handles: List[int64, mem(normal)], done: List[int64, mem(normal)], tries: List[int64, mem(normal)], shown: int64, gpu_time: int64 }) -> int64 { nth(s.handles, 2) }
+fn accum_h(s: { handles: List[int64, mem(normal)], done: List[int64, mem(normal)], tries: List[int64, mem(normal)], shown: int64, gpu_time: int64 }) -> int64 { nth(s.handles, 3) }
+fn image_h(s: { handles: List[int64, mem(normal)], done: List[int64, mem(normal)], tries: List[int64, mem(normal)], shown: int64, gpu_time: int64 }) -> int64 { nth(s.handles, 4) }
+fn light_h(s: { handles: List[int64, mem(normal)], done: List[int64, mem(normal)], tries: List[int64, mem(normal)], shown: int64, gpu_time: int64 }) -> int64 { nth(s.handles, 5) }
+fn total_h(s: { handles: List[int64, mem(normal)], done: List[int64, mem(normal)], tries: List[int64, mem(normal)], shown: int64, gpu_time: int64 }) -> int64 { nth(s.handles, 6) }
+
+// The next job of a strip: the passes after the ones it has done.
+fn send_job(strip: int64, s: { handles: List[int64, mem(normal)], done: List[int64, mem(normal)], tries: List[int64, mem(normal)], shown: int64, gpu_time: int64 }) -> boolean {
+    first: int64 <- nth(s.done, strip);
+    job: (:gpu_reply, string) | (:job, int64, int64, int64, int64, int64, int64, int64) <- (:job, trace_h(s), spheres_h(s), accum_h(s), scene@sphere_count(), first, first + passes_per_job() - 1, nth(s.tries, strip));
+    sequence proc[concurrency]
+        sent: boolean <- cast_registered(tile_name(strip), job impl ActorMessage {})
+    produces
+        pure sent
+    end
+}
+
+fn send_jobs(strip: int64, s: { handles: List[int64, mem(normal)], done: List[int64, mem(normal)], tries: List[int64, mem(normal)], shown: int64, gpu_time: int64 }) -> boolean {
+    case strip == kernels@strips() of {
+        true -> true;
+        false -> {
+            _: boolean <- send_job(strip, s);
+            send_jobs(strip + 1, s)
+        }
+    }
+}
+
+fn tell_start(s: { handles: List[int64, mem(normal)], done: List[int64, mem(normal)], tries: List[int64, mem(normal)], shown: int64, gpu_time: int64 }) -> atom {
+    size: string <- concat(concat(gpu@decimal(kernels@width()), " x "), gpu@decimal(kernels@height()));
+    _1: atom <- say(concat("spheres:   ", gpu@decimal(scene@sphere_count())));
+    _2: atom <- say(concat(concat("picture:   ", size), concat(", ", concat(gpu@decimal(kernels@passes() * kernels@samples_per_pass()), " rays a pixel"))));
+    say(concat(concat("tiles:     ", gpu@decimal(kernels@strips())), " actors under a supervisor, one strip each"))
+}
+
+fn begin(s: { handles: List[int64, mem(normal)], done: List[int64, mem(normal)], tries: List[int64, mem(normal)], shown: int64, gpu_time: int64 }) -> boolean {
+    _: atom <- tell_start(s);
+    send_jobs(0, s)
+}
+
+// Turns the sums into colours, and adds up the light of every pixel.
+fn finishing(s: { handles: List[int64, mem(normal)], done: List[int64, mem(normal)], tries: List[int64, mem(normal)], shown: int64, gpu_time: int64 }) -> string {
+    binds: string <- concat(concat(gpu@bind_buffer(0, accum_h(s), 0), gpu@bind_buffer(1, image_h(s), 0)), concat(gpu@bind_buffer(2, light_h(s), 0), gpu@bind_i32(3, kernels@width())));
+    more: string <- concat(gpu@bind_i32(4, kernels@height()), gpu@bind_i32(5, kernels@header_bytes()));
+    concat(gpu@dispatch_2d(finish_h(s), kernels@width(), kernels@height(), concat(binds, more)), gpu@reduce(:sum, pixels(), light_h(s), total_h(s)))
+}
+
+fn save(me: actor_ref, id: int64, s: { handles: List[int64, mem(normal)], done: List[int64, mem(normal)], tries: List[int64, mem(normal)], shown: int64, gpu_time: int64 }, path: string) -> boolean {
+    gpu@save_file(me, id, image_h(s), 0, kernels@header_bytes() + pixels() * 3, path)
+}
+
+fn tell_end(s: { handles: List[int64, mem(normal)], done: List[int64, mem(normal)], tries: List[int64, mem(normal)], shown: int64, gpu_time: int64 }, path: string) -> boolean {
+    _1: atom <- say(concat("saved:     ", path));
+    _2: atom <- say(concat(concat("GPU time:  ", gpu@decimal(s.gpu_time / 1000000)), " ms"));
+    finish(0)
+}
+
+fn say_light(data: string) -> atom {
+    sequence proc[device_io]
+        _: atom <- print("light:     ");
+        _: atom <- print_float32(gpu@f32_at(data, 0) / 518400.0);
+        o: atom <- println(" on average, from 0 to 1")
+    produces
+        pure o
+    end
+}
+
+// Each reply asks for what comes next. The worker answers in order.
+fn go_on(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }, me: actor_ref, s: { handles: List[int64, mem(normal)], done: List[int64, mem(normal)], tries: List[int64, mem(normal)], shown: int64, gpu_time: int64 }) -> boolean {
+    case r.id of {
+        0 -> {
+            _: atom <- say(concat("device:    ", gpu@device_of(r.info).name));
+            true
+        };
+        1 -> {
+            _1: boolean <- gpu@kernel(me, 2, r.value, "trace");
+            _2: boolean <- gpu@kernel(me, 2, r.value, "finish");
+            gpu@free(me, 3, r.value)
+        };
+        2 -> true;
+        3 -> {
+            _1: boolean <- gpu@buffer_of(me, 2, scene@spheres());
+            _2: boolean <- gpu@new_buffer(me, 2, pixels() * 16);
+            _3: boolean <- gpu@new_buffer(me, 2, kernels@header_bytes() + pixels() * 3);
+            _4: boolean <- gpu@new_buffer(me, 2, pixels() * 4);
+            _5: boolean <- gpu@new_buffer(me, 2, 4);
+            gpu@device_info(me, 4)
+        };
+        4 -> gpu@write(me, 5, image_h(s), 0, kernels@header());
+        5 -> gpu@run(me, 6, gpu@fill_f32(accum_h(s), 0, pixels() * 4, 0.0));
+        6 -> begin(s);
+        7 -> gpu@read(me, 8, total_h(s), 0, 4);
+        8 -> {
+            _: atom <- say_light(r.data);
+            save(me, 9, s, "gpu/ray-tracer/__ignore__picture.ppm")
+        };
+        9 -> tell_end(s, "gpu/ray-tracer/__ignore__picture.ppm");
+        10 -> tell_end(s, "__ignore__picture.ppm");
+        _: int64 -> true
+    }
+}
+
+fn with_handle(h: int64, s: { handles: List[int64, mem(normal)], done: List[int64, mem(normal)], tries: List[int64, mem(normal)], shown: int64, gpu_time: int64 }) -> { handles: List[int64, mem(normal)], done: List[int64, mem(normal)], tries: List[int64, mem(normal)], shown: int64, gpu_time: int64 } {
+    { handles: added(s.handles, h), done: s.done, tries: s.tries, shown: s.shown, gpu_time: s.gpu_time }
+}
+
+fn with_time(ns: int64, s: { handles: List[int64, mem(normal)], done: List[int64, mem(normal)], tries: List[int64, mem(normal)], shown: int64, gpu_time: int64 }) -> { handles: List[int64, mem(normal)], done: List[int64, mem(normal)], tries: List[int64, mem(normal)], shown: int64, gpu_time: int64 } {
+    { handles: s.handles, done: s.done, tries: s.tries, shown: s.shown, gpu_time: s.gpu_time + ns }
+}
+
+fn kept(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }, s: { handles: List[int64, mem(normal)], done: List[int64, mem(normal)], tries: List[int64, mem(normal)], shown: int64, gpu_time: int64 }) -> { handles: List[int64, mem(normal)], done: List[int64, mem(normal)], tries: List[int64, mem(normal)], shown: int64, gpu_time: int64 } {
+    case r.id of {
+        2 -> with_handle(r.value, s);
+        7 -> with_time(r.value, s);
+        _: int64 -> s
+    }
+}
+
+// The picture is looked for a place from the silica-examples root (request 9), and then in this
+// example's own folder (request 10). Any other failure ends the program.
+fn look_elsewhere(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }, me: actor_ref, s: { handles: List[int64, mem(normal)], done: List[int64, mem(normal)], tries: List[int64, mem(normal)], shown: int64, gpu_time: int64 }) -> boolean {
+    case r.id of {
+        9 -> save(me, 10, s, "__ignore__picture.ppm");
+        _: int64 -> give_up(r)
+    }
+}
+
+fn on_reply(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }, me: actor_ref, s: { handles: List[int64, mem(normal)], done: List[int64, mem(normal)], tries: List[int64, mem(normal)], shown: int64, gpu_time: int64 }) -> { handles: List[int64, mem(normal)], done: List[int64, mem(normal)], tries: List[int64, mem(normal)], shown: int64, gpu_time: int64 } {
+    s2: { handles: List[int64, mem(normal)], done: List[int64, mem(normal)], tries: List[int64, mem(normal)], shown: int64, gpu_time: int64 } <- kept(r, s);
+    _: boolean <- case r.ok of {
+        true -> go_on(r, me, s2);
+        false -> look_elsewhere(r, me, s2)
+    };
+    s2
+}
+
+// A strip has done its job. Each time every strip is further on, it says how far; when all are
+// done, the picture is finished.
+fn on_chunk(strip: int64, last: int64, ns: int64, me: actor_ref, s: { handles: List[int64, mem(normal)], done: List[int64, mem(normal)], tries: List[int64, mem(normal)], shown: int64, gpu_time: int64 }) -> { handles: List[int64, mem(normal)], done: List[int64, mem(normal)], tries: List[int64, mem(normal)], shown: int64, gpu_time: int64 } {
+    done: List[int64, mem(normal)] <- set_nth(s.done, strip, last + 1);
+    least: int64 <- smallest(done, kernels@passes());
+    s2: { handles: List[int64, mem(normal)], done: List[int64, mem(normal)], tries: List[int64, mem(normal)], shown: int64, gpu_time: int64 } <- { handles: s.handles, done: done, tries: set_nth(s.tries, strip, 1), shown: least, gpu_time: s.gpu_time + ns };
+    _1: atom <- case least > s.shown of {
+        true -> say(concat(concat("rays:      ", gpu@decimal(least * kernels@samples_per_pass())), concat(" of ", gpu@decimal(kernels@passes() * kernels@samples_per_pass()))));
+        false -> :ok
+    };
+    _2: boolean <- case last + 1 < kernels@passes() of {
+        true -> send_job(strip, s2);
+        false -> case least == kernels@passes() of {
+            true -> gpu@run(me, 7, finishing(s2));
+            false -> true
+        }
+    };
+    s2
+}
+
+// A tile was started again: it has lost its job, so the job is sent again.
+fn on_restart(strip: int64, s: { handles: List[int64, mem(normal)], done: List[int64, mem(normal)], tries: List[int64, mem(normal)], shown: int64, gpu_time: int64 }) -> { handles: List[int64, mem(normal)], done: List[int64, mem(normal)], tries: List[int64, mem(normal)], shown: int64, gpu_time: int64 } {
+    s2: { handles: List[int64, mem(normal)], done: List[int64, mem(normal)], tries: List[int64, mem(normal)], shown: int64, gpu_time: int64 } <- { handles: s.handles, done: s.done, tries: set_nth(s.tries, strip, nth(s.tries, strip) + 1), shown: s.shown, gpu_time: s.gpu_time };
+    _1: atom <- say(concat(concat("restart:   ", atom_name(tile_name(strip))), " crashed; the supervisor started it again, and its job is sent again"));
+    _2: boolean <- send_job(strip, s2);
+    s2
+}
+
+fn director(msg: (:gpu_reply, string) | (:chunk_done, int64, int64, int64) | (:restarted, int64), s: { handles: List[int64, mem(normal)], done: List[int64, mem(normal)], tries: List[int64, mem(normal)], shown: int64, gpu_time: int64 }) -> (:no_reply, { handles: List[int64, mem(normal)], done: List[int64, mem(normal)], tries: List[int64, mem(normal)], shown: int64, gpu_time: int64 }) {
+    case msg of {
+        (:gpu_reply, raw: string) -> {
+            sequence proc[transport, concurrency]
+                me: actor_ref <- self();
+                rc: (:ok, string) | (:rejected, atom) <- recreate(raw, { max_bytes: 65536 });
+                s2: { handles: List[int64, mem(normal)], done: List[int64, mem(normal)], tries: List[int64, mem(normal)], shown: int64, gpu_time: int64 } <- case rc of {
+                    (:ok, text: string) -> on_reply(gpu@decode(text), me, s);
+                    (:rejected, _why: atom) -> {
+                        _: boolean <- finish(1);
+                        s
+                    }
+                }
+            produces
+                pure (:no_reply, s2)
+            end
+        };
+        (:chunk_done, strip: int64, last: int64, ns: int64) -> {
+            sequence proc[concurrency]
+                me: actor_ref <- self();
+                s2: { handles: List[int64, mem(normal)], done: List[int64, mem(normal)], tries: List[int64, mem(normal)], shown: int64, gpu_time: int64 } <- on_chunk(strip, last, ns, me, s)
+            produces
+                pure (:no_reply, s2)
+            end
+        };
+        (:restarted, strip: int64) -> (:no_reply, on_restart(strip, s))
+    }
+}
+
+fn added(hs: List[int64, mem(normal)], h: int64) -> List[int64, mem(normal)] {
+    case hs of {
+        []: List[int64, mem(normal)] -> put_first(h, hs);
+        [x: int64, t: List[int64, mem(normal)]] -> put_first(x, added(t, h))
+    }
+}
+
+// ---- main -----------------------------------------------------------------------------------
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// The FailureReporter: every crash report goes to standard error. The supervisor decides what
+// happens next.
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[device_io]
+        _: atom <- println_stderr(report)
+    produces
+        pure (:no_reply, state + 1)
+    end
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        rep: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: atom <- register_failure_reporter(rep);
+        _w: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_gpu@worker, :dangerous_gpu_worker, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        s: { handles: List[int64, mem(normal)], done: List[int64, mem(normal)], tries: List[int64, mem(normal)], shown: int64, gpu_time: int64 } <- { handles: no_numbers(), done: copies(kernels@strips(), 0), tries: copies(kernels@strips(), 1), shown: 0, gpu_time: 0 };
+        me: actor_ref <- spawn_registered(s, director, :director, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        sk: actor_ref <- spawn(0, sink, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        sup: supervisor_ref <- spawn_registered_supervisor(Studio, 0, :studio, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        set: { tag: :child_started | :ok | :children | :count | :child_info | :error, child: actor_ref, status: atom, children: List[{ id: atom, agent_type: :worker | :supervisor, child: actor_ref, restart: :permanent | :temporary | :transient }, mem(normal)], count: int64, child_info: { id: atom, agent_type: :worker | :supervisor, child: actor_ref, restart: :permanent | :temporary | :transient }, error: atom } <- call_supervisor(sup, { op: :set_report_sink, sink: sk } impl SupervisorMessage {});
+        _: atom <- case set.status of {
+            :sink_set -> :ok;
+            _: atom -> println("the supervisor has no report sink")
+        };
+        _: boolean <- gpu@device_info(me, 0);
+        _: boolean <- gpu@compile(me, 1, kernels@source(), :safe);
+        code: int64 <- wait_for_exit()
+    produces
+        pure code
+    end
+}
