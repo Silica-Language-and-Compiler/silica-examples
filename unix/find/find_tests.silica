@@ -12,6 +12,7 @@ module find_tests;
 
 use find_text;
 use find_glob;
+use find_mode;
 
 export run/6;
 
@@ -80,11 +81,11 @@ fn trimmed(s: string) -> string {
 }
 
 fn permitted(cmp: int64, mode: int64, n: int64) -> boolean {
-    common: uint64 <- to_uint64(mode) band to_uint64(n);
+    common: uint64 <- find_mode@unsigned(mode) band find_mode@unsigned(n);
     case cmp of {
         0 -> mode == n;
-        1 -> n == 0 or to_int64(common) != 0;
-        _: int64 -> to_int64(common) == n
+        1 -> n == 0 or find_mode@signed(common) != 0;
+        _: int64 -> find_mode@signed(common) == n
     }
 }
 

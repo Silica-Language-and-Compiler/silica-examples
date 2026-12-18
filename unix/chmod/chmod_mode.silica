@@ -21,6 +21,28 @@ fn at(s: string, i: int64) -> int64 {
     end
 }
 
+// Silica converts no types, so a value changes type bit by bit: unsigned gives the uint64 with
+// the 64 bits of n, and signed gives the int64 with the 64 bits of u.
+fn unsigned(n: int64) -> uint64 {
+    case n < 0 of {
+        true -> bnot unsigned(0 - 1 - n);
+        false -> case n == 0 of {
+            true -> 0;
+            false -> (unsigned(n / 2) shl 1) bor (case n % 2 == 1 of { true -> 1; false -> 0 })
+        }
+    }
+}
+
+fn signed(u: uint64) -> int64 {
+    case (u shr 63) == 1 of {
+        true -> 0 - 1 - signed(bnot u);
+        false -> case u == 0 of {
+            true -> 0;
+            false -> signed(u shr 1) * 2 + (case (u band 1) == 1 of { true -> 1; false -> 0 })
+        }
+    }
+}
+
 // The byte at i, or -1 at the end.
 fn peek_at(s: string, i: int64) -> int64 {
     case i < length_bytes(s) of {
@@ -107,7 +129,7 @@ fn change(s: string, i: int64, who: uint64, env: { mask: uint64, dir: boolean },
                 (value: int64, next: int64) <- d;
                 after: int64 <- peek_at(s, next);
                 case value <= 4095 and who == 0 and (after == 44 or after < 0) of {
-                    true -> apply(r, at(s, i), to_uint64(value), 4095, 4095, env, next);
+                    true -> apply(r, at(s, i), unsigned(value), 4095, 4095, env, next);
                     false -> invalid()
                 }
             };
@@ -160,7 +182,7 @@ fn octal_mode(s: string, env: { mask: uint64, dir: boolean }, start: { next: int
     case value <= 4095 and next == length_bytes(s) of {
         false -> invalid();
         true -> {
-            v: uint64 <- to_uint64(value);
+            v: uint64 <- unsigned(value);
             // Five digits or more spell out the set-ID bits even when they are 0.
             named: uint64 <- case next < 5 of { true -> v bor 1023; false -> 4095 };
             apply(start, 61, v, named, 4095, env, next)
@@ -171,21 +193,21 @@ fn octal_mode(s: string, env: { mask: uint64, dir: boolean }, start: { next: int
 // The mode s makes of the mode old under the umask mask; dir says whether it is a folder's.
 // -1 when s is not a mode.
 fn adjust(s: string, old: int64, dir: boolean, mask: int64) -> int64 {
-    env: { mask: uint64, dir: boolean } <- { mask: to_uint64(mask), dir: dir };
-    start: { next: int64, mode: uint64 } <- { next: 0, mode: to_uint64(old) };
+    env: { mask: uint64, dir: boolean } <- { mask: unsigned(mask), dir: dir };
+    start: { next: int64, mode: uint64 } <- { next: 0, mode: unsigned(old) };
     r: { next: int64, mode: uint64 } <- case is_octal(peek_at(s, 0)) of {
         true -> octal_mode(s, env, start);
         false -> clause(s, 0, 0, env, start)
     };
     case r.next < 0 of {
         true -> 0 - 1;
-        false -> to_int64(r.mode)
+        false -> signed(r.mode)
     }
 }
 
 // Whether the mode a has a bit that b has not.
 fn takes_away(a: int64, b: int64) -> boolean {
-    (to_uint64(a) band bnot to_uint64(b)) > 0
+    (unsigned(a) band bnot unsigned(b)) > 0
 }
 
 // ---- as text --------------------------------------------------------------------------------

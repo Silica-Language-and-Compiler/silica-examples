@@ -99,22 +99,23 @@ fn box(msg: (atom, string), held: string) -> (:reply, string, string) {
 
 // Silica has no sleep. Called with a number of milliseconds, nap calls snore with that limit;
 // snore calls nap back, which is busy, so that call always runs out of time.
-fn nap(ms: int64, snorer: actor_ref) -> (:reply, int64, actor_ref) {
+fn nap(ms: uint64, snorer: actor_ref) -> (:reply, int64, actor_ref) {
     _: int64 <- case ms > 0 of { true -> doze(ms, snorer); false -> 0 };
     (:reply, 0, snorer)
 }
 
-fn doze(ms: int64, snorer: actor_ref) -> int64 {
+fn doze(ms: uint64, snorer: actor_ref) -> int64 {
     sequence proc[concurrency]
-        r: (:reply, int64) | :timeout <- call_with_timeout(snorer, 0 impl ActorMessage {}, to_uint64(ms))
+        r: (:reply, int64) | :timeout <- call_with_timeout(snorer, 0 impl ActorMessage {}, ms)
     produces
         pure case r of { :timeout -> 0; (:reply, n: int64) -> n }
     end
 }
 
 fn snore(msg: int64, state: int64) -> (:reply, int64, int64) {
+    none: uint64 <- 0;
     sequence proc[concurrency]
-        r: int64 <- call_registered(:cp_nap, 0 impl ActorMessage {})
+        r: int64 <- call_registered(:cp_nap, none impl ActorMessage {})
     produces
         pure (:reply, r + msg, state)
     end

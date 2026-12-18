@@ -89,16 +89,17 @@ fn address(_msg: int64, post: actor_ref) -> (:reply, actor_ref, actor_ref) {
 // the milliseconds) calls the clock, and the clock calls the napper (with 0), which is busy
 // waiting for the clock, so that the clock's call times out. The napper answers it afterwards,
 // to no one.
-fn clock(msg: (actor_ref, int64), state: int64) -> (:reply, int64, int64) {
-    (napper_ref: actor_ref, ms: int64) <- msg;
+fn clock(msg: (actor_ref, uint64), state: int64) -> (:reply, int64, int64) {
+    (napper_ref: actor_ref, ms: uint64) <- msg;
+    none: uint64 <- 0;
     sequence proc[concurrency]
-        _: (:reply, int64) | :timeout <- call_with_timeout(napper_ref, 0 impl ActorMessage {}, to_uint64(ms))
+        _: (:reply, int64) | :timeout <- call_with_timeout(napper_ref, none impl ActorMessage {}, ms)
     produces
         pure (:reply, 0, state)
     end
 }
 
-fn tick(clock_ref: actor_ref, ms: int64) -> int64 {
+fn tick(clock_ref: actor_ref, ms: uint64) -> int64 {
     sequence proc[concurrency]
         me: actor_ref <- self();
         r: int64 <- call(clock_ref, (me, ms) impl ActorMessage {})
@@ -107,7 +108,7 @@ fn tick(clock_ref: actor_ref, ms: int64) -> int64 {
     end
 }
 
-fn napper(ms: int64, clock_ref: actor_ref) -> (:reply, int64, actor_ref) {
+fn napper(ms: uint64, clock_ref: actor_ref) -> (:reply, int64, actor_ref) {
     _: int64 <- case ms > 0 of { true -> tick(clock_ref, ms); false -> 0 };
     (:reply, 0, clock_ref)
 }
