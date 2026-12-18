@@ -1,0 +1,156 @@
+// maths: the numbers the language lacks. It is pure.
+//
+// Silica has no square root, sine or cosine, and no conversion between whole numbers and floats,
+// so they are here: the root by Newton's method from a guess made of the float's bits, the sine by
+// its series, the conversions through the bits of 2^52.
+//
+// Two things the compiler of today asks for, and every module of this example keeps to: a float
+// literal is written alone or after a float64 name (a literal first in an argument is taken as a
+// float32), and a block that works with floats ends with a name, not with a call.
+module maths;
+
+export pi/0;
+export clamp/3;
+export absolute/1;
+export least/2;
+export most/2;
+export root/1;
+export wrap/1;
+export sine/1;
+export cosine/1;
+export whole/1;
+export rounded/1;
+export floor_of/1;
+export approach/3;
+
+fn pi() -> float64 { 3.141592653589793 }
+
+fn clamp(x: float64, low: float64, high: float64) -> float64 {
+    case x < low of {
+        true -> low;
+        false -> case x > high of {
+            true -> high;
+            false -> x
+        }
+    }
+}
+
+fn absolute(x: float64) -> float64 {
+    case x < 0.0 of {
+        true -> 0.0 - x;
+        false -> x
+    }
+}
+
+fn least(a: float64, b: float64) -> float64 {
+    case a < b of {
+        true -> a;
+        false -> b
+    }
+}
+
+fn most(a: float64, b: float64) -> float64 {
+    case a > b of {
+        true -> a;
+        false -> b
+    }
+}
+
+// The square root of x, for x >= 0. The guess halves the exponent through the bits (within 6%),
+// and each of three Newton steps squares the error.
+fn root(x: float64) -> float64 {
+    case x > 0.0 of {
+        true -> newton(x, newton(x, newton(x, guess(x))));
+        false -> 0.0
+    }
+}
+
+fn guess(x: float64) -> float64 {
+    float64_of_bits(float64_bits(x) / 2 + 2303591209400008704)
+}
+
+fn newton(x: float64, y: float64) -> float64 {
+    0.5 * (y + x / y)
+}
+
+// The angle a, moved by whole turns into -pi to pi.
+fn wrap(a: float64) -> float64 {
+    turn: float64 <- 2.0 * pi();
+    case a > pi() of {
+        true -> wrap(a - turn);
+        false -> case a < 0.0 - pi() of {
+            true -> wrap(a + turn);
+            false -> a
+        }
+    }
+}
+
+// The sine's series up to x^13, for -pi/2 to pi/2, where it is good to 1e-8.
+fn sine_near(x: float64) -> float64 {
+    x2: float64 <- x * x;
+    x * (1.0 - x2 / 6.0 * (1.0 - x2 / 20.0 * (1.0 - x2 / 42.0 * (1.0 - x2 / 72.0 * (1.0 - x2 / 110.0 * (1.0 - x2 / 156.0))))))
+}
+
+// sin(a) = sin(pi - a) brings any angle into the range of sine_near.
+fn sine(a: float64) -> float64 {
+    w: float64 <- wrap(a);
+    half: float64 <- pi() / 2.0;
+    other: float64 <- pi() - w;
+    below: float64 <- 0.0 - pi() - w;
+    out: float64 <- case w > half of {
+        true -> sine_near(other);
+        false -> case w < 0.0 - half of {
+            true -> sine_near(below);
+            false -> sine_near(w)
+        }
+    };
+    out
+}
+
+fn cosine(a: float64) -> float64 {
+    quarter: float64 <- a + pi() / 2.0;
+    out: float64 <- sine(quarter);
+    out
+}
+
+// The float64 of n, for abs(n) below 2^52. The bits of 2^52 + n, as a float64, are those of 2^52
+// with n in the low bits of the fraction; taking 2^52 off again leaves n.
+fn whole(n: int64) -> float64 {
+    case n < 0 of {
+        true -> 0.0 - whole(0 - n);
+        false -> float64_of_bits(4841369599423283200 + n) - 4503599627370496.0
+    }
+}
+
+// x rounded to the nearest whole number, for abs(x) below 2^51: adding 2^52 pushes the fraction
+// out of the float, and what is left in the low bits is the number.
+fn rounded(x: float64) -> int64 {
+    case x < 0.0 of {
+        true -> {
+            minus: float64 <- 0.0 - x;
+            out: int64 <- 0 - rounded(minus);
+            out
+        };
+        false -> float64_bits(x + 4503599627370496.0) - 4841369599423283200
+    }
+}
+
+// The whole number at or below x.
+fn floor_of(x: float64) -> int64 {
+    r: int64 <- rounded(x);
+    case whole(r) > x of {
+        true -> r - 1;
+        false -> r
+    }
+}
+
+// x moved toward goal by at most step.
+fn approach(x: float64, goal: float64, step: float64) -> float64 {
+    up: float64 <- x + step;
+    down: float64 <- x - step;
+    out: float64 <- case x < goal of {
+        true -> least(up, goal);
+        false -> most(down, goal)
+    };
+    out
+}

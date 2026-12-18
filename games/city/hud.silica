@@ -1,0 +1,146 @@
+// hud: what the window shows around the picture, as gui commands, and its words. It is pure: it
+// only writes commands down, and the game actor sends them.
+//
+// The ids the program gives its window, widgets and timers:
+//
+//    1 the window       3 the status line       90 the frame timer (every 16 ms)
+//    2 the canvas       4 the line of keys      91 the self-test's time limit
+module hud;
+
+use gui;
+use maths;
+use city;
+use player;
+use camera;
+
+export window_id/0;
+export canvas_id/0;
+export status_id/0;
+export keys_id/0;
+export timer_id/0;
+export limit_id/0;
+export interface/2;
+export status/3;
+export keys/2;
+export overlay/2;
+export kmh/1;
+export hour_name/1;
+
+fn window_id() -> int64 { 1 }
+fn canvas_id() -> int64 { 2 }
+fn status_id() -> int64 { 3 }
+fn keys_id() -> int64 { 4 }
+fn timer_id() -> int64 { 90 }
+fn limit_id() -> int64 { 91 }
+
+// The window: the picture on a canvas of the render's size, and two lines of text under it, on a
+// dark background. The canvas takes the keyboard, and the frame timer starts.
+fn interface(width: int64, height: int64) -> string {
+    lines: string <- gui@padded(8, gui@column(0, 3, concat(gui@label(status_id(), "Building the city…"), gui@label(keys_id(), keys(1, 0)))));
+    body: string <- gui@column(5, 0, concat(gui@canvas(canvas_id(), width, height), lines));
+    gui@join8(
+        gui@set_app_name("City"),
+        gui@window(window_id(), "Dangerous City", width, height + 46, body),
+        gui@set_resizable(window_id(), false),
+        gui@set_color(5, 0x14161AFF),
+        gui@set_color(canvas_id(), 0x20242CFF),
+        gui@join3(gui@set_font(status_id(), 13, true), gui@set_color(status_id(), 0xF2F2EAFF), gui@set_font(keys_id(), 11, false)),
+        gui@join2(gui@set_color(keys_id(), 0x9AA0A8FF), gui@focus(canvas_id())),
+        gui@timer(timer_id(), 16, true))
+}
+
+// ---- words ----------------------------------------------------------------------------------
+
+// A speed in metres a second as kilometres an hour, forward or back.
+fn kmh(speed: float64) -> int64 {
+    scaled: float64 <- maths@absolute(speed) * 3.6;
+    maths@rounded(scaled)
+}
+
+// The way a heading faces: 0 is east, and it grows clockwise.
+fn compass(heading: float64) -> string {
+    eighths: float64 <- maths@wrap(heading) / maths@pi() * 4.0;
+    case (maths@rounded(eighths) + 8) % 8 of {
+        0 -> "east";
+        1 -> "south-east";
+        2 -> "south";
+        3 -> "south-west";
+        4 -> "west";
+        5 -> "north-west";
+        6 -> "north";
+        _: int64 -> "north-east"
+    }
+}
+
+fn hour_name(tod: int64) -> string {
+    case tod % 4 of {
+        0 -> "golden hour";
+        1 -> "midday";
+        2 -> "dusk";
+        _: int64 -> "night"
+    }
+}
+
+fn height_part(p: { mode: int64, x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, steer: float64 }) -> string {
+    case p.y > 1.0 of {
+        true -> concat(concat("   ·   ", gui@decimal(maths@rounded(p.y))), " m up");
+        false -> ""
+    }
+}
+
+// The status line: how the player moves and how fast, where they are, the way they face and the
+// time of day.
+fn status(p: { mode: int64, x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, steer: float64 }, tod: int64, view: int64) -> string {
+    sep: string <- "   ·   ";
+    moving: string <- concat(concat(player@mode_name(p.mode), sep), concat(gui@decimal(kmh(p.speed)), " km/h"));
+    spot_name: string <- concat(concat(city@place(p.x, p.z), ", "), city@district_name(p.x, p.z));
+    looks: string <- concat(concat("facing ", compass(p.heading)), concat(sep, concat(hour_name(tod), concat(sep, concat("seen ", camera@kind_name(view))))));
+    concat(concat(moving, height_part(p)), concat(concat(sep, spot_name), concat(sep, looks)))
+}
+
+// The keys for the way the player moves now, and the frames a second when known.
+fn keys(mode: int64, fps: int64) -> string {
+    moves: string <- case mode of {
+        0 -> "W walk, hold to run · S back · A D turn · Space jump";
+        1 -> "W drive · S brake · A D steer · Space handbrake";
+        _: int64 -> "W S fly · A D turn · Space up · Q down"
+    };
+    rest: string <- "   ·   1 2 3 foot, car, helicopter · drag, scroll: look · V view · T time · M map · R restart";
+    case fps > 0 of {
+        true -> concat(concat(moves, rest), concat("     ", concat(gui@decimal(fps), " fps")));
+        false -> concat(moves, rest)
+    }
+}
+
+// ---- drawn over the picture -----------------------------------------------------------------
+
+// The street sign at the top left: the nearest crossing.
+fn sign(p: { mode: int64, x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, steer: float64 }) -> string {
+    gui@join2(
+        gui@fill_round_rect(16, 14, 208, 30, 6, 0x0B5A3ACC),
+        gui@text(28, 20, 14, 0xFFFFFFFF, city@place(p.x, p.z)))
+}
+
+// The speed at the bottom right, with a bar that fills toward the top speed of the mode.
+fn dial(size: { width: int64, height: int64 }, p: { mode: int64, x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, steer: float64 }) -> string {
+    x: int64 <- size.width - 150;
+    y: int64 <- size.height - 74;
+    top: float64 <- case p.mode of {
+        0 -> 6.5;
+        1 -> 44.0;
+        _: int64 -> 45.0
+    };
+    share: float64 <- maths@absolute(p.speed) / top * 126.0;
+    bar: int64 <- maths@rounded(maths@clamp(share, 0.0, 126.0));
+    gui@join5(
+        gui@fill_round_rect(x, y, 134, 58, 8, 0x00000099),
+        gui@text(x + 12, y + 6, 26, 0xFFFFFFFF, gui@decimal(kmh(p.speed))),
+        gui@text(x + 78, y + 18, 12, 0xD0D4DCFF, "km/h"),
+        gui@fill_round_rect(x + 4, y + 44, 126, 6, 3, 0xFFFFFF33),
+        gui@fill_round_rect(x + 4, y + 44, bar, 6, 3, 0xFF6A14FF))
+}
+
+// What is drawn over the picture, after it.
+fn overlay(size: { width: int64, height: int64 }, p: { mode: int64, x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, steer: float64 }) -> string {
+    concat(sign(p), dial(size, p))
+}
