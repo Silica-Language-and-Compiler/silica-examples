@@ -1,0 +1,65 @@
+// A cube puzzle to paint and to learn: paint the stickers as your own cube looks, and the program
+// teaches the beginner's method on it, one move at a time. See README.md.
+//
+//   $ silica run games/rubics                         play
+//   $ silica run games/rubics -- --self-test [FILE]   the test CI runs, with no one at the Mac
+//
+// This module starts the workers and the game actor. game.silica is the game, cube.silica the
+// cube and its turns, solver.silica the method, lessons.silica its words, plan.silica the lesson
+// as text, view.silica the picture and hud.silica the window. The gui extension does what Silica
+// has no built-in way to do: the window, through AppKit, with its FFI workers, spawned here. Its
+// C takes the process's main thread, which AppKit must have, and runs this program on another. A
+// module that uses dangerous_* modules must be named dangerous_* itself, hence this module's name.
+module dangerous_rubics;
+
+use gui;
+use dangerous_gui;
+use hud;
+use game;
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// Any actor that fails ends the program, with its report on standard error.
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[device_io, concurrency]
+        _: atom <- println_stderr(report);
+        _: boolean <- cast_exit(1)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn is_test(args: List[string, mem(normal)]) -> boolean {
+    case args of {
+        []: List[string, mem(normal)] -> false;
+        [h: string, _t: List[string, mem(normal)]] -> h == "--self-test"
+    }
+}
+
+// The snapshot the self-test saves: the file after --self-test, or one in /tmp.
+fn test_file(args: List[string, mem(normal)]) -> string {
+    case args of {
+        []: List[string, mem(normal)] -> "/tmp/silica-rubics-self-test.png";
+        [_h: string, t: List[string, mem(normal)]] -> case t of {
+            []: List[string, mem(normal)] -> "/tmp/silica-rubics-self-test.png";
+            [file: string, _rest: List[string, mem(normal)]] -> file
+        }
+    }
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        rep: actor_ref <- spawn(0, reporter, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _: atom <- register_failure_reporter(rep);
+        _g: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_gui@worker, :dangerous_gui_worker, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _e: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_gui@worker, :dangerous_gui_events, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        args: List[string, mem(normal)] <- program_args();
+        me: actor_ref <- game@launch(is_test(args), test_file(args));
+        _: boolean <- gui@apply(me, 2, hud@interface());
+        code: int64 <- wait_for_exit()
+    produces
+        pure code
+    end
+}

@@ -1,0 +1,765 @@
+// solver: the beginner's layer-by-layer method, worked out for one cube. It is pure.
+//
+// solve gives the whole lesson as a plan: one line for each step, holding the stage (a digit, 1
+// to 7), a note that says what the step is for, and the step's moves (a run, see cube.silica),
+// with tabs between. The cube in the result is the cube after the plan, and err says why the
+// method could not finish: 0 when it did, else a number for lessons@fault.
+//
+// The bottom layer is whatever colour the D centre has, and the cube is never turned over. Only
+// y, a turn of the whole cube about the vertical axis, changes how it is held, so the moves of
+// each algorithm are always the same letters, as a person learns them.
+//
+// The cross is found by search: for each of its four edges, the shortest run of moves that
+// brings the edge home and leaves the earlier ones home. Only the edges' own stickers are
+// followed through the moves, so a search costs a few thousand table look-ups. Everything after
+// the cross is the method's rules: look where a piece is, and pick the algorithm for that case.
+module solver;
+
+use cube;
+use lessons;
+
+export solve/1;
+export complaint/1;
+
+fn mk(c: string, plan: string, err: int64) -> { cube: string, plan: string, err: int64 } {
+    { cube: c, plan: plan, err: err }
+}
+
+fn failed(w: { cube: string, plan: string, err: int64 }, code: int64) -> { cube: string, plan: string, err: int64 } {
+    mk(w.cube, w.plan, code)
+}
+
+fn stage_mark(stage: int64) -> string {
+    case stage of {
+        1 -> "1";
+        2 -> "2";
+        3 -> "3";
+        4 -> "4";
+        5 -> "5";
+        6 -> "6";
+        _: int64 -> "7"
+    }
+}
+
+// One more step of the plan, and the cube after it. A step with no moves is left out.
+fn step(w: { cube: string, plan: string, err: int64 }, stage: int64, note: string, seq: string) -> { cube: string, plan: string, err: int64 } {
+    case seq == "" of {
+        true -> w;
+        false -> {
+            head: string <- concat(concat(stage_mark(stage), "\t"), concat(note, "\t"));
+            mk(cube@run(w.cube, seq), concat(w.plan, concat(head, concat(seq, "\n"))), w.err)
+        }
+    }
+}
+
+fn count(b: boolean) -> int64 {
+    case b of {
+        true -> 1;
+        false -> 0
+    }
+}
+
+// The turns of the whole cube, in the order they are tried: none, y, y', y2.
+fn yturn(n: int64) -> string {
+    case n of {
+        0 -> "";
+        1 -> "S";
+        2 -> "U";
+        _: int64 -> "T"
+    }
+}
+
+// The turns of the top, in the order they are tried: none, U, U', U2.
+fn uturn(n: int64) -> string {
+    case n of {
+        0 -> "";
+        1 -> "A";
+        2 -> "C";
+        _: int64 -> "B"
+    }
+}
+
+// Whether corner place p holds its own piece, the right way round.
+fn slot_ok(s: string, p: int64) -> boolean {
+    cube@ok(s, cube@corner_sticker(p, 0)) and cube@ok(s, cube@corner_sticker(p, 1)) and cube@ok(s, cube@corner_sticker(p, 2))
+}
+
+// Whether the edge with sticker i is home, the right way round.
+fn edge_ok(s: string, i: int64) -> boolean {
+    cube@ok(s, i) and cube@ok(s, cube@partner(i))
+}
+
+// How many of the bottom layer's eight pieces are home.
+fn bottom_count(s: string) -> int64 {
+    corners_home: int64 <- count(slot_ok(s, 4)) + count(slot_ok(s, 5)) + count(slot_ok(s, 6)) + count(slot_ok(s, 7));
+    edges_home: int64 <- count(edge_ok(s, 28)) + count(edge_ok(s, 32)) + count(edge_ok(s, 34)) + count(edge_ok(s, 30));
+    corners_home + edges_home
+}
+
+// ---- stage 1: the cross ---------------------------------------------------------------------
+
+// The D sticker of cross edge k: front, right, back, left.
+fn dedge(k: int64) -> int64 {
+    case k of {
+        0 -> 28;
+        1 -> 32;
+        2 -> 34;
+        _: int64 -> 30
+    }
+}
+
+// Where the followed sticker j must be when edges 0 to k are home. Those after k follow the U
+// centre, which no face turn moves.
+fn goal(j: int64, k: int64) -> int64 {
+    case j <= k of {
+        true -> dedge(j);
+        false -> 4
+    }
+}
+
+fn start(j: int64, k: int64, e: int64) -> int64 {
+    case j == k of {
+        true -> e;
+        false -> goal(j, k)
+    }
+}
+
+fn at_goal(p0: int64, p1: int64, p2: int64, p3: int64, k: int64) -> boolean {
+    p0 == goal(0, k) and p1 == goal(1, k) and p2 == goal(2, k) and p3 == goal(3, k)
+}
+
+// A run of exactly depth face turns that brings the four followed stickers to their goals, or
+// "!" when there is none. last is the face turned just before, which is not turned again.
+fn dfs(p0: int64, p1: int64, p2: int64, p3: int64, k: int64, depth: int64, last: int64) -> string {
+    case depth == 0 of {
+        true -> case at_goal(p0, p1, p2, p3, k) of {
+            true -> "";
+            false -> "!"
+        };
+        false -> try_from(p0, p1, p2, p3, k, depth * 8 + last, 0)
+    }
+}
+
+// depth and last travel as one number here (depth * 8 + last): a function takes eight values.
+fn try_from(p0: int64, p1: int64, p2: int64, p3: int64, k: int64, dl: int64, m: int64) -> string {
+    case m >= 18 of {
+        true -> "!";
+        false -> case m / 3 == dl % 8 of {
+            true -> try_from(p0, p1, p2, p3, k, dl, m + 1);
+            false -> {
+                r: string <- dfs(cube@tracked(p0, m), cube@tracked(p1, m), cube@tracked(p2, m), cube@tracked(p3, m), k, dl / 8 - 1, m / 3);
+                case r == "!" of {
+                    true -> try_from(p0, p1, p2, p3, k, dl, m + 1);
+                    false -> concat(cube@letter(m), r)
+                }
+            }
+        }
+    }
+}
+
+// The shortest such run, trying 0 moves, then 1, and so on up to 7.
+fn deepen(p0: int64, p1: int64, p2: int64, p3: int64, k: int64, depth: int64) -> string {
+    case depth > 7 of {
+        true -> "!";
+        false -> {
+            r: string <- dfs(p0, p1, p2, p3, k, depth, 7);
+            case r == "!" of {
+                true -> deepen(p0, p1, p2, p3, k, depth + 1);
+                false -> r
+            }
+        }
+    }
+}
+
+// The sticker of colour a on the edge piece with colours a and b, or -1.
+fn find_edge(s: string, a: int64, b: int64, i: int64) -> int64 {
+    case i >= 54 of {
+        true -> 0 - 1;
+        false -> case cube@partner(i) != i and cube@at(s, i) == a and cube@at(s, cube@partner(i)) == b of {
+            true -> i;
+            false -> find_edge(s, a, b, i + 1)
+        }
+    }
+}
+
+fn cross(w: { cube: string, plan: string, err: int64 }, k: int64) -> { cube: string, plan: string, err: int64 } {
+    case k >= 4 of {
+        true -> w;
+        false -> {
+            down: int64 <- cube@at(w.cube, 31);
+            side: int64 <- cube@centre(w.cube, cube@partner(dedge(k)));
+            e: int64 <- find_edge(w.cube, down, side, 0);
+            case e < 0 of {
+                true -> failed(w, 1);
+                false -> cross_edge(w, k, e, lessons@cross_edge(down, side, k))
+            }
+        }
+    }
+}
+
+fn cross_edge(w: { cube: string, plan: string, err: int64 }, k: int64, e: int64, note: string) -> { cube: string, plan: string, err: int64 } {
+    r: string <- deepen(start(0, k, e), start(1, k, e), start(2, k, e), start(3, k, e), k, 0);
+    case r == "!" of {
+        true -> failed(w, 1);
+        false -> cross(step(w, 1, note, r), k + 1)
+    }
+}
+
+// ---- holding the cube -----------------------------------------------------------------------
+
+fn member(x: int64, a: int64, b: int64, c: int64) -> boolean {
+    x == a or x == b or x == c
+}
+
+// Whether top corner place p holds the piece that belongs there, twisted or not.
+fn placed(s: string, p: int64) -> boolean {
+    i: int64 <- cube@corner_sticker(p, 0);
+    j: int64 <- cube@corner_sticker(p, 1);
+    k: int64 <- cube@corner_sticker(p, 2);
+    a: int64 <- cube@centre(s, i);
+    b: int64 <- cube@centre(s, j);
+    c: int64 <- cube@centre(s, k);
+    member(cube@at(s, i), a, b, c) and member(cube@at(s, j), a, b, c) and member(cube@at(s, k), a, b, c)
+}
+
+// What a stage wants to see once the whole cube is turned:
+//   2  the bottom front-right corner not home      5  top edges matching at the right and back only
+//   3  the front-right middle edge not home        6  the top front-right corner in its place
+fn wanted(kind: int64, s: string) -> boolean {
+    case kind of {
+        2 -> slot_ok(s, 4) == false;
+        3 -> edge_ok(s, 23) == false;
+        5 -> cube@ok(s, 10) and cube@ok(s, 46) and (cube@ok(s, 19) == false) and (cube@ok(s, 37) == false);
+        _: int64 -> placed(s, 0)
+    }
+}
+
+// The first turn of the whole cube that shows what the stage wants, or "!" for none.
+fn pick_y(s: string, kind: int64, n: int64) -> string {
+    case n >= 4 of {
+        true -> "!";
+        false -> case wanted(kind, cube@run(s, yturn(n))) of {
+            true -> yturn(n);
+            false -> pick_y(s, kind, n + 1)
+        }
+    }
+}
+
+// ---- stage 2: the bottom corners ------------------------------------------------------------
+
+fn corner_is(s: string, p: int64, a: int64, b: int64, c: int64) -> boolean {
+    x: int64 <- cube@at(s, cube@corner_sticker(p, 0));
+    y: int64 <- cube@at(s, cube@corner_sticker(p, 1));
+    z: int64 <- cube@at(s, cube@corner_sticker(p, 2));
+    (x == a and y == b and z == c) or (x == b and y == c and z == a) or (x == c and y == a and z == b)
+}
+
+// The place of the corner piece whose colours are a, b, c clockwise, or -1.
+fn find_corner(s: string, a: int64, b: int64, c: int64, p: int64) -> int64 {
+    case p >= 8 of {
+        true -> 0 - 1;
+        false -> case corner_is(s, p, a, b, c) of {
+            true -> p;
+            false -> find_corner(s, a, b, c, p + 1)
+        }
+    }
+}
+
+// Where the piece of the bottom front-right slot is in t, with the colours read from c.
+fn slot_piece(c: string, t: string) -> int64 {
+    find_corner(t, cube@at(c, 31), cube@at(c, 22), cube@at(c, 13), 0)
+}
+
+// Three moves that lift a bottom corner into the top layer: one for each bottom slot, front-right,
+// front-left, back-left, back-right.
+fn corner_lift(j: int64) -> string {
+    case j of {
+        0 -> "R U R'";
+        1 -> "L' U' L";
+        2 -> "L U L'";
+        _: int64 -> "R' U' R"
+    }
+}
+
+fn corner_alg(j: int64) -> string {
+    case j of {
+        0 -> "R U R'";
+        1 -> "F' U' F";
+        _: int64 -> "R U2 R' U' R U R'"
+    }
+}
+
+fn corners(w: { cube: string, plan: string, err: int64 }, it: int64) -> { cube: string, plan: string, err: int64 } {
+    r: string <- pick_y(w.cube, 2, 0);
+    case r == "!" of {
+        true -> w;
+        false -> case it >= 4 of {
+            true -> failed(w, 1);
+            false -> {
+                w2: { cube: string, plan: string, err: int64 } <- corner_one(step(w, 2, lessons@turn_to_corner(), r));
+                case w2.err == 0 of {
+                    true -> corners(w2, it + 1);
+                    false -> w2
+                }
+            }
+        }
+    }
+}
+
+fn corner_one(w: { cube: string, plan: string, err: int64 }) -> { cube: string, plan: string, err: int64 } {
+    p: int64 <- slot_piece(w.cube, w.cube);
+    case p < 0 of {
+        true -> failed(w, 1);
+        false -> case p >= 4 of {
+            true -> corner_out(w, 0);
+            false -> corner_above(w, 0)
+        }
+    }
+}
+
+fn corner_out(w: { cube: string, plan: string, err: int64 }, j: int64) -> { cube: string, plan: string, err: int64 } {
+    case j >= 4 of {
+        true -> failed(w, 1);
+        false -> {
+            seq: string <- cube@moves_of(corner_lift(j));
+            t: string <- cube@run(w.cube, seq);
+            case slot_piece(w.cube, t) < 4 and bottom_count(t) >= bottom_count(w.cube) of {
+                true -> corner_above(step(w, 2, lessons@lift_corner(cube@at(w.cube, 31), cube@at(w.cube, 22), cube@at(w.cube, 13)), seq), 0);
+                false -> corner_out(w, j + 1)
+            }
+        }
+    }
+}
+
+fn corner_above(w: { cube: string, plan: string, err: int64 }, n: int64) -> { cube: string, plan: string, err: int64 } {
+    case n >= 4 of {
+        true -> failed(w, 1);
+        false -> case slot_piece(w.cube, cube@run(w.cube, uturn(n))) == 0 of {
+            true -> corner_in(step(w, 2, lessons@corner_above(cube@at(w.cube, 31), cube@at(w.cube, 22), cube@at(w.cube, 13)), uturn(n)));
+            false -> corner_above(w, n + 1)
+        }
+    }
+}
+
+// The corner is over its slot. Where its bottom-colour sticker faces picks the algorithm.
+fn corner_in(w: { cube: string, plan: string, err: int64 }) -> { cube: string, plan: string, err: int64 } {
+    down: int64 <- cube@at(w.cube, 31);
+    j: int64 <- case cube@at(w.cube, 9) == down of {
+        true -> 0;
+        false -> case cube@at(w.cube, 20) == down of {
+            true -> 1;
+            false -> 2
+        }
+    };
+    w2: { cube: string, plan: string, err: int64 } <- step(w, 2, lessons@insert_corner(j, down), cube@moves_of(corner_alg(j)));
+    case slot_ok(w2.cube, 4) of {
+        true -> w2;
+        false -> failed(w2, 1)
+    }
+}
+
+// ---- stage 3: the middle layer --------------------------------------------------------------
+
+fn in_top(i: int64) -> boolean {
+    i < 9 or cube@partner(i) < 9
+}
+
+// Where the piece of the front-right middle slot is in t, with the colours read from c.
+fn middle_piece(c: string, t: string) -> int64 {
+    find_edge(t, cube@at(c, 22), cube@at(c, 13), 0)
+}
+
+// The algorithm that puts a top edge into a middle slot, for each slot: front-right, front-left,
+// back-right, back-left. It pushes out the edge that was there.
+fn middle_lift(j: int64) -> string {
+    case j of {
+        0 -> "U R U' R' U' F' U F";
+        1 -> "U' L' U L U F U' F'";
+        2 -> "U' R' U R U B U' B'";
+        _: int64 -> "U L U' L' U' B' U B"
+    }
+}
+
+fn middle_alg(j: int64) -> string {
+    case j of {
+        0 -> "U R U' R' U' F' U F";
+        _: int64 -> "U' F' U F U R U' R'"
+    }
+}
+
+fn middle(w: { cube: string, plan: string, err: int64 }, it: int64) -> { cube: string, plan: string, err: int64 } {
+    r: string <- pick_y(w.cube, 3, 0);
+    case r == "!" of {
+        true -> w;
+        false -> case it >= 4 of {
+            true -> failed(w, 1);
+            false -> {
+                w2: { cube: string, plan: string, err: int64 } <- middle_one(step(w, 3, lessons@turn_to_middle(), r));
+                case w2.err == 0 of {
+                    true -> middle(w2, it + 1);
+                    false -> w2
+                }
+            }
+        }
+    }
+}
+
+fn middle_one(w: { cube: string, plan: string, err: int64 }) -> { cube: string, plan: string, err: int64 } {
+    e: int64 <- middle_piece(w.cube, w.cube);
+    case e < 0 of {
+        true -> failed(w, 1);
+        false -> case in_top(e) of {
+            true -> middle_above(w, 0);
+            false -> middle_out(w, 0)
+        }
+    }
+}
+
+fn lifted(c: string, t: string) -> boolean {
+    e: int64 <- middle_piece(c, t);
+    case e < 0 of {
+        true -> false;
+        false -> in_top(e) and bottom_count(t) == 8
+    }
+}
+
+fn middle_out(w: { cube: string, plan: string, err: int64 }, j: int64) -> { cube: string, plan: string, err: int64 } {
+    case j >= 4 of {
+        true -> failed(w, 1);
+        false -> {
+            seq: string <- cube@moves_of(middle_lift(j));
+            case lifted(w.cube, cube@run(w.cube, seq)) of {
+                true -> middle_above(step(w, 3, lessons@lift_middle(cube@at(w.cube, 22), cube@at(w.cube, 13)), seq), 0);
+                false -> middle_out(w, j + 1)
+            }
+        }
+    }
+}
+
+// Which way the edge goes down once the top is turned by uturn(n): 0 from over the front centre
+// to the right, 1 from over the right centre to the front, -1 when it is over neither.
+fn middle_case(c: string, t: string) -> int64 {
+    front: int64 <- cube@at(c, 22);
+    side: int64 <- cube@at(c, 13);
+    case cube@at(t, 19) == front and cube@at(t, 7) == side of {
+        true -> 0;
+        false -> case cube@at(t, 10) == side and cube@at(t, 5) == front of {
+            true -> 1;
+            false -> 0 - 1
+        }
+    }
+}
+
+fn middle_above(w: { cube: string, plan: string, err: int64 }, n: int64) -> { cube: string, plan: string, err: int64 } {
+    case n >= 4 of {
+        true -> failed(w, 1);
+        false -> {
+            j: int64 <- middle_case(w.cube, cube@run(w.cube, uturn(n)));
+            case j < 0 of {
+                true -> middle_above(w, n + 1);
+                false -> middle_in(step(w, 3, lessons@middle_above(j, cube@at(w.cube, 22), cube@at(w.cube, 13)), uturn(n)), j)
+            }
+        }
+    }
+}
+
+fn middle_in(w: { cube: string, plan: string, err: int64 }, j: int64) -> { cube: string, plan: string, err: int64 } {
+    w2: { cube: string, plan: string, err: int64 } <- step(w, 3, lessons@insert_middle(j), cube@moves_of(middle_alg(j)));
+    case edge_ok(w2.cube, 23) of {
+        true -> w2;
+        false -> failed(w2, 1)
+    }
+}
+
+// ---- stage 4: the top cross -----------------------------------------------------------------
+
+fn top_count(s: string) -> int64 {
+    count(cube@ok(s, 1)) + count(cube@ok(s, 3)) + count(cube@ok(s, 5)) + count(cube@ok(s, 7))
+}
+
+fn top_alg() -> string {
+    cube@moves_of("F R U R' U' F'")
+}
+
+fn top_cross(w: { cube: string, plan: string, err: int64 }, it: int64) -> { cube: string, plan: string, err: int64 } {
+    n: int64 <- top_count(w.cube);
+    case n == 4 of {
+        true -> w;
+        false -> case it >= 3 of {
+            true -> failed(w, 2);
+            false -> case n == 0 of {
+                true -> top_cross(step(w, 4, lessons@top_alg(0, cube@at(w.cube, 4)), top_alg()), it + 1);
+                false -> hold_top(w, 0, it)
+            }
+        }
+    }
+}
+
+// The shape the top edges show after a turn of the top: 2 a line from left to right, 1 an L at
+// the back and left, 0 neither.
+fn top_shape(t: string) -> int64 {
+    case cube@ok(t, 3) and cube@ok(t, 5) of {
+        true -> 2;
+        false -> case cube@ok(t, 1) and cube@ok(t, 3) of {
+            true -> 1;
+            false -> 0
+        }
+    }
+}
+
+fn hold_top(w: { cube: string, plan: string, err: int64 }, n: int64, it: int64) -> { cube: string, plan: string, err: int64 } {
+    case n >= 4 of {
+        true -> failed(w, 2);
+        false -> {
+            shape: int64 <- top_shape(cube@run(w.cube, uturn(n)));
+            up: int64 <- cube@at(w.cube, 4);
+            case shape == 0 of {
+                true -> hold_top(w, n + 1, it);
+                false -> top_cross(step(step(w, 4, lessons@hold_top(shape, up), uturn(n)), 4, lessons@top_alg(shape, up), top_alg()), it + 1)
+            }
+        }
+    }
+}
+
+// ---- stage 5: the top edges -----------------------------------------------------------------
+
+fn side_count(s: string) -> int64 {
+    count(cube@ok(s, 19)) + count(cube@ok(s, 10)) + count(cube@ok(s, 46)) + count(cube@ok(s, 37))
+}
+
+// The first turn of the top after which at least want top edges meet their centres, or -1.
+fn best_u(s: string, n: int64, want: int64) -> int64 {
+    case n >= 4 of {
+        true -> 0 - 1;
+        false -> case side_count(cube@run(s, uturn(n))) >= want of {
+            true -> n;
+            false -> best_u(s, n + 1, want)
+        }
+    }
+}
+
+fn edge_alg() -> string {
+    cube@moves_of("R U R' U R U2 R'")
+}
+
+fn top_edges(w: { cube: string, plan: string, err: int64 }, it: int64) -> { cube: string, plan: string, err: int64 } {
+    n4: int64 <- best_u(w.cube, 0, 4);
+    case n4 >= 0 of {
+        true -> step(w, 5, lessons@match_all(), uturn(n4));
+        false -> {
+            n2: int64 <- best_u(w.cube, 0, 2);
+            case n2 < 0 or it >= 3 of {
+                true -> failed(w, 3);
+                false -> swap_edges(step(w, 5, lessons@match_two(), uturn(n2)), it)
+            }
+        }
+    }
+}
+
+fn swap_edges(w: { cube: string, plan: string, err: int64 }, it: int64) -> { cube: string, plan: string, err: int64 } {
+    r: string <- pick_y(w.cube, 5, 0);
+    case r == "!" of {
+        true -> top_edges(step(w, 5, lessons@swap_opposite(), edge_alg()), it + 1);
+        false -> top_edges(step(step(w, 5, lessons@hold_matched(), r), 5, lessons@swap_adjacent(), edge_alg()), it + 1)
+    }
+}
+
+// ---- stage 6: the top corners, to their places ----------------------------------------------
+
+fn placed_count(s: string) -> int64 {
+    count(placed(s, 0)) + count(placed(s, 1)) + count(placed(s, 2)) + count(placed(s, 3))
+}
+
+fn cycle_alg() -> string {
+    cube@moves_of("U R U' L' U R' U' L")
+}
+
+fn top_corners(w: { cube: string, plan: string, err: int64 }, it: int64) -> { cube: string, plan: string, err: int64 } {
+    case placed_count(w.cube) == 4 of {
+        true -> w;
+        false -> case it >= 4 of {
+            true -> failed(w, 3);
+            false -> cycle_corners(w, it, pick_y(w.cube, 6, 0))
+        }
+    }
+}
+
+fn cycle_corners(w: { cube: string, plan: string, err: int64 }, it: int64, r: string) -> { cube: string, plan: string, err: int64 } {
+    case r == "!" of {
+        true -> top_corners(step(w, 6, lessons@cycle_any(), cycle_alg()), it + 1);
+        false -> top_corners(step(step(w, 6, lessons@hold_corner(), r), 6, lessons@cycle_three(), cycle_alg()), it + 1)
+    }
+}
+
+// ---- stage 7: the top corners, twisted right ------------------------------------------------
+
+fn twist_alg() -> string {
+    cube@moves_of("R' D' R D R' D' R D")
+}
+
+// Twists the top front-right corner until its top sticker has the top's colour.
+fn twist_here(w: { cube: string, plan: string, err: int64 }, n: int64) -> { cube: string, plan: string, err: int64 } {
+    case cube@ok(w.cube, 8) of {
+        true -> w;
+        false -> case n >= 2 of {
+            true -> failed(w, 4);
+            false -> twist_here(step(w, 7, lessons@twist(n, cube@at(w.cube, 4)), twist_alg()), n + 1)
+        }
+    }
+}
+
+// The turn of the top that brings the next twisted corner to the front-right: U, U2, U'.
+fn next_u(s: string, n: int64) -> string {
+    case n >= 2 of {
+        true -> "C";
+        false -> case cube@ok(cube@run(s, cube@letter(n)), 8) of {
+            true -> next_u(s, n + 1);
+            false -> cube@letter(n)
+        }
+    }
+}
+
+fn tops_ok(s: string) -> boolean {
+    cube@ok(s, 0) and cube@ok(s, 2) and cube@ok(s, 6) and cube@ok(s, 8)
+}
+
+fn last_turn(w: { cube: string, plan: string, err: int64 }, n: int64) -> { cube: string, plan: string, err: int64 } {
+    case n >= 4 of {
+        true -> failed(w, 4);
+        false -> case cube@all_ok(cube@run(w.cube, uturn(n))) of {
+            true -> step(w, 7, lessons@last_turn(), uturn(n));
+            false -> last_turn(w, n + 1)
+        }
+    }
+}
+
+fn twists(w: { cube: string, plan: string, err: int64 }, it: int64) -> { cube: string, plan: string, err: int64 } {
+    w1: { cube: string, plan: string, err: int64 } <- twist_here(w, 0);
+    case w1.err != 0 of {
+        true -> w1;
+        false -> case tops_ok(w1.cube) of {
+            true -> last_turn(w1, 0);
+            false -> case it >= 4 of {
+                true -> failed(w1, 4);
+                false -> twists(step(w1, 7, lessons@next_corner(cube@at(w1.cube, 4)), next_u(w1.cube, 0)), it + 1)
+            }
+        }
+    }
+}
+
+// ---- the whole method -----------------------------------------------------------------------
+
+fn stages(w: { cube: string, plan: string, err: int64 }, stage: int64) -> { cube: string, plan: string, err: int64 } {
+    case w.err != 0 of {
+        true -> w;
+        false -> case stage of {
+            1 -> stages(cross(w, 0), 2);
+            2 -> stages(corners(w, 0), 3);
+            3 -> stages(middle(w, 0), 4);
+            4 -> stages(top_cross(w, 0), 5);
+            5 -> stages(top_edges(w, 0), 6);
+            6 -> stages(top_corners(w, 0), 7);
+            7 -> stages(twists(w, 0), 8);
+            _: int64 -> case cube@all_ok(w.cube) of {
+                true -> w;
+                false -> failed(w, 1)
+            }
+        }
+    }
+}
+
+// The lesson for a cube that complaint has nothing to say about.
+fn solve(c: string) -> { cube: string, plan: string, err: int64 } {
+    stages(mk(c, "", 0), 1)
+}
+
+// ---- what is wrong with a cube, before the method is tried ------------------------------------
+
+fn count_of(s: string, code: int64, i: int64) -> int64 {
+    case i >= 54 of {
+        true -> 0;
+        false -> count(cube@at(s, i) == code) + count_of(s, code, i + 1)
+    }
+}
+
+fn colour_code(n: int64) -> int64 {
+    cube@at("WRGYOB", n)
+}
+
+// The face whose centre has colour code, or -1.
+fn face_with(s: string, code: int64, f: int64) -> int64 {
+    case f >= 6 of {
+        true -> 0 - 1;
+        false -> case cube@at(s, f * 9 + 4) == code of {
+            true -> f;
+            false -> face_with(s, code, f + 1)
+        }
+    }
+}
+
+fn bad_count(s: string, n: int64) -> string {
+    case n >= 6 of {
+        true -> "";
+        false -> case count_of(s, colour_code(n), 0) == 9 of {
+            true -> bad_count(s, n + 1);
+            false -> lessons@wrong_count(colour_code(n), count_of(s, colour_code(n), 0))
+        }
+    }
+}
+
+fn bad_centre(s: string, n: int64) -> string {
+    case n >= 6 of {
+        true -> "";
+        false -> case face_with(s, colour_code(n), 0) < 0 of {
+            true -> lessons@no_centre(colour_code(n));
+            false -> bad_centre(s, n + 1)
+        }
+    }
+}
+
+// Whether two colours cannot be on one piece: the same colour, or the colours of opposite faces.
+fn clash(s: string, a: int64, b: int64) -> boolean {
+    a == b or (face_with(s, a, 0) + 3) % 6 == face_with(s, b, 0)
+}
+
+fn bad_edge(s: string, i: int64) -> string {
+    case i >= 54 of {
+        true -> "";
+        false -> case cube@partner(i) > i and clash(s, cube@at(s, i), cube@at(s, cube@partner(i))) of {
+            true -> lessons@no_such_edge(i / 9, cube@partner(i) / 9, cube@at(s, i), cube@at(s, cube@partner(i)));
+            false -> bad_edge(s, i + 1)
+        }
+    }
+}
+
+fn bad_corner(s: string, p: int64) -> string {
+    case p >= 8 of {
+        true -> "";
+        false -> {
+            x: int64 <- cube@at(s, cube@corner_sticker(p, 0));
+            y: int64 <- cube@at(s, cube@corner_sticker(p, 1));
+            z: int64 <- cube@at(s, cube@corner_sticker(p, 2));
+            case clash(s, x, y) or clash(s, y, z) or clash(s, x, z) of {
+                true -> lessons@no_such_corner(cube@corner_sticker(p, 0) / 9, cube@corner_sticker(p, 1) / 9, cube@corner_sticker(p, 2) / 9);
+                false -> bad_corner(s, p + 1)
+            }
+        }
+    }
+}
+
+fn first_said(a: string, b: string) -> string {
+    case a == "" of {
+        true -> b;
+        false -> a
+    }
+}
+
+// What is plainly wrong with the stickers as painted, or "" when the method can be tried: grey
+// stickers, a colour with more or fewer than nine, two centres alike, a piece no cube has.
+fn complaint(s: string) -> string {
+    grey: int64 <- count_of(s, 46, 0);
+    case grey > 0 of {
+        true -> lessons@still_grey(grey);
+        false -> first_said(first_said(bad_count(s, 0), bad_centre(s, 0)), first_said(bad_edge(s, 0), bad_corner(s, 0)))
+    }
+}

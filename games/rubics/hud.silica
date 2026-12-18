@@ -1,0 +1,74 @@
+// hud: the window around the picture, as gui commands, and the ids the program gives its parts.
+// It is pure: it only writes commands down, and the game actor sends them.
+//
+//    1 the window     3 the title        10 Solve      14 Scramble        90 the frame timer (16 ms)
+//    2 the canvas     4 the idea         11 Back       15 Solved cube     91 the self-test's time limit
+//    7 the column     5 the step         12 Next       16 Blank cube
+//                     6 the next move    13 Play       17 Reset view
+module hud;
+
+use gui;
+use view;
+
+export window_id/0;
+export canvas_id/0;
+export timer_id/0;
+export limit_id/0;
+export solve_id/0;
+export back_id/0;
+export next_id/0;
+export play_id/0;
+export scramble_id/0;
+export solved_id/0;
+export blank_id/0;
+export view_id/0;
+export interface/0;
+export words/5;
+
+fn window_id() -> int64 { 1 }
+fn canvas_id() -> int64 { 2 }
+fn timer_id() -> int64 { 90 }
+fn limit_id() -> int64 { 91 }
+fn solve_id() -> int64 { 10 }
+fn back_id() -> int64 { 11 }
+fn next_id() -> int64 { 12 }
+fn play_id() -> int64 { 13 }
+fn scramble_id() -> int64 { 14 }
+fn solved_id() -> int64 { 15 }
+fn blank_id() -> int64 { 16 }
+fn view_id() -> int64 { 17 }
+
+fn buttons() -> string {
+    lesson: string <- gui@join4(gui@button(solve_id(), "Solve"), gui@button(back_id(), "◀ Back"), gui@button(next_id(), "Next ▶"), gui@button(play_id(), "Play"));
+    cubes: string <- gui@join4(gui@button(scramble_id(), "Scramble"), gui@button(solved_id(), "Solved cube"), gui@button(blank_id(), "Blank cube"), gui@button(view_id(), "Reset view"));
+    gui@row(0, 8, gui@join3(lesson, gui@spacer(), cubes))
+}
+
+// The window: the canvas, four lines of words under it and a row of buttons, on a dark
+// background. The canvas takes the keyboard, and the frame timer starts.
+fn interface() -> string {
+    lines: string <- gui@padded(10, gui@column(0, 6, gui@join5(gui@label(3, ""), gui@label(4, ""), gui@label(5, ""), gui@label(6, ""), buttons())));
+    body: string <- gui@column(7, 0, concat(gui@canvas(canvas_id(), view@width(), view@height()), lines));
+    looks: string <- gui@join8(
+        gui@set_font(3, 15, true), gui@set_color(3, 0xF2F2ECFF), gui@set_size(3, 0 - 1, 20),
+        gui@set_font(4, 12, false), gui@set_color(4, 0x9AA3ACFF), gui@set_size(4, 0 - 1, 48),
+        gui@join3(gui@set_font(5, 13, false), gui@set_color(5, 0xFFE9A0FF), gui@set_size(5, 0 - 1, 52)),
+        gui@join3(gui@set_font(6, 12, false), gui@set_color(6, 0xF2F2ECFF), gui@set_size(6, 0 - 1, 18)));
+    gui@join8(
+        gui@set_app_name("Rubics"),
+        gui@window(window_id(), "Rubics: paint your cube, and learn to solve it", view@width(), view@height() + 220, body),
+        gui@set_resizable(window_id(), false),
+        gui@set_color(7, view@background()),
+        gui@set_color(canvas_id(), view@background()),
+        looks,
+        gui@focus(canvas_id()),
+        gui@timer(timer_id(), 16, true))
+}
+
+// The four lines and the Play button's title.
+fn words(title: string, idea: string, note: string, next: string, playing: boolean) -> string {
+    gui@join5(gui@set_text(3, title), gui@set_text(4, idea), gui@set_text(5, note), gui@set_text(6, next), gui@set_text(play_id(), case playing of {
+        true -> "Pause";
+        false -> "Play"
+    }))
+}
