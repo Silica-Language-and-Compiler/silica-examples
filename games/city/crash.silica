@@ -1,0 +1,179 @@
+// crash: what happens when the player meets a car of the traffic. It is pure.
+//
+// A car is two circles of 1 m, one over each axle; the player is one circle. Where they overlap
+// there is a blow along the line between the two centres, and it is shared as between two
+// bodies of the same weight that bounce a little (a quarter of the closing speed comes back):
+// the player loses what the car gains. The car slides off with it (traffic.silica rubs the
+// slide away and brings the driver back to the lane), and it spins when it was struck over one
+// axle and across its length. A car that drives into the player shoves them the same way.
+//
+// A person weighs nothing beside a car: on foot the player is pushed aside and the car is not
+// moved. Above 2 m (in the air, on a roof) nothing meets.
+//
+// Both sides of a blow are worked out from the same player and the same cars, the cars as
+// traffic@step left them: `player_after` gives the player, `cars_after` the cars.
+module crash;
+
+use maths;
+use player;
+use traffic;
+
+export player_after/2;
+export cars_after/2;
+
+fn no_touch() -> { hit: boolean, nx: float64, nz: float64, depth: float64, lever: float64 } {
+    { hit: false, nx: 0.0, nz: 0.0, depth: 0.0, lever: 0.0 }
+}
+
+// Whether the point (px, pz) is within `reach` of (cx, cz): the way from there to the point,
+// and how deep it is in. lever says which axle the circle is over.
+fn circle_touch(at: { x: float64, z: float64 }, cx: float64, cz: float64, reach: float64, lever: float64) -> { hit: boolean, nx: float64, nz: float64, depth: float64, lever: float64 } {
+    dx: float64 <- at.x - cx;
+    dz: float64 <- at.z - cz;
+    d2: float64 <- dx * dx + dz * dz;
+    case d2 >= reach * reach or d2 < 0.000001 of {
+        true -> no_touch();
+        false -> {
+            d: float64 <- maths@root(d2);
+            out: { hit: boolean, nx: float64, nz: float64, depth: float64, lever: float64 } <- { hit: true, nx: dx / d, nz: dz / d, depth: reach - d, lever: lever };
+            out
+        }
+    }
+}
+
+fn deeper(a: { hit: boolean, nx: float64, nz: float64, depth: float64, lever: float64 }, b: { hit: boolean, nx: float64, nz: float64, depth: float64, lever: float64 }) -> { hit: boolean, nx: float64, nz: float64, depth: float64, lever: float64 } {
+    case a.depth >= b.depth of {
+        true -> a;
+        false -> b
+    }
+}
+
+fn spot(x: float64, z: float64) -> { x: float64, z: float64 } {
+    { x: x, z: z }
+}
+
+// Where the player touches the car, if they do: the deeper of the two circles.
+fn touch(p: { mode: int64, x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, steer: float64 }, c: { x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }) -> { hit: boolean, nx: float64, nz: float64, depth: float64, lever: float64 } {
+    a: float64 <- traffic@facing(c);
+    ax: float64 <- maths@cosine(a) * 1.1;
+    az: float64 <- maths@sine(a) * 1.1;
+    reach: float64 <- player@radius(p.mode) + 1.0;
+    front: { hit: boolean, nx: float64, nz: float64, depth: float64, lever: float64 } <- circle_touch(spot(p.x, p.z), c.x + ax, c.z + az, reach, 1.1);
+    rear: { hit: boolean, nx: float64, nz: float64, depth: float64, lever: float64 } <- circle_touch(spot(p.x, p.z), c.x - ax, c.z - az, reach, -1.1);
+    case p.y < 2.0 of {
+        true -> deeper(front, rear);
+        false -> no_touch()
+    }
+}
+
+// The car's speed east and south: along its road, and its slide.
+fn car_vx(c: { x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }) -> float64 {
+    drive: float64 <- case c.axis == 0 of {
+        true -> c.v * maths@whole(c.dir);
+        false -> 0.0
+    };
+    out: float64 <- drive + c.kx;
+    out
+}
+
+fn car_vz(c: { x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }) -> float64 {
+    drive: float64 <- case c.axis == 0 of {
+        true -> 0.0;
+        false -> c.v * maths@whole(c.dir)
+    };
+    out: float64 <- drive + c.kz;
+    out
+}
+
+// How fast the two close along the line of the blow; 0 when they part.
+fn closing(p: { mode: int64, x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, steer: float64 }, c: { x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }, t: { hit: boolean, nx: float64, nz: float64, depth: float64, lever: float64 }) -> float64 {
+    vx: float64 <- maths@cosine(p.heading) * p.speed - car_vx(c);
+    vz: float64 <- maths@sine(p.heading) * p.speed - car_vz(c);
+    along: float64 <- vx * t.nx + vz * t.nz;
+    out: float64 <- case along < 0.0 of {
+        true -> 0.0 - along;
+        false -> 0.0
+    };
+    out
+}
+
+// The share of a blow the player takes: all of it on foot, half otherwise.
+fn share(p: { mode: int64, x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, steer: float64 }) -> float64 {
+    case p.mode == 0 of {
+        true -> 1.0;
+        false -> 0.5
+    }
+}
+
+// ---- the player's side ----------------------------------------------------------------------
+
+// The player after one car: moved out of it by their share, and their speed changed by their
+// share of the blow, as much of it as lies along the way they face.
+fn struck(p: { mode: int64, x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, steer: float64 }, c: { x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }, t: { hit: boolean, nx: float64, nz: float64, depth: float64, lever: float64 }) -> { mode: int64, x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, steer: float64 } {
+    w: float64 <- share(p);
+    blow: float64 <- closing(p, c, t) * 1.25 * w;
+    ahead: float64 <- t.nx * maths@cosine(p.heading) + t.nz * maths@sine(p.heading);
+    out: { mode: int64, x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, steer: float64 } <- { mode: p.mode, x: p.x + t.nx * t.depth * w, y: p.y, z: p.z + t.nz * t.depth * w, heading: p.heading, speed: p.speed + blow * ahead, vy: p.vy, steer: p.steer };
+    out
+}
+
+fn met(p: { mode: int64, x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, steer: float64 }, c: { x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }) -> { mode: int64, x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, steer: float64 } {
+    t: { hit: boolean, nx: float64, nz: float64, depth: float64, lever: float64 } <- touch(p, c);
+    case t.hit of {
+        true -> struck(p, c, t);
+        false -> p
+    }
+}
+
+fn player_after(p: { mode: int64, x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, steer: float64 }, cars: List[{ x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }, mem(normal)]) -> { mode: int64, x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, steer: float64 } {
+    case cars of {
+        []: List[{ x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }, mem(normal)] -> p;
+        [c: { x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }, rest: List[{ x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }, mem(normal)]] -> player_after(met(p, c), rest)
+    }
+}
+
+// ---- the cars' side -------------------------------------------------------------------------
+
+// The car after the player: moved out by half, knocked by half the blow, and spun by the part
+// of it that goes across the car at the axle it met. The driver's own speed is kept for the
+// slide to carry, and the driver brakes.
+fn knocked(p: { mode: int64, x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, steer: float64 }, c: { x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }, t: { hit: boolean, nx: float64, nz: float64, depth: float64, lever: float64 }) -> { x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 } {
+    blow: float64 <- closing(p, c, t) * 0.625;
+    a: float64 <- traffic@facing(c);
+    across: float64 <- maths@cosine(a) * t.nz - maths@sine(a) * t.nx;
+    twist: float64 <- c.spin - t.lever * blow * across / 1.6;
+    half: float64 <- t.depth * 0.5;
+    out: { x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 } <- { x: c.x - t.nx * half, z: c.z - t.nz * half, axis: c.axis, dir: c.dir, v: c.v, tint: c.tint, lane: c.lane, yaw: c.yaw, kx: c.kx - t.nx * blow, kz: c.kz - t.nz * blow, spin: maths@clamp(twist, -6.0, 6.0) };
+    out
+}
+
+fn shoved(p: { mode: int64, x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, steer: float64 }, c: { x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }) -> { x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 } {
+    t: { hit: boolean, nx: float64, nz: float64, depth: float64, lever: float64 } <- touch(p, c);
+    case t.hit and p.mode != 0 of {
+        true -> knocked(p, c, t);
+        false -> c
+    }
+}
+
+fn no_cars() -> List[{ x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }, mem(normal)] {
+    sequence proc[mem(normal)]
+        none: List[{ x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }, mem(normal)] <- empty[{ x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }, mem(normal)]()
+    produces
+        pure none
+    end
+}
+
+fn car_first(c: { x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }, rest: List[{ x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }, mem(normal)]) -> List[{ x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }, mem(normal)] {
+    sequence proc[mem(normal)]
+        all: List[{ x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }, mem(normal)] <- prepend[{ x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }, mem(normal)](c, rest)
+    produces
+        pure all
+    end
+}
+
+fn cars_after(p: { mode: int64, x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, steer: float64 }, cars: List[{ x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }, mem(normal)]) -> List[{ x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }, mem(normal)] {
+    case cars of {
+        []: List[{ x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }, mem(normal)] -> no_cars();
+        [c: { x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }, rest: List[{ x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }, mem(normal)]] -> car_first(shoved(p, c), cars_after(p, rest))
+    }
+}

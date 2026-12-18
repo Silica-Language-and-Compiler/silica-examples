@@ -1,0 +1,269 @@
+// camera: where the eye is, and the numbers the GPU is given for each frame. It is pure.
+//
+// The camera is a record { kind, yaw, pitch, zoom, ex, ey, ez, lx, ly, lz, drag, mx, my }. kind
+// is one of four views: 0 behind the player, 1 low and close behind, 2 from high above, 3 from
+// the player's own eyes. A drag of the mouse turns the view about the player (yaw) and raises or
+// lowers it (pitch); scrolling changes zoom. (ex, ey, ez) is where the eye is now and (lx, ly,
+// lz) the point it looks at: they move toward where they should be by a part that depends on the
+// time that has passed, so the view swings out a little in a turn and falls back a little at
+// speed, and does so the same whether frames come fast or slowly.
+//
+// A view from behind is never from inside a building: the eye comes in along its line to the
+// player until it is in the open.
+module camera;
+
+use maths;
+use city;
+
+export start/1;
+export target/2;
+export glide/3;
+export eased/3;
+export pressed/3;
+export dragged/3;
+export released/1;
+export zoomed/2;
+export cycled/1;
+export kind_name/1;
+export frame/5;
+export player_floats/5;
+
+fn spot(ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64) -> { ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64 } {
+    { ex: ex, ey: ey, ez: ez, lx: lx, ly: ly, lz: lz }
+}
+
+fn point(x: float64, y: float64, z: float64) -> { x: float64, y: float64, z: float64 } {
+    { x: x, y: y, z: z }
+}
+
+fn kind_name(kind: int64) -> string {
+    case kind of {
+        0 -> "behind";
+        1 -> "low";
+        2 -> "from above";
+        _: int64 -> "from the seat"
+    }
+}
+
+// How far behind the player the eye sits, the height it looks at, and the height of the player's
+// own eyes, for each way of moving.
+fn reach(mode: int64) -> float64 {
+    case mode of {
+        0 -> 4.3;
+        1 -> 6.8;
+        _: int64 -> 13.0
+    }
+}
+
+fn chest(mode: int64) -> float64 {
+    case mode of {
+        0 -> 1.4;
+        1 -> 1.1;
+        _: int64 -> 1.7
+    }
+}
+
+fn eyes(mode: int64) -> float64 {
+    case mode of {
+        0 -> 1.62;
+        1 -> 1.22;
+        _: int64 -> 1.8
+    }
+}
+
+// How much of the way from a (the player) to b (the eye) is in the open, tried at eight points.
+fn open_part(a: { x: float64, y: float64, z: float64 }, b: { x: float64, y: float64, z: float64 }, i: int64) -> float64 {
+    part: float64 <- maths@whole(i) / 8.0;
+    before: float64 <- maths@whole(i - 1) / 8.0;
+    case i > 8 of {
+        true -> 1.0;
+        false -> case city@inside(a.x + (b.x - a.x) * part, a.y + (b.y - a.y) * part, a.z + (b.z - a.z) * part) of {
+            true -> maths@most(before, 0.06);
+            false -> open_part(a, b, i + 1)
+        }
+    }
+}
+
+// Behind the player by dist metres, pitch radians up, looking at them.
+fn behind(c: { kind: int64, yaw: float64, pitch: float64, zoom: float64, ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, drag: boolean, mx: int64, my: int64 }, p: { mode: int64, x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, steer: float64 }, dist: float64, pitch: float64) -> { ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64 } {
+    turned: float64 <- p.heading + c.yaw;
+    flat: float64 <- dist * maths@cosine(pitch);
+    ty: float64 <- p.y + chest(p.mode);
+    wx: float64 <- p.x - maths@cosine(turned) * flat;
+    wy: float64 <- ty + dist * maths@sine(pitch) + 0.3;
+    wz: float64 <- p.z - maths@sine(turned) * flat;
+    k: float64 <- open_part(point(p.x, ty, p.z), point(wx, wy, wz), 1);
+    out: { ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64 } <- spot(p.x + (wx - p.x) * k, ty + (wy - ty) * k, p.z + (wz - p.z) * k, p.x, ty, p.z);
+    out
+}
+
+// From the player's own eyes, looking where they face.
+fn seat(c: { kind: int64, yaw: float64, pitch: float64, zoom: float64, ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, drag: boolean, mx: int64, my: int64 }, p: { mode: int64, x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, steer: float64 }) -> { ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64 } {
+    turned: float64 <- p.heading + c.yaw;
+    tilt: float64 <- 0.24 - c.pitch;
+    fx: float64 <- maths@cosine(turned);
+    fz: float64 <- maths@sine(turned);
+    ex: float64 <- p.x + fx * 0.25;
+    ey: float64 <- p.y + eyes(p.mode);
+    ez: float64 <- p.z + fz * 0.25;
+    far: float64 <- maths@cosine(tilt) * 10.0;
+    out: { ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64 } <- spot(ex, ey, ez, ex + fx * far, ey + maths@sine(tilt) * 10.0, ez + fz * far);
+    out
+}
+
+// Where the eye should be.
+fn target(c: { kind: int64, yaw: float64, pitch: float64, zoom: float64, ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, drag: boolean, mx: int64, my: int64 }, p: { mode: int64, x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, steer: float64 }) -> { ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64 } {
+    dist: float64 <- reach(p.mode) * c.zoom;
+    close: float64 <- dist * 0.55;
+    low: float64 <- c.pitch * 0.3;
+    high: float64 <- dist * 5.0 + 25.0;
+    out: { ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64 } <- case c.kind of {
+        0 -> behind(c, p, dist, c.pitch);
+        1 -> behind(c, p, close, low);
+        2 -> behind(c, p, high, 1.05);
+        _: int64 -> seat(c, p)
+    };
+    out
+}
+
+fn start(p: { mode: int64, x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, steer: float64 }) -> { kind: int64, yaw: float64, pitch: float64, zoom: float64, ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, drag: boolean, mx: int64, my: int64 } {
+    c: { kind: int64, yaw: float64, pitch: float64, zoom: float64, ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, drag: boolean, mx: int64, my: int64 } <- { kind: 0, yaw: 0.0, pitch: 0.24, zoom: 1.0, ex: 0.0, ey: 0.0, ez: 0.0, lx: 0.0, ly: 0.0, lz: 0.0, drag: false, mx: 0, my: 0 };
+    t: { ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64 } <- target(c, p);
+    { kind: 0, yaw: 0.0, pitch: 0.24, zoom: 1.0, ex: t.ex, ey: t.ey, ez: t.ez, lx: t.lx, ly: t.ly, lz: t.lz, drag: false, mx: 0, my: 0 }
+}
+
+fn toward(c: float64, t: float64, k: float64) -> float64 {
+    c + (t - c) * k
+}
+
+// The eye dt seconds closer to t: the part of the way is r dt / (1 + r dt), which is about a quarter in
+// 1/60 s for the eye (r = 22) and three fifths for the point looked at (r = 90), and never
+// overshoots however long dt is. From the seat, and after a jump of the view (a new view, a
+// restart), it goes all the way at once.
+fn glide(c: { kind: int64, yaw: float64, pitch: float64, zoom: float64, ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, drag: boolean, mx: int64, my: int64 }, t: { ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64 }, dt: float64) -> { kind: int64, yaw: float64, pitch: float64, zoom: float64, ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, drag: boolean, mx: int64, my: int64 } {
+    gap: float64 <- maths@absolute(t.ex - c.ex) + maths@absolute(t.ey - c.ey) + maths@absolute(t.ez - c.ez);
+    direct: boolean <- c.kind == 3 or gap > 60.0;
+    pull: float64 <- dt * 22.0;
+    draw: float64 <- dt * 90.0;
+    k: float64 <- case direct of {
+        true -> 1.0;
+        false -> pull / (1.0 + pull)
+    };
+    kl: float64 <- case direct of {
+        true -> 1.0;
+        false -> draw / (1.0 + draw)
+    };
+    out: { kind: int64, yaw: float64, pitch: float64, zoom: float64, ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, drag: boolean, mx: int64, my: int64 } <- { kind: c.kind, yaw: c.yaw, pitch: c.pitch, zoom: c.zoom, ex: toward(c.ex, t.ex, k), ey: toward(c.ey, t.ey, k), ez: toward(c.ez, t.ez, k), lx: toward(c.lx, t.lx, kl), ly: toward(c.ly, t.ly, kl), lz: toward(c.lz, t.lz, kl), drag: c.drag, mx: c.mx, my: c.my };
+    out
+}
+
+fn turned_to(c: { kind: int64, yaw: float64, pitch: float64, zoom: float64, ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, drag: boolean, mx: int64, my: int64 }, yaw: float64, pitch: float64) -> { kind: int64, yaw: float64, pitch: float64, zoom: float64, ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, drag: boolean, mx: int64, my: int64 } {
+    { kind: c.kind, yaw: yaw, pitch: pitch, zoom: c.zoom, ex: c.ex, ey: c.ey, ez: c.ez, lx: c.lx, ly: c.ly, lz: c.lz, drag: c.drag, mx: c.mx, my: c.my }
+}
+
+fn held_at(c: { kind: int64, yaw: float64, pitch: float64, zoom: float64, ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, drag: boolean, mx: int64, my: int64 }, drag: boolean, mx: int64, my: int64) -> { kind: int64, yaw: float64, pitch: float64, zoom: float64, ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, drag: boolean, mx: int64, my: int64 } {
+    { kind: c.kind, yaw: c.yaw, pitch: c.pitch, zoom: c.zoom, ex: c.ex, ey: c.ey, ez: c.ez, lx: c.lx, ly: c.ly, lz: c.lz, drag: drag, mx: mx, my: my }
+}
+
+// While the player moves and the mouse is up, the view swings back behind them.
+fn eased(c: { kind: int64, yaw: float64, pitch: float64, zoom: float64, ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, drag: boolean, mx: int64, my: int64 }, speed: float64, dt: float64) -> { kind: int64, yaw: float64, pitch: float64, zoom: float64, ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, drag: boolean, mx: int64, my: int64 } {
+    back: float64 <- c.yaw / (1.0 + dt * 1.8);
+    case c.drag or maths@absolute(speed) < 3.0 of {
+        true -> c;
+        false -> turned_to(c, back, c.pitch)
+    }
+}
+
+fn pressed(c: { kind: int64, yaw: float64, pitch: float64, zoom: float64, ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, drag: boolean, mx: int64, my: int64 }, x: int64, y: int64) -> { kind: int64, yaw: float64, pitch: float64, zoom: float64, ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, drag: boolean, mx: int64, my: int64 } {
+    held_at(c, true, x, y)
+}
+
+// A drag turns the view: 0.006 radians a point sideways, 0.004 up and down.
+fn dragged(c: { kind: int64, yaw: float64, pitch: float64, zoom: float64, ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, drag: boolean, mx: int64, my: int64 }, x: int64, y: int64) -> { kind: int64, yaw: float64, pitch: float64, zoom: float64, ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, drag: boolean, mx: int64, my: int64 } {
+    yaw: float64 <- maths@wrap(c.yaw + maths@whole(x - c.mx) * 0.006);
+    pitch: float64 <- c.pitch + maths@whole(y - c.my) * 0.004;
+    case c.drag of {
+        true -> held_at(turned_to(c, yaw, maths@clamp(pitch, -0.05, 1.25)), true, x, y);
+        false -> c
+    }
+}
+
+fn released(c: { kind: int64, yaw: float64, pitch: float64, zoom: float64, ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, drag: boolean, mx: int64, my: int64 }) -> { kind: int64, yaw: float64, pitch: float64, zoom: float64, ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, drag: boolean, mx: int64, my: int64 } {
+    held_at(c, false, 0, 0)
+}
+
+fn zoomed(c: { kind: int64, yaw: float64, pitch: float64, zoom: float64, ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, drag: boolean, mx: int64, my: int64 }, factor: float64) -> { kind: int64, yaw: float64, pitch: float64, zoom: float64, ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, drag: boolean, mx: int64, my: int64 } {
+    zoom: float64 <- c.zoom * factor;
+    { kind: c.kind, yaw: c.yaw, pitch: c.pitch, zoom: maths@clamp(zoom, 0.5, 3.0), ex: c.ex, ey: c.ey, ez: c.ez, lx: c.lx, ly: c.ly, lz: c.lz, drag: c.drag, mx: c.mx, my: c.my }
+}
+
+// The next of the four views, from straight behind.
+fn cycled(c: { kind: int64, yaw: float64, pitch: float64, zoom: float64, ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, drag: boolean, mx: int64, my: int64 }) -> { kind: int64, yaw: float64, pitch: float64, zoom: float64, ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, drag: boolean, mx: int64, my: int64 } {
+    { kind: (c.kind + 1) % 4, yaw: 0.0, pitch: 0.24, zoom: c.zoom, ex: c.ex, ey: c.ey, ez: c.ez, lx: c.lx, ly: c.ly, lz: c.lz, drag: false, mx: 0, my: 0 }
+}
+
+// ---- for the GPU ----------------------------------------------------------------------------
+
+fn flag(on: boolean) -> float64 {
+    case on of {
+        true -> 1.0;
+        false -> 0.0
+    }
+}
+
+// The 16 numbers of kernels' frame (see `render` there). Places are in metres from the corner
+// of the player's cell, since a float32 cannot hold a place 40 km out to the millimetre; the
+// cell's own two numbers go with them.
+fn frame(c: { kind: int64, yaw: float64, pitch: float64, zoom: float64, ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, drag: boolean, mx: int64, my: int64 }, p: { mode: int64, x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, steer: float64 }, e: { tod: float64, tod_to: int64, chart: boolean, secs: float64, last_ns: int64, pace_ns: int64, debt_ns: int64, ticks: int64 }, phase: float64, things: int64) -> List[float64, mem(normal)] {
+    ocx: int64 <- city@cell_of(p.x);
+    ocz: int64 <- city@cell_of(p.z);
+    ox: float64 <- maths@whole(ocx * 20);
+    oz: float64 <- maths@whole(ocz * 20);
+    fov: float64 <- case c.kind == 3 of {
+        true -> 74.0;
+        false -> 60.0
+    };
+    sequence proc[mem(normal)]
+        all: List[float64, mem(normal)] <- [c.ex - ox, c.ey, c.ez - oz, c.lx - ox, c.ly, c.lz - oz, fov, e.secs, maths@whole(ocx), maths@whole(ocz), e.tod, phase, flag(e.chart), p.heading, flag(c.kind == 3), maths@whole(things)]
+    produces
+        pure all
+    end
+}
+
+// What the player looks like: a person, a car or a helicopter.
+fn shape(mode: int64) -> float64 {
+    case mode of {
+        0 -> 3.0;
+        1 -> 1.0;
+        _: int64 -> 2.0
+    }
+}
+
+// The last of a thing's 8 floats: a person's stride goes with the ground they cover, and the
+// rotor turns with the clock.
+fn extra(p: { mode: int64, x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, steer: float64 }, e: { tod: float64, tod_to: int64, chart: boolean, secs: float64, last_ns: int64, pace_ns: int64, debt_ns: int64, ticks: int64 }) -> float64 {
+    stride: float64 <- (p.x + p.z) * 2.4;
+    spin: float64 <- e.secs * 21.0;
+    out: float64 <- case p.mode of {
+        0 -> maths@wrap(stride);
+        1 -> 0.0;
+        _: int64 -> maths@wrap(spin)
+    };
+    out
+}
+
+// The kernel's 8 floats for the player, in metres from (ox, oz), in front of `rest`.
+fn player_floats(p: { mode: int64, x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, steer: float64 }, e: { tod: float64, tod_to: int64, chart: boolean, secs: float64, last_ns: int64, pace_ns: int64, debt_ns: int64, ticks: int64 }, ox: float64, oz: float64, rest: List[float64, mem(normal)]) -> List[float64, mem(normal)] {
+    sequence proc[mem(normal)]
+        l7: List[float64, mem(normal)] <- prepend[float64, mem(normal)](extra(p, e), rest);
+        l6: List[float64, mem(normal)] <- prepend[float64, mem(normal)](0.0, l7);
+        l5: List[float64, mem(normal)] <- prepend[float64, mem(normal)](shape(p.mode), l6);
+        l4: List[float64, mem(normal)] <- prepend[float64, mem(normal)](maths@sine(p.heading), l5);
+        l3: List[float64, mem(normal)] <- prepend[float64, mem(normal)](maths@cosine(p.heading), l4);
+        l2: List[float64, mem(normal)] <- prepend[float64, mem(normal)](p.z - oz, l3);
+        l1: List[float64, mem(normal)] <- prepend[float64, mem(normal)](p.y, l2);
+        l0: List[float64, mem(normal)] <- prepend[float64, mem(normal)](p.x - ox, l1)
+    produces
+        pure l0
+    end
+}

@@ -1,0 +1,409 @@
+// traffic: the other cars. It is pure.
+//
+// A car is a record { x, z, axis, dir, v, tint, lane, yaw, kx, kz, spin }: axis 0 drives along a
+// street (east when dir is 1, west when -1) and axis 1 along an avenue (south or north); v is its
+// speed along its road and tint its paint. Cars keep to the right, in one of the two lanes of
+// their side, and never turn off their road; lane is the line it keeps to, its z on a street
+// and its x on an avenue.
+//
+// The last four are what a blow leaves (crash.silica gives them): (kx, kz) is a speed the car
+// was knocked to, which the tyres rub off at 7 m/s each second; yaw is how far it was turned
+// from its road and spin how fast it still turns. A car that slides bounces off walls, poles
+// and trunks. Once it lies still its driver straightens up and creeps back to the lane.
+//
+// There are 32 of them, and they are always near: a car more than 200 m from the player, along
+// either axis, comes back in 400 m away on the other side. Blocks are 80 m, so it lands on a
+// road again, in its own lane.
+//
+// The signals of every crossing go together, 24 seconds round: the streets have green for 10
+// seconds and amber for 2, then the avenues the same. A car that has no green slows to a stop
+// before the crossing, unless it is too close to stop. It also slows behind the car ahead in its
+// lane, and behind the player when the player is in its way.
+module traffic;
+
+use maths;
+use city;
+
+export fleet/2;
+export parked/2;
+export step/4;
+export signal_phase/1;
+export floats/4;
+export facing/1;
+export loose/1;
+export how_many/1;
+
+fn period() -> float64 { 24.0 }
+
+// Where the signals are in their 24 seconds, at time t.
+fn signal_phase(t: float64) -> float64 {
+    rounds: float64 <- t / period();
+    done: float64 <- maths@whole(maths@floor_of(rounds)) * period();
+    out: float64 <- t - done;
+    out
+}
+
+fn green(axis: int64, phase: float64) -> boolean {
+    case axis == 0 of {
+        true -> phase < 10.0;
+        false -> phase >= 12.0 and phase < 22.0
+    }
+}
+
+// ---- the cars at the start ------------------------------------------------------------------
+
+// Car i, about the player at (px, pz): a road within two blocks, a place along it within 200 m
+// (not right on the player), a direction and a lane.
+fn car(i: int64, px: float64, pz: float64) -> { x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 } {
+    h: int64 <- city@scramble(i, 77, 9);
+    axis: int64 <- i % 2;
+    dir: int64 <- 1 - (i / 2 % 2) * 2;
+    road: int64 <- h % 5 - 2;
+    far: int64 <- (h / 8) % 400 - 200;
+    offset: int64 <- case far > 0 - 12 and far < 12 of {
+        true -> far + 30;
+        false -> far
+    };
+    lane: float64 <- case (h / 4096) % 2 == 0 of {
+        true -> 1.5;
+        false -> 4.5
+    };
+    side: float64 <- maths@whole(dir) * lane;
+    out: { x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 } <- case axis == 0 of {
+        true -> { x: px + maths@whole(offset), z: road_line(pz, road) + side, axis: 0, dir: dir, v: 8.0, tint: 1 + (h / 64) % 7, lane: road_line(pz, road) + side, yaw: 0.0, kx: 0.0, kz: 0.0, spin: 0.0 };
+        false -> { x: road_line(px, road) - side, z: pz + maths@whole(offset), axis: 1, dir: dir, v: 8.0, tint: 1 + (h / 64) % 7, lane: road_line(px, road) - side, yaw: 0.0, kx: 0.0, kz: 0.0, spin: 0.0 }
+    };
+    out
+}
+
+// The middle of the road `road` blocks on from the one nearest to the coordinate a.
+fn road_line(a: float64, road: int64) -> float64 {
+    line_no: int64 <- (city@cell_of(a) + 2) / 4 + road;
+    maths@whole(line_no * 80 + 10)
+}
+
+fn no_cars() -> List[{ x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }, mem(normal)] {
+    sequence proc[mem(normal)]
+        none: List[{ x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }, mem(normal)] <- empty[{ x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }, mem(normal)]()
+    produces
+        pure none
+    end
+}
+
+fn car_first(c: { x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }, rest: List[{ x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }, mem(normal)]) -> List[{ x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }, mem(normal)] {
+    sequence proc[mem(normal)]
+        all: List[{ x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }, mem(normal)] <- prepend[{ x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }, mem(normal)](c, rest)
+    produces
+        pure all
+    end
+}
+
+fn spawn_from(i: int64, px: float64, pz: float64) -> List[{ x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }, mem(normal)] {
+    case i >= 32 of {
+        true -> no_cars();
+        false -> car_first(car(i, px, pz), spawn_from(i + 1, px, pz))
+    }
+}
+
+// One car standing at (x, z), facing east: the self-test drives into it.
+fn parked(x: float64, z: float64) -> List[{ x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }, mem(normal)] {
+    c: { x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 } <- { x: x, z: z, axis: 0, dir: 1, v: 0.0, tint: 1, lane: z, yaw: 0.0, kx: 0.0, kz: 0.0, spin: 0.0 };
+    car_first(c, no_cars())
+}
+
+fn fleet(px: float64, pz: float64) -> List[{ x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }, mem(normal)] {
+    spawn_from(0, px, pz)
+}
+
+fn how_many(cars: List[{ x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }, mem(normal)]) -> int64 {
+    case cars of {
+        []: List[{ x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }, mem(normal)] -> 0;
+        [_c: { x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }, rest: List[{ x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }, mem(normal)]] -> 1 + how_many(rest)
+    }
+}
+
+// ---- a step ---------------------------------------------------------------------------------
+
+// How far along its road a car is, and how far across.
+fn along(c: { x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }) -> float64 {
+    case c.axis == 0 of {
+        true -> c.x;
+        false -> c.z
+    }
+}
+
+fn across(c: { x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }) -> float64 {
+    case c.axis == 0 of {
+        true -> c.z;
+        false -> c.x
+    }
+}
+
+// How far the car's middle is from where it would stop for the next crossing, 3 m short of it;
+// negative when it is past that. Crossings take the first 20 m of every 80.
+fn to_stop(c: { x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }) -> float64 {
+    a: float64 <- along(c);
+    blocks: float64 <- a / 80.0;
+    m: float64 <- a - maths@whole(maths@floor_of(blocks)) * 80.0;
+    out: float64 <- case c.dir > 0 of {
+        true -> 77.0 - m;
+        false -> m - 23.0
+    };
+    out
+}
+
+// The speed the signal allows: all of it on green, or when the car is too close to stop or
+// already over the line; else less and less down to the line.
+fn for_signal(c: { x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }, cruise: float64, phase: float64) -> float64 {
+    d: float64 <- to_stop(c);
+    part: float64 <- d / 12.0;
+    committed: boolean <- d < 0.0 or (d < 4.0 and c.v > 6.0) or d > 30.0;
+    out: float64 <- case green(c.axis, phase) or committed of {
+        true -> cruise;
+        false -> cruise * maths@clamp(part, 0.0, 1.0)
+    };
+    out
+}
+
+// The room in front of c up to a `thing` (x is how far along c's road it is, z how far
+// across) and within `width` of c's line, or `room` if that is less or the thing is not in front.
+fn room_to(c: { x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }, thing: { x: float64, z: float64 }, width: float64, room: float64) -> float64 {
+    ahead: float64 <- (thing.x - along(c)) * maths@whole(c.dir);
+    beside: float64 <- maths@absolute(thing.z - across(c));
+    out: float64 <- case beside < width and ahead > 0.01 and ahead < room of {
+        true -> ahead;
+        false -> room
+    };
+    out
+}
+
+fn room_ahead(c: { x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }, others: List[{ x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }, mem(normal)], room: float64) -> float64 {
+    case others of {
+        []: List[{ x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }, mem(normal)] -> room;
+        [o: { x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }, rest: List[{ x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }, mem(normal)]] -> case o.axis == c.axis and o.dir == c.dir of {
+            true -> room_ahead(c, rest, room_to(c, spot(along(o), across(o)), berth(o), room));
+            false -> room_ahead(c, rest, room)
+        }
+    }
+}
+
+fn spot(x: float64, z: float64) -> { x: float64, z: float64 } {
+    { x: x, z: z }
+}
+
+// The room up to the player, when they are near the ground. The player may stand askew, so
+// they are given more width than a car in its lane.
+fn room_for_player(c: { x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }, p: { mode: int64, x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, steer: float64 }, room: float64) -> float64 {
+    out: float64 <- case p.y > 2.5 of {
+        true -> room;
+        false -> case c.axis == 0 of {
+            true -> room_to(c, spot(p.x, p.z), 2.6, room);
+            false -> room_to(c, spot(p.z, p.x), 2.6, room)
+        }
+    };
+    out
+}
+
+// Whether the car still slides from a blow.
+fn loose(c: { x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }) -> boolean {
+    c.kx * c.kx + c.kz * c.kz > 0.09
+}
+
+// The width to leave for a car ahead: more when it slides or stands askew.
+fn berth(o: { x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }) -> float64 {
+    case loose(o) or maths@absolute(o.yaw) > 0.2 of {
+        true -> 2.6;
+        false -> 1.7
+    }
+}
+
+// The angle the car faces: along its road, turned by its yaw.
+fn facing(c: { x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }) -> float64 {
+    road: float64 <- case c.axis == 0 of {
+        true -> case c.dir > 0 of {
+            true -> 0.0;
+            false -> maths@pi()
+        };
+        false -> maths@pi() / 2.0 * maths@whole(c.dir)
+    };
+    out: float64 <- road + c.yaw;
+    out
+}
+
+// The speed along its road the driver comes to in dt: what the signal and the room ahead
+// allow, less while the car stands askew, and none while it slides.
+fn driven(c: { x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }, all: List[{ x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }, mem(normal)], p: { mode: int64, x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, steer: float64 }, clk: { phase: float64, dt: float64 }) -> float64 {
+    cruise: float64 <- 9.0 + maths@whole(c.tint % 4);
+    room: float64 <- room_for_player(c, p, room_ahead(c, all, 1000.0));
+    spare: float64 <- (room - 6.5) / 8.0;
+    crooked: float64 <- 1.0 - maths@absolute(c.yaw) * 0.8;
+    free: float64 <- maths@least(for_signal(c, cruise, clk.phase), cruise * maths@clamp(spare, 0.0, 1.0)) * maths@clamp(crooked, 0.25, 1.0);
+    allowed: float64 <- case loose(c) of {
+        true -> 0.0;
+        false -> free
+    };
+    faster: float64 <- c.v + clk.dt * 3.0;
+    slower: float64 <- c.v - clk.dt * 9.0;
+    v: float64 <- case c.v < allowed of {
+        true -> maths@least(faster, allowed);
+        false -> maths@most(slower, allowed)
+    };
+    v
+}
+
+// How much of a knock is left after dt of the tyres rubbing: all of it but 7 m/s each second.
+fn rubbed(c: { x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }, dt: float64) -> float64 {
+    k: float64 <- maths@root(c.kx * c.kx + c.kz * c.kz);
+    left: float64 <- (k - dt * 7.0) / k;
+    out: float64 <- case k > 0.3 of {
+        true -> maths@most(left, 0.0);
+        false -> 0.0
+    };
+    out
+}
+
+// The car dt on: along its road at v, and along its knock; turned by its spin. A car that no
+// longer slides straightens up and steers back to its lane as it rolls.
+fn shifted(c: { x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }, v: float64, dt: float64) -> { x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 } {
+    go: float64 <- v * dt * maths@whole(c.dir);
+    keep: float64 <- rubbed(c, dt);
+    mend: float64 <- maths@least(1.5, v * 0.3) * dt;
+    still: float64 <- dt * 0.9;
+    turned: float64 <- maths@wrap(c.yaw + c.spin * dt);
+    yaw: float64 <- case loose(c) of {
+        true -> turned;
+        false -> maths@approach(turned, 0.0, still)
+    };
+    spin: float64 <- c.spin / (1.0 + dt * 3.0);
+    nx: float64 <- c.x + c.kx * dt;
+    nz: float64 <- c.z + c.kz * dt;
+    out: { x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 } <- case c.axis == 0 of {
+        true -> { x: nx + go, z: homing(c, nz, mend), axis: c.axis, dir: c.dir, v: v, tint: c.tint, lane: c.lane, yaw: yaw, kx: c.kx * keep, kz: c.kz * keep, spin: spin };
+        false -> { x: homing(c, nx, mend), z: nz + go, axis: c.axis, dir: c.dir, v: v, tint: c.tint, lane: c.lane, yaw: yaw, kx: c.kx * keep, kz: c.kz * keep, spin: spin }
+    };
+    out
+}
+
+// The car's place across its road, a step nearer its lane unless it slides.
+fn homing(c: { x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }, a: float64, step: float64) -> float64 {
+    out: float64 <- case loose(c) of {
+        true -> a;
+        false -> maths@approach(a, c.lane, step)
+    };
+    out
+}
+
+// A car that slides or stands askew is pushed out of walls, poles and trunks, and a slide
+// bounces off them with a third of its speed.
+fn bounced(c: { x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }) -> { x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 } {
+    body: { x: float64, z: float64, hit: boolean, nx: float64, nz: float64 } <- { x: c.x, z: c.z, hit: false, nx: 0.0, nz: 0.0 };
+    case loose(c) or maths@absolute(c.yaw) > 0.05 of {
+        false -> c;
+        true -> off_walls(c, city@walls(body, 0.0, 1.2))
+    }
+}
+
+fn off_walls(c: { x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }, f: { x: float64, z: float64, hit: boolean, nx: float64, nz: float64 }) -> { x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 } {
+    into: float64 <- c.kx * f.nx + c.kz * f.nz;
+    back: float64 <- case f.hit and into < 0.0 of {
+        true -> into * 1.3;
+        false -> 0.0
+    };
+    out: { x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 } <- { x: f.x, z: f.z, axis: c.axis, dir: c.dir, v: c.v, tint: c.tint, lane: c.lane, yaw: c.yaw, kx: c.kx - f.nx * back, kz: c.kz - f.nz * back, spin: c.spin };
+    out
+}
+
+// How far to shift a coordinate to keep it within 200 m of the player's: 0, or 400 either way.
+fn shift_near(a: float64, pa: float64) -> float64 {
+    out: float64 <- case a - pa > 200.0 of {
+        true -> -400.0;
+        false -> case a - pa < -200.0 of {
+            true -> 400.0;
+            false -> 0.0
+        }
+    };
+    out
+}
+
+// The car kept near the player, its lane with it.
+fn kept(c: { x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }, p: { mode: int64, x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, steer: float64 }) -> { x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 } {
+    sx: float64 <- shift_near(c.x, p.x);
+    sz: float64 <- shift_near(c.z, p.z);
+    side: float64 <- case c.axis == 0 of {
+        true -> sz;
+        false -> sx
+    };
+    out: { x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 } <- { x: c.x + sx, z: c.z + sz, axis: c.axis, dir: c.dir, v: c.v, tint: c.tint, lane: c.lane + side, yaw: c.yaw, kx: c.kx, kz: c.kz, spin: c.spin };
+    out
+}
+
+fn moved(c: { x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }, all: List[{ x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }, mem(normal)], p: { mode: int64, x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, steer: float64 }, clk: { phase: float64, dt: float64 }) -> { x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 } {
+    kept(bounced(shifted(c, driven(c, all, p, clk), clk.dt)), p)
+}
+
+fn step_each(todo: List[{ x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }, mem(normal)], all: List[{ x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }, mem(normal)], p: { mode: int64, x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, steer: float64 }, clk: { phase: float64, dt: float64 }) -> List[{ x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }, mem(normal)] {
+    case todo of {
+        []: List[{ x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }, mem(normal)] -> no_cars();
+        [c: { x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }, rest: List[{ x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }, mem(normal)]] -> car_first(moved(c, all, p, clk), step_each(rest, all, p, clk))
+    }
+}
+
+// Every car a step of dt seconds on, with the signals at `phase`.
+fn step(cars: List[{ x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }, mem(normal)], p: { mode: int64, x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, steer: float64 }, phase: float64, dt: float64) -> List[{ x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }, mem(normal)] {
+    step_each(cars, cars, p, { phase: phase, dt: dt })
+}
+
+// ---- for the GPU ----------------------------------------------------------------------------
+
+// The cosine and sine of where the car faces: exact while it keeps to its road.
+fn facing_x(c: { x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }) -> float64 {
+    case c.yaw == 0.0 of {
+        true -> case c.axis == 0 of {
+            true -> maths@whole(c.dir);
+            false -> 0.0
+        };
+        false -> maths@cosine(facing(c))
+    }
+}
+
+fn facing_z(c: { x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }) -> float64 {
+    case c.yaw == 0.0 of {
+        true -> case c.axis == 0 of {
+            true -> 0.0;
+            false -> maths@whole(c.dir)
+        };
+        false -> maths@sine(facing(c))
+    }
+}
+
+// Whether the car shows its brake lights: it is slower than it likes to go.
+fn braking(c: { x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }) -> float64 {
+    case c.v < 7.0 of {
+        true -> 1.0;
+        false -> 0.0
+    }
+}
+
+// The kernel's 8 floats for a car, in metres from (ox, oz), in front of `rest`.
+fn car_floats(c: { x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }, ox: float64, oz: float64, rest: List[float64, mem(normal)]) -> List[float64, mem(normal)] {
+    sequence proc[mem(normal)]
+        l7: List[float64, mem(normal)] <- prepend[float64, mem(normal)](braking(c), rest);
+        l6: List[float64, mem(normal)] <- prepend[float64, mem(normal)](maths@whole(c.tint), l7);
+        l5: List[float64, mem(normal)] <- prepend[float64, mem(normal)](1.0, l6);
+        l4: List[float64, mem(normal)] <- prepend[float64, mem(normal)](facing_z(c), l5);
+        l3: List[float64, mem(normal)] <- prepend[float64, mem(normal)](facing_x(c), l4);
+        l2: List[float64, mem(normal)] <- prepend[float64, mem(normal)](c.z - oz, l3);
+        l1: List[float64, mem(normal)] <- prepend[float64, mem(normal)](0.0, l2);
+        l0: List[float64, mem(normal)] <- prepend[float64, mem(normal)](c.x - ox, l1)
+    produces
+        pure l0
+    end
+}
+
+// The same for every car.
+fn floats(cars: List[{ x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }, mem(normal)], ox: float64, oz: float64, rest: List[float64, mem(normal)]) -> List[float64, mem(normal)] {
+    case cars of {
+        []: List[{ x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }, mem(normal)] -> rest;
+        [c: { x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }, more: List[{ x: float64, z: float64, axis: int64, dir: int64, v: float64, tint: int64, lane: float64, yaw: float64, kx: float64, kz: float64, spin: float64 }, mem(normal)]] -> car_floats(c, ox, oz, floats(more, ox, oz, rest))
+    }
+}

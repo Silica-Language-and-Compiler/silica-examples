@@ -1,0 +1,204 @@
+// player: how the player moves, on foot, at the wheel and in the air. It is pure.
+//
+// The player is a record { mode, x, y, z, heading, speed, vy, steer }: mode is 0 on foot, 1 in
+// the car and 2 in the helicopter; (x, z) is where they are and y how high their feet (or
+// wheels, or skids) are; heading is the angle they face, 0 east and growing clockwise seen from
+// above (so pi/2 is south); speed is metres a second along the heading, vy upward; steer is the
+// angle of the car's front wheels.
+//
+// The keys are a record of six: fwd, back, left, right, up and down. What they do depends on the
+// mode, and a step goes: the keys move the body, the walls, trunks and poles push it back out
+// (and take speed off it, the more the squarer the blow), and it comes to rest on the ground or
+// on the roof under it. Only the helicopter holds itself up. What happens when it meets a car
+// of the traffic is crash.silica's.
+module player;
+
+use maths;
+use city;
+
+export start/0;
+export in_mode/2;
+export step/3;
+export mode_name/1;
+export radius/1;
+
+// On 6th Street, between Elm and Fir Avenues, in the car, facing east.
+fn start() -> { mode: int64, x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, steer: float64 } {
+    { mode: 1, x: 40030.0, y: 0.0, z: 40014.5, heading: 0.0, speed: 0.0, vy: 0.0, steer: 0.0 }
+}
+
+// The same place and motion in another mode: getting out, getting in, taking off.
+fn in_mode(p: { mode: int64, x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, steer: float64 }, mode: int64) -> { mode: int64, x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, steer: float64 } {
+    { mode: mode, x: p.x, y: p.y, z: p.z, heading: p.heading, speed: maths@clamp(p.speed, -6.0, 44.0), vy: p.vy, steer: 0.0 }
+}
+
+fn mode_name(mode: int64) -> string {
+    case mode of {
+        0 -> "On foot";
+        1 -> "Driving";
+        _: int64 -> "Flying"
+    }
+}
+
+// How wide the body is, for bumping into things.
+fn radius(mode: int64) -> float64 {
+    case mode of {
+        0 -> 0.4;
+        1 -> 1.25;
+        _: int64 -> 1.9
+    }
+}
+
+fn held(key: boolean) -> float64 {
+    case key of {
+        true -> 1.0;
+        false -> 0.0
+    }
+}
+
+fn sign(x: float64) -> float64 {
+    case x < 0.0 of {
+        true -> -1.0;
+        false -> 1.0
+    }
+}
+
+fn gravity() -> float64 { 14.5 }
+
+// ---- the three ways to move -----------------------------------------------------------------
+
+// The car: W pulls up to 44 m/s (the pull fades as it nears that), S brakes and then backs up,
+// Space brakes hard, and the wheels turn less the faster it goes. It turns as a bicycle does:
+// by its speed over its wheelbase times the wheels' angle.
+fn car_pull(p: { mode: int64, x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, steer: float64 }, k: { fwd: boolean, back: boolean, left: boolean, right: boolean, up: boolean, down: boolean }) -> float64 {
+    fade: float64 <- 1.0 - p.speed / 44.0;
+    back: float64 <- 1.0 + p.speed / 11.0;
+    coast: float64 <- 0.0 - p.speed * 0.22 - sign(p.speed) * 0.5;
+    stop: float64 <- 0.0 - sign(p.speed) * 20.0;
+    out: float64 <- case k.up of {
+        true -> stop;
+        false -> case k.fwd of {
+            true -> case p.speed < -0.5 of {
+                true -> 14.0;
+                false -> fade * 7.5
+            };
+            false -> case k.back of {
+                true -> case p.speed > 0.5 of {
+                    true -> -16.0;
+                    false -> back * (-4.5)
+                };
+                false -> coast
+            }
+        }
+    };
+    out
+}
+
+// A car that is braking or coasting stops at 0 instead of rocking about it.
+fn car_speed(p: { mode: int64, x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, steer: float64 }, k: { fwd: boolean, back: boolean, left: boolean, right: boolean, up: boolean, down: boolean }, dt: float64) -> float64 {
+    next: float64 <- p.speed + car_pull(p, k) * dt;
+    idle: boolean <- k.up or not (k.fwd or k.back);
+    crossed: boolean <- next * p.speed < 0.0 or maths@absolute(next) < 0.05;
+    out: float64 <- case idle and crossed of {
+        true -> 0.0;
+        false -> maths@clamp(next, -11.0, 44.0)
+    };
+    out
+}
+
+fn drive(p: { mode: int64, x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, steer: float64 }, k: { fwd: boolean, back: boolean, left: boolean, right: boolean, up: boolean, down: boolean }, dt: float64) -> { mode: int64, x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, steer: float64 } {
+    speed: float64 <- car_speed(p, k, dt);
+    reach: float64 <- 0.6 / (1.0 + maths@absolute(speed) / 10.0);
+    wanted: float64 <- (held(k.right) - held(k.left)) * reach;
+    turn: float64 <- dt * 2.2;
+    steer: float64 <- maths@approach(p.steer, wanted, turn);
+    heading: float64 <- maths@wrap(p.heading + speed / 2.76 * steer * dt);
+    vy: float64 <- p.vy - gravity() * dt;
+    out: { mode: int64, x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, steer: float64 } <- { mode: p.mode, x: p.x + maths@cosine(heading) * speed * dt, y: p.y + vy * dt, z: p.z + maths@sine(heading) * speed * dt, heading: heading, speed: speed, vy: vy, steer: steer };
+    out
+}
+
+// On foot: W walks and, held, breaks into a run of 6.5 m/s; S steps back; A and D turn; Space
+// jumps, from the ground only.
+fn walk_speed(p: { mode: int64, x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, steer: float64 }, k: { fwd: boolean, back: boolean, left: boolean, right: boolean, up: boolean, down: boolean }, dt: float64) -> float64 {
+    quick: float64 <- dt * 8.0;
+    slow: float64 <- dt * 1.6;
+    out: float64 <- case k.fwd of {
+        true -> case p.speed < 2.0 of {
+            true -> maths@approach(p.speed, 2.0, quick);
+            false -> maths@approach(p.speed, 6.5, slow)
+        };
+        false -> case k.back of {
+            true -> maths@approach(p.speed, -1.6, quick);
+            false -> maths@approach(p.speed, 0.0, quick * 2.0)
+        }
+    };
+    out
+}
+
+fn walk(p: { mode: int64, x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, steer: float64 }, k: { fwd: boolean, back: boolean, left: boolean, right: boolean, up: boolean, down: boolean }, dt: float64) -> { mode: int64, x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, steer: float64 } {
+    speed: float64 <- walk_speed(p, k, dt);
+    heading: float64 <- maths@wrap(p.heading + (held(k.right) - held(k.left)) * 2.6 * dt);
+    ground: float64 <- city@level(p.x, p.z, p.y) + 0.02;
+    jump: boolean <- k.up and p.y <= ground and p.vy <= 0.0;
+    fall: float64 <- p.vy - gravity() * dt;
+    vy: float64 <- case jump of {
+        true -> 5.2;
+        false -> fall
+    };
+    out: { mode: int64, x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, steer: float64 } <- { mode: p.mode, x: p.x + maths@cosine(heading) * speed * dt, y: p.y + vy * dt, z: p.z + maths@sine(heading) * speed * dt, heading: heading, speed: speed, vy: vy, steer: 0.0 };
+    out
+}
+
+// The helicopter: W flies forward at up to 45 m/s and S backs away, A and D turn it, Space or E
+// climbs and Q or C sinks, at 10 m/s, up to 400 m. With no key held it hovers where it is.
+fn fly(p: { mode: int64, x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, steer: float64 }, k: { fwd: boolean, back: boolean, left: boolean, right: boolean, up: boolean, down: boolean }, dt: float64) -> { mode: int64, x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, steer: float64 } {
+    wanted: float64 <- held(k.fwd) * 45.0 - held(k.back) * 12.0;
+    push: float64 <- dt * 11.0;
+    speed: float64 <- maths@approach(p.speed, wanted, push);
+    heading: float64 <- maths@wrap(p.heading + (held(k.right) - held(k.left)) * 1.4 * dt);
+    lift: float64 <- (held(k.up) - held(k.down)) * 10.0;
+    surge: float64 <- dt * 24.0;
+    vy: float64 <- maths@approach(p.vy, lift, surge);
+    raised: float64 <- p.y + vy * dt;
+    out: { mode: int64, x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, steer: float64 } <- { mode: p.mode, x: p.x + maths@cosine(heading) * speed * dt, y: maths@least(raised, 400.0), z: p.z + maths@sine(heading) * speed * dt, heading: heading, speed: speed, vy: vy, steer: 0.0 };
+    out
+}
+
+// ---- what stops it --------------------------------------------------------------------------
+
+// The speed left after a blow: all of it when the body slides along what it hit, a sixth when it
+// ran straight in.
+fn after_blow(p: { mode: int64, x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, steer: float64 }, f: { x: float64, z: float64, hit: boolean, nx: float64, nz: float64 }) -> float64 {
+    square: float64 <- maths@absolute(f.nx * maths@cosine(p.heading) + f.nz * maths@sine(p.heading));
+    out: float64 <- case f.hit of {
+        true -> p.speed * (1.0 - square * 0.85);
+        false -> p.speed
+    };
+    out
+}
+
+// The body pushed out of the walls, and set down on what is under it.
+fn settle(p: { mode: int64, x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, steer: float64 }) -> { mode: int64, x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, steer: float64 } {
+    r: float64 <- radius(p.mode);
+    body: { x: float64, z: float64, hit: boolean, nx: float64, nz: float64 } <- { x: p.x, z: p.z, hit: false, nx: 0.0, nz: 0.0 };
+    f2: { x: float64, z: float64, hit: boolean, nx: float64, nz: float64 } <- city@walls(body, p.y, r);
+    ground: float64 <- city@level(f2.x, f2.z, p.y);
+    landed: boolean <- p.y <= ground;
+    vy: float64 <- case landed and p.vy < 0.0 of {
+        true -> 0.0;
+        false -> p.vy
+    };
+    out: { mode: int64, x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, steer: float64 } <- { mode: p.mode, x: maths@clamp(f2.x, 2000.0, 80000.0), y: maths@most(p.y, ground), z: maths@clamp(f2.z, 2000.0, 80000.0), heading: p.heading, speed: after_blow(p, f2), vy: vy, steer: p.steer };
+    out
+}
+
+// One step of dt seconds.
+fn step(p: { mode: int64, x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, steer: float64 }, k: { fwd: boolean, back: boolean, left: boolean, right: boolean, up: boolean, down: boolean }, dt: float64) -> { mode: int64, x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, steer: float64 } {
+    moved: { mode: int64, x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, steer: float64 } <- case p.mode of {
+        0 -> walk(p, k, dt);
+        1 -> drive(p, k, dt);
+        _: int64 -> fly(p, k, dt)
+    };
+    settle(moved)
+}

@@ -1,0 +1,377 @@
+// city: the plan of the city, and what a body bumps into. It is pure.
+//
+// The ground is cut into cells of 20 m. Cell (cx, cz) covers x from 20 cx to 20 cx + 20 and z
+// from 20 cz to 20 cz + 20; x runs east, z south and y up. Every fourth row of cells is a street
+// (it runs east and west) and every fourth column an avenue (north and south): 12 m of roadway
+// between two pavements of 4 m. The nine cells between four roads are a block. One block in
+// nine is a park, with two trees on each cell; on the others each cell is a lot, with a building
+// on it or, one time in eleven, a car park. A signal stands at each corner of every crossing. Blocks come in districts of four by four, and the
+// district says how tall its buildings are, from 2 floors to 54.
+//
+// Nothing of this is stored. A lot is worked out from its cell's two numbers by `scramble`, in whole
+// numbers only, and the Metal kernel (kernels.silica, `lot_at`) does the very same sums on the
+// GPU. So the walls the player bumps into here are the walls drawn there, wherever the player
+// goes, and the self-test compares the two over 4096 cells.
+//
+// A lot is a record { kind, h, district, inset, top, base }: kind is 0 for a street, 1 an avenue,
+// 2 a crossing, 3 a building, 4 a park and 5 a car park; h is the lot's own number, which also
+// picks its looks; the building stands inset metres in from the cell's edge and is top metres
+// tall. A tower is narrower by 3 m more above base metres; for the others base is top.
+module city;
+
+use maths;
+
+export scramble/3;
+export lot/2;
+export code/1;
+export cell_of/1;
+export walls/3;
+export level/3;
+export inside/3;
+export out_of_circle/4;
+export place/2;
+export district_name/2;
+
+fn modulus() -> int64 { 4294967296 }
+
+// A number from 0 to 2^24 - 1 for (a, b, seed): sums and products that keep their low 32 bits,
+// as a uint does in Metal, where h / 65536 is h >> 16.
+fn scramble(a: int64, b: int64, seed: int64) -> int64 {
+    h1: int64 <- (a * 374761393 + b * 668265263 + seed * 1013904223) % modulus();
+    h2: int64 <- (((h1 / 65536 + h1) % modulus()) * 1103515245) % modulus();
+    h3: int64 <- (((h2 / 8192 + h2) % modulus()) * 69069) % modulus();
+    h3 / 256
+}
+
+fn empty_lot(kind: int64, h: int64, district: int64) -> { kind: int64, h: int64, district: int64, inset: int64, top: float64, base: float64 } {
+    { kind: kind, h: h, district: district, inset: 0, top: 0.0, base: 0.0 }
+}
+
+fn lot(cx: int64, cz: int64) -> { kind: int64, h: int64, district: int64, inset: int64, top: float64, base: float64 } {
+    street: boolean <- cz % 4 == 0;
+    avenue: boolean <- cx % 4 == 0;
+    case street and avenue of {
+        true -> empty_lot(2, 0, 0);
+        false -> case street of {
+            true -> empty_lot(0, 0, 0);
+            false -> case avenue of {
+                true -> empty_lot(1, 0, 0);
+                false -> block_lot(cx, cz)
+            }
+        }
+    }
+}
+
+fn block_lot(cx: int64, cz: int64) -> { kind: int64, h: int64, district: int64, inset: int64, top: float64, base: float64 } {
+    bx: int64 <- cx / 4;
+    bz: int64 <- cz / 4;
+    district: int64 <- scramble(bx / 4, bz / 4, 2) % 4;
+    case scramble(bx, bz, 1) % 9 == 0 of {
+        true -> empty_lot(4, 0, district);
+        false -> built(scramble(cx, cz, 3), district)
+    }
+}
+
+fn floors(h: int64, district: int64) -> int64 {
+    case district of {
+        0 -> 2 + h % 4;
+        1 -> 3 + h % 8;
+        2 -> 5 + h % 14;
+        _: int64 -> 10 + h % 45
+    }
+}
+
+fn built(h: int64, district: int64) -> { kind: int64, h: int64, district: int64, inset: int64, top: float64, base: float64 } {
+    case (h / 64) % 11 == 0 of {
+        true -> empty_lot(5, h, district);
+        false -> {
+            n: int64 <- floors(h, district);
+            top: float64 <- maths@whole(n) * 3.5 + 1.0;
+            tower: boolean <- n >= 14 and (h / 8192) % 2 == 0;
+            base: float64 <- case tower of {
+                true -> maths@whole(n * 2 / 5) * 3.5;
+                false -> top
+            };
+            out: { kind: int64, h: int64, district: int64, inset: int64, top: float64, base: float64 } <- { kind: 3, h: h, district: district, inset: (h / 1024) % 3, top: top, base: base };
+            out
+        }
+    }
+}
+
+// A lot as one number, as the kernel's `probe` writes it: the self-test compares the two.
+fn code(l: { kind: int64, h: int64, district: int64, inset: int64, top: float64, base: float64 }) -> int64 {
+    top2: float64 <- l.top * 2.0;
+    base2: float64 <- l.base * 2.0;
+    l.kind + l.inset * 8 + maths@rounded(top2) * 32 + maths@rounded(base2) * 16384
+}
+
+// The cell a coordinate is in.
+fn cell_of(x: float64) -> int64 {
+    scaled: float64 <- x / 20.0;
+    maths@floor_of(scaled)
+}
+
+// ---- bumping into things --------------------------------------------------------------------
+//
+// A body is a circle on the ground: { x, z, hit, nx, nz }, where hit says whether anything pushed
+// it and (nx, nz) is the way it was pushed last.
+
+// The circle of radius r pushed out of the rectangle from (x0, z0) to (x1, z1).
+fn out_of_rect(f: { x: float64, z: float64, hit: boolean, nx: float64, nz: float64 }, lo: { x: float64, z: float64 }, hi: { x: float64, z: float64 }, r: float64) -> { x: float64, z: float64, hit: boolean, nx: float64, nz: float64 } {
+    qx: float64 <- maths@clamp(f.x, lo.x, hi.x);
+    qz: float64 <- maths@clamp(f.z, lo.z, hi.z);
+    dx: float64 <- f.x - qx;
+    dz: float64 <- f.z - qz;
+    d2: float64 <- dx * dx + dz * dz;
+    case d2 >= r * r of {
+        true -> f;
+        false -> case d2 > 0.000001 of {
+            true -> {
+                d: float64 <- maths@root(d2);
+                out: { x: float64, z: float64, hit: boolean, nx: float64, nz: float64 } <- { x: qx + dx / d * r, z: qz + dz / d * r, hit: true, nx: dx / d, nz: dz / d };
+                out
+            };
+            false -> from_within(f, lo, hi, r)
+        }
+    }
+}
+
+// The centre is inside the rectangle: out through the nearest side.
+fn from_within(f: { x: float64, z: float64, hit: boolean, nx: float64, nz: float64 }, lo: { x: float64, z: float64 }, hi: { x: float64, z: float64 }, r: float64) -> { x: float64, z: float64, hit: boolean, nx: float64, nz: float64 } {
+    west: float64 <- f.x - lo.x;
+    east: float64 <- hi.x - f.x;
+    north: float64 <- f.z - lo.z;
+    south: float64 <- hi.z - f.z;
+    nearest: float64 <- maths@least(maths@least(west, east), maths@least(north, south));
+    out: { x: float64, z: float64, hit: boolean, nx: float64, nz: float64 } <- case nearest == west of {
+        true -> { x: lo.x - r, z: f.z, hit: true, nx: -1.0, nz: 0.0 };
+        false -> case nearest == east of {
+            true -> { x: hi.x + r, z: f.z, hit: true, nx: 1.0, nz: 0.0 };
+            false -> case nearest == north of {
+                true -> { x: f.x, z: lo.z - r, hit: true, nx: 0.0, nz: -1.0 };
+                false -> { x: f.x, z: hi.z + r, hit: true, nx: 0.0, nz: 1.0 }
+            }
+        }
+    };
+    out
+}
+
+// The body pushed out of the circle at (cx, cz); r is the two radii added.
+fn out_of_circle(f: { x: float64, z: float64, hit: boolean, nx: float64, nz: float64 }, cx: float64, cz: float64, r: float64) -> { x: float64, z: float64, hit: boolean, nx: float64, nz: float64 } {
+    dx: float64 <- f.x - cx;
+    dz: float64 <- f.z - cz;
+    d2: float64 <- dx * dx + dz * dz;
+    case d2 >= r * r or d2 < 0.000001 of {
+        true -> f;
+        false -> {
+            d: float64 <- maths@root(d2);
+            out: { x: float64, z: float64, hit: boolean, nx: float64, nz: float64 } <- { x: cx + dx / d * r, z: cz + dz / d * r, hit: true, nx: dx / d, nz: dz / d };
+            out
+        }
+    }
+}
+
+fn corner(x: float64, z: float64) -> { x: float64, z: float64 } {
+    { x: x, z: z }
+}
+
+// The square a building stands on in cell (cx, cz), `inset` metres in from the cell's edge.
+fn low_corner(cx: int64, cz: int64, inset: int64) -> { x: float64, z: float64 } {
+    corner(maths@whole(cx * 20 + inset), maths@whole(cz * 20 + inset))
+}
+
+fn high_corner(cx: int64, cz: int64, inset: int64) -> { x: float64, z: float64 } {
+    corner(maths@whole(cx * 20 + 20 - inset), maths@whole(cz * 20 + 20 - inset))
+}
+
+// A body y metres up meets a wall when its feet are more than 0.6 m below the roof; higher, it
+// is over the roof or on it.
+fn building_walls(f: { x: float64, z: float64, hit: boolean, nx: float64, nz: float64 }, y: float64, r: float64, l: { kind: int64, h: int64, district: int64, inset: int64, top: float64, base: float64 }, cx: int64, cz: int64) -> { x: float64, z: float64, hit: boolean, nx: float64, nz: float64 } {
+    roof: float64 <- l.base - 0.6;
+    f1: { x: float64, z: float64, hit: boolean, nx: float64, nz: float64 } <- case y < roof of {
+        true -> out_of_rect(f, low_corner(cx, cz, l.inset), high_corner(cx, cz, l.inset), r);
+        false -> f
+    };
+    spire: float64 <- l.top - 0.6;
+    f2: { x: float64, z: float64, hit: boolean, nx: float64, nz: float64 } <- case l.base < l.top and y < spire of {
+        true -> out_of_rect(f1, low_corner(cx, cz, l.inset + 3), high_corner(cx, cz, l.inset + 3), r);
+        false -> f1
+    };
+    f2
+}
+
+// Tree i (0 or 1) of the park cell (cx, cz): its trunk, as the kernel's hit_trees places it.
+fn tree_walls(f: { x: float64, z: float64, hit: boolean, nx: float64, nz: float64 }, y: float64, r: float64, cx: int64, cz: int64, i: int64) -> { x: float64, z: float64, hit: boolean, nx: float64, nz: float64 } {
+    ht: int64 <- scramble(cx * 2 + i, cz, 5);
+    tx: float64 <- maths@whole(cx * 20 + 4 + ht % 13);
+    tz: float64 <- maths@whole(cz * 20 + 4 + (ht / 16) % 13);
+    reach: float64 <- r + 0.3;
+    out: { x: float64, z: float64, hit: boolean, nx: float64, nz: float64 } <- case y < 3.0 of {
+        true -> out_of_circle(f, tx, tz, reach);
+        false -> f
+    };
+    out
+}
+
+// Signal i (0 to 3) of the crossing (cx, cz): its pole, 3.4 m in from a corner of the cell, as
+// the kernel's hit_signals places it.
+fn pole_walls(f: { x: float64, z: float64, hit: boolean, nx: float64, nz: float64 }, y: float64, r: float64, cx: int64, cz: int64, i: int64) -> { x: float64, z: float64, hit: boolean, nx: float64, nz: float64 } {
+    ox: float64 <- case i % 2 == 0 of {
+        true -> 3.4;
+        false -> 16.6
+    };
+    oz: float64 <- case i < 2 of {
+        true -> 3.4;
+        false -> 16.6
+    };
+    px: float64 <- maths@whole(cx * 20) + ox;
+    pz: float64 <- maths@whole(cz * 20) + oz;
+    reach: float64 <- r + 0.15;
+    out: { x: float64, z: float64, hit: boolean, nx: float64, nz: float64 } <- case y < 5.5 of {
+        true -> out_of_circle(f, px, pz, reach);
+        false -> f
+    };
+    out
+}
+
+fn cell_walls(f: { x: float64, z: float64, hit: boolean, nx: float64, nz: float64 }, y: float64, r: float64, cx: int64, cz: int64) -> { x: float64, z: float64, hit: boolean, nx: float64, nz: float64 } {
+    l: { kind: int64, h: int64, district: int64, inset: int64, top: float64, base: float64 } <- lot(cx, cz);
+    case l.kind of {
+        2 -> pole_walls(pole_walls(pole_walls(pole_walls(f, y, r, cx, cz, 0), y, r, cx, cz, 1), y, r, cx, cz, 2), y, r, cx, cz, 3);
+        3 -> building_walls(f, y, r, l, cx, cz);
+        4 -> tree_walls(tree_walls(f, y, r, cx, cz, 0), y, r, cx, cz, 1);
+        _: int64 -> f
+    }
+}
+
+// The nine cells around (cx, cz), i counting them from 0.
+fn walls_from(f: { x: float64, z: float64, hit: boolean, nx: float64, nz: float64 }, y: float64, r: float64, cx: int64, cz: int64, i: int64) -> { x: float64, z: float64, hit: boolean, nx: float64, nz: float64 } {
+    case i >= 9 of {
+        true -> f;
+        false -> walls_from(cell_walls(f, y, r, cx - 1 + i % 3, cz - 1 + i / 3), y, r, cx, cz, i + 1)
+    }
+}
+
+// The body f, of radius r and y metres up, pushed out of every wall, trunk and pole around it.
+fn walls(f: { x: float64, z: float64, hit: boolean, nx: float64, nz: float64 }, y: float64, r: float64) -> { x: float64, z: float64, hit: boolean, nx: float64, nz: float64 } {
+    walls_from(f, y, r, cell_of(f.x), cell_of(f.z), 0)
+}
+
+fn within(x: float64, z: float64, lo: { x: float64, z: float64 }, hi: { x: float64, z: float64 }) -> boolean {
+    x > lo.x and x < hi.x and z > lo.z and z < hi.z
+}
+
+// What a body at (x, z) and y metres up stands on or falls to: the roof under it, or the
+// ground, 0.
+fn level(x: float64, z: float64, y: float64) -> float64 {
+    cx: int64 <- cell_of(x);
+    cz: int64 <- cell_of(z);
+    l: { kind: int64, h: int64, district: int64, inset: int64, top: float64, base: float64 } <- lot(cx, cz);
+    case l.kind == 3 of {
+        false -> 0.0;
+        true -> {
+            on_spire: boolean <- l.base < l.top and y >= l.top - 0.6 and within(x, z, low_corner(cx, cz, l.inset + 3), high_corner(cx, cz, l.inset + 3));
+            on_base: boolean <- y >= l.base - 0.6 and within(x, z, low_corner(cx, cz, l.inset), high_corner(cx, cz, l.inset));
+            out: float64 <- case on_spire of {
+                true -> l.top;
+                false -> case on_base of {
+                    true -> l.base;
+                    false -> 0.0
+                }
+            };
+            out
+        }
+    }
+}
+
+// Whether the point is inside a building: the camera must not be.
+fn inside(x: float64, y: float64, z: float64) -> boolean {
+    cx: int64 <- cell_of(x);
+    cz: int64 <- cell_of(z);
+    l: { kind: int64, h: int64, district: int64, inset: int64, top: float64, base: float64 } <- lot(cx, cz);
+    case l.kind == 3 of {
+        false -> false;
+        true -> {
+            in_base: boolean <- y < l.base + 0.4 and within(x, z, low_corner(cx, cz, l.inset), high_corner(cx, cz, l.inset));
+            in_spire: boolean <- y < l.top + 0.4 and within(x, z, low_corner(cx, cz, l.inset + 3), high_corner(cx, cz, l.inset + 3));
+            in_base or in_spire
+        }
+    }
+}
+
+// ---- names ----------------------------------------------------------------------------------
+
+fn tree_name(i: int64) -> string {
+    case i of {
+        0 -> "Alder";
+        1 -> "Birch";
+        2 -> "Cedar";
+        3 -> "Dogwood";
+        4 -> "Elm";
+        5 -> "Fir";
+        6 -> "Ginkgo";
+        7 -> "Hazel";
+        8 -> "Ironwood";
+        9 -> "Juniper";
+        10 -> "Larch";
+        11 -> "Maple";
+        12 -> "Oak";
+        13 -> "Poplar";
+        14 -> "Rowan";
+        _: int64 -> "Willow"
+    }
+}
+
+fn digits(n: int64) -> string {
+    case n < 10 of {
+        true -> digit(n);
+        false -> concat(digits(n / 10), digit(n % 10))
+    }
+}
+
+fn digit(n: int64) -> string {
+    case n of {
+        0 -> "0";
+        1 -> "1";
+        2 -> "2";
+        3 -> "3";
+        4 -> "4";
+        5 -> "5";
+        6 -> "6";
+        7 -> "7";
+        8 -> "8";
+        _: int64 -> "9"
+    }
+}
+
+// 1st, 2nd, 3rd, 4th, 11th, 12th, 13th, 21st.
+fn ordinal(n: int64) -> string {
+    teens: boolean <- n % 100 >= 11 and n % 100 <= 13;
+    ending: string <- case teens of {
+        true -> "th";
+        false -> case n % 10 of {
+            1 -> "st";
+            2 -> "nd";
+            3 -> "rd";
+            _: int64 -> "th"
+        }
+    };
+    concat(digits(n), ending)
+}
+
+// The nearest crossing to (x, z): "Cedar Ave & 37th St". The avenues are named for trees, sixteen
+// of them over and over; the streets are numbered, 1 to 99.
+fn place(x: float64, z: float64) -> string {
+    avenue: int64 <- (cell_of(x) + 2) / 4;
+    street: int64 <- (cell_of(z) + 2) / 4;
+    concat(concat(tree_name(avenue % 16), " Ave & "), concat(ordinal(street % 99 + 1), " St"))
+}
+
+fn district_name(x: float64, z: float64) -> string {
+    case scramble(cell_of(x) / 16, cell_of(z) / 16, 2) % 4 of {
+        0 -> "Old Quarter";
+        1 -> "Market Side";
+        2 -> "Midtown";
+        _: int64 -> "The Spires"
+    }
+}
