@@ -1,0 +1,312 @@
+// cube: the cube as 54 stickers, and what a turn does to them. It is pure.
+//
+// A cube is a string of 54 bytes, one for each sticker: the colours W R G Y O B (white, red,
+// green, yellow, orange, blue), or '.' for a sticker not painted yet. The faces come in the order
+// U R F D L B (up, right, front, down, left, back), nine stickers each, row after row as the face
+// is seen from outside with U at the top (U seen with F below it, D with F above it):
+//
+//                 0  1  2
+//                 3  4  5          U
+//                 6  7  8
+//     36 37 38   18 19 20    9 10 11   45 46 47
+//     39 40 41   21 22 23   12 13 14   48 49 50      L  F  R  B
+//     42 43 44   24 25 26   15 16 17   51 52 53
+//                27 28 29
+//                30 31 32          D
+//                33 34 35
+//
+// A move is a number: 3 * face + (quarter turns clockwise - 1), so 0 1 2 are U U2 U', 3 4 5 are
+// R R2 R', and so on through F D L B; 18 19 20 are y y2 y', the whole cube turned as U turns. A
+// run of moves is a string with one byte for each: 'A' + the move.
+module cube;
+
+export solved/0;
+export blank/0;
+export at/2;
+export slice/3;
+export painted/3;
+export turned/2;
+export run/2;
+export source/2;
+export tracked/2;
+export inverse/1;
+export letter/1;
+export moves_of/1;
+export move_at/2;
+export move_name/1;
+export names/1;
+export undone/1;
+export shuffled/2;
+export partner/1;
+export corner_sticker/2;
+export centre/2;
+export ok/2;
+export all_ok/1;
+export is_colour/1;
+
+fn solved() -> string { "WWWWWWWWWRRRRRRRRRGGGGGGGGGYYYYYYYYYOOOOOOOOOBBBBBBBBB" }
+fn blank() -> string { "....W........R........G........Y........O........B...." }
+
+// ---- bytes ----------------------------------------------------------------------------------
+
+fn at(s: string, i: int64) -> int64 {
+    sequence proc[transport]
+        b: int64 <- byte_at(s, i)
+    produces
+        pure b
+    end
+}
+
+fn slice(s: string, start: int64, stop: int64) -> string {
+    sequence proc[mem(normal), transport]
+        out: string <- byte_slice(s, start, stop)
+    produces
+        pure out
+    end
+}
+
+fn one(code: int64) -> string {
+    sequence proc[mem(normal), transport]
+        none: List[int64, mem(normal)] <- empty[int64, mem(normal)]();
+        codes: List[int64, mem(normal)] <- prepend[int64, mem(normal)](code, none);
+        out: string <- bytes_of(codes)
+    produces
+        pure out
+    end
+}
+
+fn is_colour(code: int64) -> boolean {
+    code == 87 or code == 82 or code == 71 or code == 89 or code == 79 or code == 66
+}
+
+// The cube with sticker i painted in a colour.
+fn painted(s: string, i: int64, code: int64) -> string {
+    concat(concat(slice(s, 0, i), one(code)), slice(s, i + 1, 54))
+}
+
+// ---- turns ----------------------------------------------------------------------------------
+
+// Where each sticker comes from in a move: after it, sticker i has the colour that sticker
+// byte i - 35 had before. Made by a script from the geometry; the three turns of a face follow
+// one another.
+fn table(m: int64) -> string {
+    case m of {
+        0 -> ")&#*'$+(%PQR/01234,-.89:;<=>?@ABCDEF567JKLMNOGHISTUVWX";
+        1 -> "+*)('&%$#GHI/01234PQR89:;<=>?@ABCDEF,-.JKLMNO567STUVWX";
+        2 -> "%(+$'*#&)567/01234GHI89:;<=>?@ABCDEFPQRJKLMNO,-.STUVWX";
+        3 -> "#$7&':)*=2/,30-41.56@89C;<F>?VABSDEPGHIJKLMNO+QR(TU%WX";
+        4 -> "#$@&'C)*F43210/.-,56V89S;<P>?%AB(DE+GHIJKLMNO=QR:TU7WX";
+        5 -> "#$V&'S)*P.14-03,/256%89(;<+>?7AB:DE=GHIJKLMNOFQRCTU@WX";
+        6 -> "#$%&'(OLI)-.*01+34;85<96=:72/,ABCDEFGH>JK?MN@PQRSTUVWX";
+        7 -> "#$%&'(@?>O-.L01I34=<;:98765+*)ABCDEFGH2JK/MN,PQRSTUVWX";
+        8 -> "#$%&'(,/2@-.?01>347:=69<58;ILOABCDEFGH+JK*MN)PQRSTUVWX";
+        9 -> "#$%&'()*+,-./01;<=56789:MNODA>EB?FC@GHIJKLVWXPQRSTU234";
+        10 -> "#$%&'()*+,-./01MNO56789:VWXFEDCBA@?>GHIJKL234PQRSTU;<=";
+        11 -> "#$%&'()*+,-./01VWX56789:234@CF?BE>ADGHIJKL;<=PQRSTUMNO";
+        12 -> "X$%U'(R*+,-./01234#67&9:)<=5?@8BC;EFMJGNKHOLIPQDSTAVW>";
+        13 -> ">$%A'(D*+,-./01234X67U9:R<=#?@&BC)EFONMLKJIHGPQ;ST8VW5";
+        14 -> "5$%8'(;*+,-./01234>67A9:D<=X?@UBCREFILOHKNGJMPQ)ST&VW#";
+        15 -> ".14&'()*+,-F/0E23D56789:;<=>?@ABCGJM%HI$KL#NOVSPWTQXUR";
+        16 -> "FED&'()*+,-M/0J23G56789:;<=>?@ABC%$#4HI1KL.NOXWVUTSRQP";
+        17 -> "MJG&'()*+,-#/0$23%56789:;<=>?@ABC41.DHIEKLFNORUXQTWPSV";
+        18 -> ")&#*'$+(%PQRSTUVWX,-./01234@CF?BE>AD56789:;<=GHIJKLMNO";
+        19 -> "+*)('&%$#GHIJKLMNOPQRSTUVWXFEDCBA@?>,-./0123456789:;<=";
+        _: int64 -> "%(+$'*#&)56789:;<=GHIJKLMNODA>EB?FC@PQRSTUVWX,-./01234"
+    }
+}
+
+// The sticker whose colour move m brings to sticker i.
+fn source(m: int64, i: int64) -> int64 {
+    at(table(m), i) - 35
+}
+
+// The move that undoes m.
+fn inverse(m: int64) -> int64 {
+    (m / 3) * 3 + 2 - m % 3
+}
+
+// Where move m takes the sticker that is at i.
+fn tracked(i: int64, m: int64) -> int64 {
+    source(inverse(m), i)
+}
+
+fn gather(s: string, t: string, i: int64, acc: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
+    sequence proc[mem(normal)]
+        more: List[int64, mem(normal)] <- prepend[int64, mem(normal)](at(s, at(t, i) - 35), acc)
+    produces
+        pure case i == 0 of {
+            true -> more;
+            false -> gather(s, t, i - 1, more)
+        }
+    end
+}
+
+// The cube after move m.
+fn turned(s: string, m: int64) -> string {
+    sequence proc[mem(normal), transport]
+        none: List[int64, mem(normal)] <- empty[int64, mem(normal)]();
+        codes: List[int64, mem(normal)] <- gather(s, table(m), 53, none);
+        out: string <- bytes_of(codes)
+    produces
+        pure out
+    end
+}
+
+fn run_from(s: string, seq: string, i: int64) -> string {
+    case i >= length_bytes(seq) of {
+        true -> s;
+        false -> run_from(turned(s, at(seq, i) - 65), seq, i + 1)
+    }
+}
+
+// The cube after a run of moves.
+fn run(s: string, seq: string) -> string {
+    run_from(s, seq, 0)
+}
+
+// ---- runs of moves --------------------------------------------------------------------------
+
+// The byte of a move in a run, as a string.
+fn letter(m: int64) -> string {
+    slice("ABCDEFGHIJKLMNOPQRSTU", m, m + 1)
+}
+
+fn move_at(seq: string, i: int64) -> int64 {
+    at(seq, i) - 65
+}
+
+fn face_of(code: int64) -> int64 {
+    case code of {
+        85 -> 0;
+        82 -> 1;
+        70 -> 2;
+        68 -> 3;
+        76 -> 4;
+        66 -> 5;
+        121 -> 6;
+        _: int64 -> 0 - 1
+    }
+}
+
+fn turns_after(text: string, i: int64) -> int64 {
+    case i >= length_bytes(text) of {
+        true -> 0;
+        false -> case at(text, i) of {
+            50 -> 1;
+            39 -> 2;
+            _: int64 -> 0
+        }
+    }
+}
+
+fn parsed(text: string, i: int64, acc: string) -> string {
+    case i >= length_bytes(text) of {
+        true -> acc;
+        false -> case face_of(at(text, i)) < 0 of {
+            true -> parsed(text, i + 1, acc);
+            false -> parsed(text, i + 1, concat(acc, letter(face_of(at(text, i)) * 3 + turns_after(text, i + 1))))
+        }
+    }
+}
+
+// A run from its usual notation: moves_of("R U R' U2 y").
+fn moves_of(text: string) -> string {
+    parsed(text, 0, "")
+}
+
+fn face_letter(f: int64) -> string {
+    slice("URFDLBy", f, f + 1)
+}
+
+// A move in the usual notation: R, R2, R'.
+fn move_name(m: int64) -> string {
+    case m % 3 of {
+        0 -> face_letter(m / 3);
+        1 -> concat(face_letter(m / 3), "2");
+        _: int64 -> concat(face_letter(m / 3), "'")
+    }
+}
+
+fn names_from(seq: string, i: int64, acc: string) -> string {
+    case i >= length_bytes(seq) of {
+        true -> acc;
+        false -> case i == 0 of {
+            true -> names_from(seq, 1, move_name(move_at(seq, 0)));
+            false -> names_from(seq, i + 1, concat(concat(acc, " "), move_name(move_at(seq, i))))
+        }
+    }
+}
+
+// A run in the usual notation, with spaces between.
+fn names(seq: string) -> string {
+    names_from(seq, 0, "")
+}
+
+fn undone_from(seq: string, i: int64, acc: string) -> string {
+    case i >= length_bytes(seq) of {
+        true -> acc;
+        false -> undone_from(seq, i + 1, concat(letter(inverse(move_at(seq, i))), acc))
+    }
+}
+
+// The run that undoes a run.
+fn undone(seq: string) -> string {
+    undone_from(seq, 0, "")
+}
+
+fn shuffle_from(seed: int64, n: int64, last: int64, acc: string) -> string {
+    case n <= 0 of {
+        true -> acc;
+        false -> {
+            next: int64 <- (seed * 1103515245 + 12345) % 2147483648;
+            m: int64 <- (next / 65536) % 18;
+            case m / 3 == last of {
+                true -> shuffle_from(next, n, last, acc);
+                false -> shuffle_from(next, n - 1, m / 3, concat(acc, letter(m)))
+            }
+        }
+    }
+}
+
+// A run of n face turns picked by a seed, no face twice in a row: a scramble.
+fn shuffled(seed: int64, n: int64) -> string {
+    shuffle_from(((seed % 2147483648) + 2147483648) % 2147483648, n, 6, "")
+}
+
+// ---- pieces ---------------------------------------------------------------------------------
+
+// The other sticker of an edge piece; for a sticker not on an edge, itself.
+fn partner(i: int64) -> int64 {
+    at("#Q%H'-)6+,(.:0S2C45*7L9/;?=><@NB3DWFG&IUK8MAOP$R1TJVEX", i) - 35
+}
+
+// Sticker k (0, 1, 2, clockwise, the U or D one first) of corner place p: 0 to 3 are the top
+// corners URF UFL ULB UBR, 4 to 7 the bottom ones DFR DLF DBL DRB.
+fn corner_sticker(p: int64, k: int64) -> int64 {
+    at("+,7)5I#GR%P.@=2>O;DXMF4V", p * 3 + k) - 35
+}
+
+// The colour of the centre of the face sticker i is on.
+fn centre(s: string, i: int64) -> int64 {
+    at(s, (i / 9) * 9 + 4)
+}
+
+// Whether sticker i has the colour of its face's centre.
+fn ok(s: string, i: int64) -> boolean {
+    at(s, i) == centre(s, i)
+}
+
+fn ok_from(s: string, i: int64) -> boolean {
+    case i >= 54 of {
+        true -> true;
+        false -> case ok(s, i) of {
+            true -> ok_from(s, i + 1);
+            false -> false
+        }
+    }
+}
+
+// Whether the cube is solved: every face of one colour.
+fn all_ok(s: string) -> boolean {
+    ok_from(s, 0)
+}

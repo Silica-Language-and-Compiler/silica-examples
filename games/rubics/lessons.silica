@@ -1,0 +1,291 @@
+// lessons: the words of the lesson. It is pure: the solver picks a step, and this module says
+// what the step is for, in the colours of the cube being solved.
+module lessons;
+
+use gui;
+
+export colour/1;
+export face/1;
+export title/1;
+export idea/1;
+export move_words/1;
+export fault/1;
+export cross_edge/3;
+export turn_to_corner/0;
+export lift_corner/3;
+export corner_above/3;
+export insert_corner/2;
+export turn_to_middle/0;
+export lift_middle/2;
+export middle_above/3;
+export insert_middle/1;
+export hold_top/2;
+export top_alg/2;
+export match_all/0;
+export match_two/0;
+export hold_matched/0;
+export swap_adjacent/0;
+export swap_opposite/0;
+export hold_corner/0;
+export cycle_three/0;
+export cycle_any/0;
+export twist/2;
+export next_corner/1;
+export last_turn/0;
+export still_grey/1;
+export wrong_count/2;
+export no_centre/1;
+export no_such_edge/4;
+export no_such_corner/3;
+
+fn say3(a: string, b: string, c: string) -> string {
+    concat(concat(a, b), c)
+}
+
+fn say5(a: string, b: string, c: string, d: string, e: string) -> string {
+    concat(say3(a, b, c), concat(d, e))
+}
+
+fn say7(a: string, b: string, c: string, d: string, e: string, f: string, g: string) -> string {
+    concat(say5(a, b, c, d, e), concat(f, g))
+}
+
+// A colour's name, from its byte in a cube.
+fn colour(code: int64) -> string {
+    case code of {
+        87 -> "white";
+        82 -> "red";
+        71 -> "green";
+        89 -> "yellow";
+        79 -> "orange";
+        66 -> "blue";
+        _: int64 -> "grey"
+    }
+}
+
+// A face's name as the cube is held.
+fn face(f: int64) -> string {
+    case f of {
+        0 -> "top";
+        1 -> "right";
+        2 -> "front";
+        3 -> "bottom";
+        4 -> "left";
+        _: int64 -> "back"
+    }
+}
+
+fn pair(a: int64, b: int64) -> string {
+    say3(colour(a), "-", colour(b))
+}
+
+fn triple(a: int64, b: int64, c: int64) -> string {
+    say5(colour(a), "-", colour(b), "-", colour(c))
+}
+
+// ---- the stages -----------------------------------------------------------------------------
+
+fn title(stage: int64) -> string {
+    case stage of {
+        1 -> "Stage 1 of 7: the cross on the bottom";
+        2 -> "Stage 2 of 7: the bottom corners";
+        3 -> "Stage 3 of 7: the middle layer";
+        4 -> "Stage 4 of 7: a cross on the top";
+        5 -> "Stage 5 of 7: the top edges, each to its side";
+        6 -> "Stage 6 of 7: the top corners, each to its place";
+        7 -> "Stage 7 of 7: twist the top corners";
+        _: int64 -> "Solved"
+    }
+}
+
+// What a stage is after, and the one thing to remember in it.
+fn idea(stage: int64) -> string {
+    case stage of {
+        1 -> "Centres never move, so each centre says what colour its face will be. Put the four bottom edges around the bottom centre, each with its side sticker meeting the centre of that colour. There is no algorithm here: the pieces are free to go the short way.";
+        2 -> "Each bottom corner goes down from the top layer into the slot under it. Hold its slot at the front-right, put the corner above it, and look where the corner's bottom-colour sticker faces: that picks one of three short runs.";
+        3 -> "Four edges with no top colour on them belong in the middle layer. Turn the top until such an edge meets the centre of its side colour, then send it down to the right or to the left with eight moves that take the corner below out and back.";
+        4 -> "Look only at the top colour on the four top edges: none shows (a dot), two show as an L, two show as a line, or all four (the cross). F R U R' U' F' moves the pattern one step on: dot, L, line, cross.";
+        5 -> "The cross is there, but its edges may be at the wrong sides. Turn the top until two of them meet their centres, then R U R' U R U2 R' keeps the front edge and moves the other three round.";
+        6 -> "Every piece but the four top corners is home. U R U' L' U R' U' L keeps the top front-right corner and moves the other three round, so first find a corner that is already in its place and hold it there.";
+        7 -> "The corners are in place and only need twisting. R' D' R D, done twice, twists the top front-right corner. The layers below look broken while you work: turn only the top to fetch the next corner, and they come back with the last one.";
+        _: int64 -> "Every face is one colour. Paint another cube, or press Scramble and solve it again."
+    }
+}
+
+// A move in words.
+fn move_words(m: int64) -> string {
+    which: string <- case m / 3 of {
+        0 -> "the top face";
+        1 -> "the right face";
+        2 -> "the front face";
+        3 -> "the bottom face";
+        4 -> "the left face";
+        5 -> "the back face";
+        _: int64 -> "the whole cube, as the top face turns,"
+    };
+    how: string <- case m % 3 of {
+        0 -> " a quarter turn clockwise";
+        1 -> " a half turn";
+        _: int64 -> " a quarter turn anticlockwise"
+    };
+    tail: string <- case m >= 18 of {
+        true -> ", seen from above";
+        false -> ", as you look at that face"
+    };
+    say3(which, how, tail)
+}
+
+// ---- the steps ------------------------------------------------------------------------------
+
+fn side_name(k: int64) -> string {
+    case k of {
+        0 -> "front";
+        1 -> "right";
+        2 -> "back";
+        _: int64 -> "left"
+    }
+}
+
+fn cross_edge(down: int64, side: int64, k: int64) -> string {
+    say7("Bring the ", pair(down, side), " edge to the bottom, under the ", colour(side), " centre (the ", side_name(k), " face), without moving the cross edges already placed.")
+}
+
+fn turn_to_corner() -> string {
+    "Turn the whole cube so that a bottom corner slot that is not done yet is at the front-right."
+}
+
+fn lift_corner(down: int64, front: int64, side: int64) -> string {
+    say3("The ", triple(down, front, side), " corner is in the bottom layer, in a wrong slot or twisted. Three moves lift it into the top layer and put back what they disturbed.")
+}
+
+fn corner_above(down: int64, front: int64, side: int64) -> string {
+    say3("The ", triple(down, front, side), " corner belongs in the bottom front-right slot. Turn the top until it is right above that slot.")
+}
+
+fn insert_corner(j: int64, down: int64) -> string {
+    case j of {
+        0 -> say3("Its ", colour(down), " sticker faces right: R U R' takes it down into the slot.");
+        1 -> say3("Its ", colour(down), " sticker faces you: F' U' F takes it down into the slot.");
+        _: int64 -> say3("Its ", colour(down), " sticker faces up. R U2 R' turns it to face the side, U' brings it back over the slot, and R U R' takes it down.")
+    }
+}
+
+fn turn_to_middle() -> string {
+    "Turn the whole cube so that a middle-layer slot that is not done yet is at the front-right."
+}
+
+fn lift_middle(front: int64, side: int64) -> string {
+    say3("The ", pair(front, side), " edge is in the middle layer, in a wrong slot or flipped. Putting any top edge into its slot pushes it out to the top layer.")
+}
+
+fn middle_above(j: int64, front: int64, side: int64) -> string {
+    case j of {
+        0 -> say5("Turn the top until the ", pair(front, side), " edge is over the front centre, ", colour(front), " meeting its own colour. Its slot is then down to the right.");
+        _: int64 -> say5("Turn the top until the ", pair(front, side), " edge is over the right face's centre, ", colour(side), " meeting its own colour. Its slot is then down towards you.")
+    }
+}
+
+fn insert_middle(j: int64) -> string {
+    case j of {
+        0 -> "U R U' R' moves the edge away and pairs it with the corner below; U' F' U F puts the pair back into the slot.";
+        _: int64 -> "The mirror image: U' F' U F moves the edge away and pairs it with the corner below; U R U' R' puts the pair back into the slot."
+    }
+}
+
+fn hold_top(shape: int64, up: int64) -> string {
+    case shape of {
+        2 -> say3("Two top edges show ", colour(up), " in a line. Turn the top until the line runs from left to right.");
+        _: int64 -> say3("Two top edges show ", colour(up), " as an L. Turn the top until the L is at the back and the left.")
+    }
+}
+
+fn top_alg(shape: int64, up: int64) -> string {
+    case shape of {
+        0 -> say3("No top edge shows ", colour(up), " (the dot). F R U R' U' F' makes the L.");
+        1 -> "With the L at the back and left, F R U R' U' F' makes the line.";
+        _: int64 -> "With the line from left to right, F R U R' U' F' makes the cross."
+    }
+}
+
+fn match_all() -> string {
+    "Turn the top until all four top edges meet the centres of their side colours."
+}
+
+fn match_two() -> string {
+    "Turn the top until two of the top edges meet the centres of their side colours. (Two always can.)"
+}
+
+fn hold_matched() -> string {
+    "The two edges that match are neighbours. Turn the whole cube to hold them at the back and at the right."
+}
+
+fn swap_adjacent() -> string {
+    "The front and left edges must change places. R U R' U R U2 R' does it, and leaves the top one turn away from matching."
+}
+
+fn swap_opposite() -> string {
+    "The two edges that match are opposite each other. Do R U R' U R U2 R' once from here: after it, two neighbours can be made to match."
+}
+
+fn hold_corner() -> string {
+    "Find a top corner that is in its own place: its three colours are those of the three centres around it, even if it is twisted. Turn the whole cube to hold it at the top front-right."
+}
+
+fn cycle_three() -> string {
+    "U R U' L' U R' U' L keeps the top front-right corner and moves the other three round."
+}
+
+fn cycle_any() -> string {
+    "No top corner is in its own place yet. Do U R U' L' U R' U' L once from here, and one will be."
+}
+
+fn twist(n: int64, up: int64) -> string {
+    case n of {
+        0 -> say3("The top front-right corner is twisted. R' D' R D, twice, twists it one step. Stop when ", colour(up), " is on top of it.");
+        _: int64 -> say3("Not yet: R' D' R D twice more, and ", colour(up), " is on top.")
+    }
+}
+
+fn next_corner(up: int64) -> string {
+    say3("This corner is done. Turn only the top to bring the next corner without ", colour(up), " on top to the front-right. Do not turn the whole cube.")
+}
+
+fn last_turn() -> string {
+    "Every corner is done and the lower layers are back. Turn the top to its sides: the cube is solved."
+}
+
+// ---- what is wrong with a cube --------------------------------------------------------------
+
+fn still_grey(n: int64) -> string {
+    case n of {
+        1 -> "One sticker is still grey. Pick a colour and paint it, then press Solve.";
+        _: int64 -> say3("", gui@decimal(n), " stickers are still grey. Pick a colour and paint them, then press Solve.")
+    }
+}
+
+fn wrong_count(code: int64, n: int64) -> string {
+    say5("There are ", gui@decimal(n), " ", colour(code), " stickers; a cube has 9 of each colour. Look for the sticker painted wrong.")
+}
+
+fn no_centre(code: int64) -> string {
+    say3("No centre is ", colour(code), ": the six centres must be six different colours.")
+}
+
+fn no_such_edge(f1: int64, f2: int64, a: int64, b: int64) -> string {
+    say7("The edge between the ", face(f1), " and ", face(f2), " faces is painted ", pair(a, b), ", and no cube has that piece: the two colours are the same or belong to opposite faces.")
+}
+
+fn no_such_corner(f1: int64, f2: int64, f3: int64) -> string {
+    say7("The corner where the ", face(f1), ", ", face(f2), " and ", face(f3), " faces meet has two stickers of one colour or of opposite faces: no cube has that piece.")
+}
+
+// Why the method could not finish, for the err of solver@solve.
+fn fault(err: int64) -> string {
+    case err of {
+        1 -> "These stickers cannot be a cube: a piece is there twice, or a corner has its colours the wrong way round. Check each piece against your cube.";
+        2 -> "This cube cannot be solved by turning: one edge is flipped. Check the edges, where two stickers of one piece are probably painted the wrong way round. If they match your cube, the cube was put together wrong: pop that edge out and turn it over.";
+        3 -> "This cube cannot be solved by turning: two pieces have changed places. Check the stickers. If they match your cube, the cube was put together wrong: take two edges out and swap them.";
+        4 -> "This cube cannot be solved by turning: one corner is twisted. Check the corners, where the stickers of one are probably painted one place round. If they match your cube, twist that corner by hand.";
+        _: int64 -> ""
+    }
+}

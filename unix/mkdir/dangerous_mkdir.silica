@@ -99,7 +99,7 @@ fn finish(st: { o: { parents: boolean, verbose: boolean, moded: boolean, mode: s
 // The umask with the owner's write and search bits let through, so that -p can make a folder
 // inside each parent it makes.
 fn parent_mask(mask: int64) -> int64 {
-    to_int64(to_uint64(mask) band bnot to_uint64(192))
+    mkdir_mode@signed(mkdir_mode@unsigned(mask) band bnot 192)
 }
 
 // Starts the first of steps, or ends the program when there are none.

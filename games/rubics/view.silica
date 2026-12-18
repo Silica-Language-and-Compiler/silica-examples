@@ -1,0 +1,527 @@
+// view: the picture on the canvas, as gui drawing ops. It is pure, and uses whole numbers only.
+//
+// On the left the cube in perspective, a layer of it part of the way through a turn when a move
+// is being shown. On the right the same cube unfolded, where every sticker can be seen and
+// painted; under it the colours to paint with, and the moves of the step being taught.
+//
+// The cube is 6000 units across, its middle at the origin: x to the right, y up, z towards the
+// viewer. Each face has a frame of three unit vectors: its normal, and the right and the down of
+// its stickers as cube.silica numbers them. An angle is in 4096ths of a turn, and a sine or a
+// cosine is times 65536.
+//
+// Nothing is sorted by depth. A cube is convex, so the faces turned towards the eye never hide
+// one another. During a turn there are two convex boxes, the layer and the rest, with the cut
+// between them: the one on the far side of the cut is drawn first.
+module view;
+
+use gui;
+use cube;
+
+export width/0;
+export height/0;
+export cube_side/0;
+export background/0;
+export cube_picture/5;
+export net/1;
+export palette/1;
+export strip/2;
+export hint/1;
+export sticker_at/4;
+export cell_at/2;
+export swatch_at/2;
+export net_x/1;
+export net_y/1;
+export swatch_x/1;
+export swatch_y/0;
+
+fn width() -> int64 { 980 }
+fn height() -> int64 { 500 }
+
+// The canvas left of this x is the cube's; right of it are the unfolded cube and the colours.
+fn cube_side() -> int64 { 530 }
+
+fn background() -> int64 { 0x1B1E23FF }
+
+// ---- colours --------------------------------------------------------------------------------
+
+fn paint(code: int64) -> int64 {
+    case code of {
+        87 -> 0xF2F2ECFF;
+        82 -> 0xC41E3AFF;
+        71 -> 0x00A04BFF;
+        89 -> 0xFFD500FF;
+        79 -> 0xFF6A00FF;
+        66 -> 0x0A50C8FF;
+        _: int64 -> 0x5C636BFF
+    }
+}
+
+// The colour of a letter written on a sticker.
+fn ink(code: int64) -> int64 {
+    case code == 87 or code == 89 or code == 79 of {
+        true -> 0x00000099;
+        false -> 0xFFFFFFBB
+    }
+}
+
+// ---- sines ----------------------------------------------------------------------------------
+
+// The sine of t 4096ths of a turn, for t from 0 to 2048, times 65536 (Bhaskara's formula, within
+// 0.2% of the true value).
+fn half_wave(t: int64) -> int64 {
+    p: int64 <- t * (2048 - t);
+    (4 * p * 65536) / (5242880 - p)
+}
+
+fn isin(a: int64) -> int64 {
+    t: int64 <- ((a % 4096) + 4096) % 4096;
+    case t < 2048 of {
+        true -> half_wave(t);
+        false -> 0 - half_wave(t - 2048)
+    }
+}
+
+fn icos(a: int64) -> int64 {
+    isin(a + 1024)
+}
+
+// ---- space ----------------------------------------------------------------------------------
+
+fn vec(x: int64, y: int64, z: int64) -> { x: int64, y: int64, z: int64 } {
+    { x: x, y: y, z: z }
+}
+
+// v turned by angle a about an axis: 0 is x, 1 is y, 2 is z (the right-hand rule).
+fn about(v: { x: int64, y: int64, z: int64 }, axis: int64, a: int64) -> { x: int64, y: int64, z: int64 } {
+    s: int64 <- isin(a);
+    c: int64 <- icos(a);
+    case axis of {
+        0 -> vec(v.x, (v.y * c - v.z * s) / 65536, (v.y * s + v.z * c) / 65536);
+        1 -> vec((v.x * c + v.z * s) / 65536, v.y, (v.z * c - v.x * s) / 65536);
+        _: int64 -> vec((v.x * c - v.y * s) / 65536, (v.x * s + v.y * c) / 65536, v.z)
+    }
+}
+
+// A face's frame: which 0 is its normal, 1 the right of its stickers, 2 their down.
+fn frame(f: int64, which: int64) -> { x: int64, y: int64, z: int64 } {
+    case f * 3 + which of {
+        0 -> vec(0, 1, 0);
+        1 -> vec(1, 0, 0);
+        2 -> vec(0, 0, 1);
+        3 -> vec(1, 0, 0);
+        4 -> vec(0, 0, 0 - 1);
+        5 -> vec(0, 0 - 1, 0);
+        6 -> vec(0, 0, 1);
+        7 -> vec(1, 0, 0);
+        8 -> vec(0, 0 - 1, 0);
+        9 -> vec(0, 0 - 1, 0);
+        10 -> vec(1, 0, 0);
+        11 -> vec(0, 0, 0 - 1);
+        12 -> vec(0 - 1, 0, 0);
+        13 -> vec(0, 0, 1);
+        14 -> vec(0, 0 - 1, 0);
+        15 -> vec(0, 0, 0 - 1);
+        16 -> vec(0 - 1, 0, 0);
+        _: int64 -> vec(0, 0 - 1, 0)
+    }
+}
+
+// The point of face f's plane h from the middle, a along its right and b along its down.
+fn on_face(f: int64, h: int64, a: int64, b: int64) -> { x: int64, y: int64, z: int64 } {
+    n: { x: int64, y: int64, z: int64 } <- frame(f, 0);
+    r: { x: int64, y: int64, z: int64 } <- frame(f, 1);
+    d: { x: int64, y: int64, z: int64 } <- frame(f, 2);
+    vec(n.x * h + r.x * a + d.x * b, n.y * h + r.y * a + d.y * b, n.z * h + r.z * a + d.z * b)
+}
+
+// How the cube is seen: the view's two angles, and the axis and angle of the turn the drawn part
+// is part of the way through (angle 0 for a part at rest).
+fn eye(yaw: int64, pitch: int64, axis: int64, angle: int64) -> { yaw: int64, pitch: int64, axis: int64, angle: int64 } {
+    { yaw: yaw, pitch: pitch, axis: axis, angle: angle }
+}
+
+// Where a point of the cube is on the canvas.
+fn seen(p: { x: int64, y: int64, z: int64 }, e: { yaw: int64, pitch: int64, axis: int64, angle: int64 }) -> { x: int64, y: int64 } {
+    turned: { x: int64, y: int64, z: int64 } <- case e.angle == 0 of {
+        true -> p;
+        false -> about(p, e.axis, e.angle)
+    };
+    q: { x: int64, y: int64, z: int64 } <- about(about(turned, 1, e.yaw), 0, e.pitch);
+    den: int64 <- 16000 - q.z;
+    { x: 265 + (q.x * 600) / den, y: 250 - (q.y * 600) / den }
+}
+
+// Whether three corners of a face, in the order of its stickers, go clockwise on the canvas:
+// the face is then turned towards the eye.
+fn facing(p0: { x: int64, y: int64 }, p1: { x: int64, y: int64 }, p2: { x: int64, y: int64 }) -> boolean {
+    (p1.x - p0.x) * (p2.y - p0.y) - (p1.y - p0.y) * (p2.x - p0.x) > 0
+}
+
+fn four(p0: { x: int64, y: int64 }, p1: { x: int64, y: int64 }, p2: { x: int64, y: int64 }, p3: { x: int64, y: int64 }) -> string {
+    gui@join4(gui@point(p0.x, p0.y), gui@point(p1.x, p1.y), gui@point(p2.x, p2.y), gui@point(p3.x, p3.y))
+}
+
+// The rectangle of face f's plane from a0 to a1 and b0 to b1, as a polygon; "" when it is
+// turned away.
+fn quad(f: int64, h: int64, a0: int64, a1: int64, b0: int64, b1: int64, e: { yaw: int64, pitch: int64, axis: int64, angle: int64 }, colour: int64) -> string {
+    p0: { x: int64, y: int64 } <- seen(on_face(f, h, a0, b0), e);
+    p1: { x: int64, y: int64 } <- seen(on_face(f, h, a1, b0), e);
+    p2: { x: int64, y: int64 } <- seen(on_face(f, h, a1, b1), e);
+    p3: { x: int64, y: int64 } <- seen(on_face(f, h, a0, b1), e);
+    case facing(p0, p1, p2) of {
+        true -> gui@polygon(four(p0, p1, p2, p3), colour);
+        false -> ""
+    }
+}
+
+// ---- boxes ----------------------------------------------------------------------------------
+
+fn full() -> { x0: int64, x1: int64, y0: int64, y1: int64, z0: int64, z1: int64 } {
+    { x0: 0 - 3000, x1: 3000, y0: 0 - 3000, y1: 3000, z0: 0 - 3000, z1: 3000 }
+}
+
+fn span_lo(near: boolean, positive: boolean) -> int64 {
+    case near == positive of {
+        true -> case near of {
+            true -> 1000;
+            false -> 0 - 1000
+        };
+        false -> 0 - 3000
+    }
+}
+
+fn span_hi(near: boolean, positive: boolean) -> int64 {
+    case near == positive of {
+        true -> 3000;
+        false -> case near of {
+            true -> 0 - 1000;
+            false -> 1000
+        }
+    }
+}
+
+// The layer of face x (near) or the rest of the cube (not near), as a box.
+fn slab(x: int64, near: boolean) -> { x0: int64, x1: int64, y0: int64, y1: int64, z0: int64, z1: int64 } {
+    lo: int64 <- span_lo(near, x < 3);
+    hi: int64 <- span_hi(near, x < 3);
+    case x % 3 of {
+        0 -> { x0: 0 - 3000, x1: 3000, y0: lo, y1: hi, z0: 0 - 3000, z1: 3000 };
+        1 -> { x0: lo, x1: hi, y0: 0 - 3000, y1: 3000, z0: 0 - 3000, z1: 3000 };
+        _: int64 -> { x0: 0 - 3000, x1: 3000, y0: 0 - 3000, y1: 3000, z0: lo, z1: hi }
+    }
+}
+
+fn either(first: boolean, a: int64, b: int64) -> int64 {
+    case first of {
+        true -> a;
+        false -> b
+    }
+}
+
+// The most (top) or the least a box reaches along a frame vector.
+fn along(v: { x: int64, y: int64, z: int64 }, b: { x0: int64, x1: int64, y0: int64, y1: int64, z0: int64, z1: int64 }, top: boolean) -> int64 {
+    case v.x + 2 * v.y + 3 * v.z + 3 of {
+        4 -> either(top, b.x1, b.x0);
+        2 -> either(top, 0 - b.x0, 0 - b.x1);
+        5 -> either(top, b.y1, b.y0);
+        1 -> either(top, 0 - b.y0, 0 - b.y1);
+        6 -> either(top, b.z1, b.z0);
+        _: int64 -> either(top, 0 - b.z0, 0 - b.z1)
+    }
+}
+
+// The side of a box that looks the way face f does, in the cube's black plastic.
+fn box_side(f: int64, b: { x0: int64, x1: int64, y0: int64, y1: int64, z0: int64, z1: int64 }, e: { yaw: int64, pitch: int64, axis: int64, angle: int64 }) -> string {
+    r: { x: int64, y: int64, z: int64 } <- frame(f, 1);
+    d: { x: int64, y: int64, z: int64 } <- frame(f, 2);
+    quad(f, along(frame(f, 0), b, true), along(r, b, false), along(r, b, true), along(d, b, false), along(d, b, true), e, 0x0B0C0EFF)
+}
+
+fn box_sides(b: { x0: int64, x1: int64, y0: int64, y1: int64, z0: int64, z1: int64 }, e: { yaw: int64, pitch: int64, axis: int64, angle: int64 }) -> string {
+    gui@join6(box_side(0, b, e), box_side(1, b, e), box_side(2, b, e), box_side(3, b, e), box_side(4, b, e), box_side(5, b, e))
+}
+
+// Whether the side of a box that looks the way face f does is turned towards the eye.
+fn shows(f: int64, b: { x0: int64, x1: int64, y0: int64, y1: int64, z0: int64, z1: int64 }, e: { yaw: int64, pitch: int64, axis: int64, angle: int64 }) -> boolean {
+    r: { x: int64, y: int64, z: int64 } <- frame(f, 1);
+    d: { x: int64, y: int64, z: int64 } <- frame(f, 2);
+    h: int64 <- along(frame(f, 0), b, true);
+    p0: { x: int64, y: int64 } <- seen(on_face(f, h, along(r, b, false), along(d, b, false)), e);
+    p1: { x: int64, y: int64 } <- seen(on_face(f, h, along(r, b, true), along(d, b, false)), e);
+    p2: { x: int64, y: int64 } <- seen(on_face(f, h, along(r, b, true), along(d, b, true)), e);
+    facing(p0, p1, p2)
+}
+
+// ---- stickers -------------------------------------------------------------------------------
+
+fn sticker(c: string, i: int64, e: { yaw: int64, pitch: int64, axis: int64, angle: int64 }) -> string {
+    a: int64 <- (i % 3 - 1) * 2000;
+    b: int64 <- ((i % 9) / 3 - 1) * 2000;
+    quad(i / 9, 3000, a - 870, a + 870, b - 870, b + 870, e, paint(cube@at(c, i)))
+}
+
+// Whether sticker i is on the layer of face x. No sticker is on layer 6, which is no face.
+fn in_layer(i: int64, x: int64) -> boolean {
+    case x > 5 of {
+        true -> false;
+        false -> {
+            p: { x: int64, y: int64, z: int64 } <- on_face(i / 9, 1, i % 3 - 1, (i % 9) / 3 - 1);
+            n: { x: int64, y: int64, z: int64 } <- frame(x, 0);
+            p.x * n.x + p.y * n.y + p.z * n.z == 1
+        }
+    }
+}
+
+fn stickers(c: string, e: { yaw: int64, pitch: int64, axis: int64, angle: int64 }, x: int64, inside: boolean, i: int64, acc: string) -> string {
+    case i >= 54 of {
+        true -> acc;
+        false -> case in_layer(i, x) == inside of {
+            true -> stickers(c, e, x, inside, i + 1, concat(acc, sticker(c, i, e)));
+            false -> stickers(c, e, x, inside, i + 1, acc)
+        }
+    }
+}
+
+// A box of the cube with its stickers: those on layer x (inside) or all the others.
+fn part(c: string, b: { x0: int64, x1: int64, y0: int64, y1: int64, z0: int64, z1: int64 }, e: { yaw: int64, pitch: int64, axis: int64, angle: int64 }, x: int64, inside: boolean) -> string {
+    stickers(c, e, x, inside, 0, box_sides(b, e))
+}
+
+// ---- the cube -------------------------------------------------------------------------------
+
+// The axis a face's layer turns about, and whether the face looks along it (1) or against (-1).
+fn axis_of(x: int64) -> int64 {
+    case x % 3 of {
+        0 -> 1;
+        1 -> 0;
+        _: int64 -> 2
+    }
+}
+
+fn sign_of(x: int64) -> int64 {
+    case x < 3 of {
+        true -> 1;
+        false -> 0 - 1
+    }
+}
+
+fn quarters(m: int64) -> int64 {
+    case m % 3 of {
+        0 -> 1;
+        1 -> 2;
+        _: int64 -> 0 - 1
+    }
+}
+
+// The letter of each face that is turned towards the eye, on its centre.
+fn letters(c: string, e: { yaw: int64, pitch: int64, axis: int64, angle: int64 }, f: int64, acc: string) -> string {
+    case f >= 6 of {
+        true -> acc;
+        false -> case shows(f, full(), e) of {
+            true -> {
+                p: { x: int64, y: int64 } <- seen(on_face(f, 3000, 0, 0), e);
+                letters(c, e, f + 1, concat(acc, gui@text(p.x - 5, p.y - 10, 15, ink(cube@at(c, f * 9 + 4)), cube@slice("URFDLB", f, f + 1))))
+            };
+            false -> letters(c, e, f + 1, acc)
+        }
+    }
+}
+
+// The cube c seen at yaw and pitch, with move m turned by turn 1024ths of the way; m below 0 is
+// the cube at rest.
+fn cube_picture(c: string, yaw: int64, pitch: int64, m: int64, turn: int64) -> string {
+    still: { yaw: int64, pitch: int64, axis: int64, angle: int64 } <- eye(yaw, pitch, 0, 0);
+    case m < 0 of {
+        true -> letters(c, still, 0, part(c, full(), still, 6, false));
+        false -> case m >= 18 of {
+            true -> part(c, full(), eye(yaw, pitch, 1, 0 - quarters(m) * turn), 6, false);
+            false -> turning(c, still, eye(yaw, pitch, axis_of(m / 3), 0 - sign_of(m / 3) * quarters(m) * turn), m / 3)
+        }
+    }
+}
+
+fn turning(c: string, still: { yaw: int64, pitch: int64, axis: int64, angle: int64 }, moving: { yaw: int64, pitch: int64, axis: int64, angle: int64 }, x: int64) -> string {
+    layer: string <- part(c, slab(x, true), moving, x, true);
+    rest: string <- part(c, slab(x, false), still, x, false);
+    case shows(x, slab(x, false), still) of {
+        true -> letters(c, still, 0, concat(rest, layer));
+        false -> letters(c, still, 0, concat(layer, rest))
+    }
+}
+
+fn cross(p: { x: int64, y: int64 }, q: { x: int64, y: int64 }, x: int64, y: int64) -> int64 {
+    (q.x - p.x) * (y - p.y) - (q.y - p.y) * (x - p.x)
+}
+
+// Whether the point (x, y) of the canvas is on sticker i, with the cube at rest.
+fn covers(i: int64, e: { yaw: int64, pitch: int64, axis: int64, angle: int64 }, x: int64, y: int64) -> boolean {
+    a: int64 <- (i % 3 - 1) * 2000;
+    b: int64 <- ((i % 9) / 3 - 1) * 2000;
+    p0: { x: int64, y: int64 } <- seen(on_face(i / 9, 3000, a - 1000, b - 1000), e);
+    p1: { x: int64, y: int64 } <- seen(on_face(i / 9, 3000, a + 1000, b - 1000), e);
+    p2: { x: int64, y: int64 } <- seen(on_face(i / 9, 3000, a + 1000, b + 1000), e);
+    p3: { x: int64, y: int64 } <- seen(on_face(i / 9, 3000, a - 1000, b + 1000), e);
+    facing(p0, p1, p2) and cross(p0, p1, x, y) >= 0 and cross(p1, p2, x, y) >= 0 and cross(p2, p3, x, y) >= 0 and cross(p3, p0, x, y) >= 0
+}
+
+fn sticker_from(e: { yaw: int64, pitch: int64, axis: int64, angle: int64 }, x: int64, y: int64, i: int64) -> int64 {
+    case i >= 54 of {
+        true -> 0 - 1;
+        false -> case covers(i, e, x, y) of {
+            true -> i;
+            false -> sticker_from(e, x, y, i + 1)
+        }
+    }
+}
+
+// The sticker of the cube at the point (x, y) of the canvas, or -1.
+fn sticker_at(yaw: int64, pitch: int64, x: int64, y: int64) -> int64 {
+    sticker_from(eye(yaw, pitch, 0, 0), x, y, 0)
+}
+
+// ---- the unfolded cube ----------------------------------------------------------------------
+
+// The column and the row of a face's top left sticker in the unfolded cube: U on top, then L F
+// R B side by side, then D.
+fn face_col(f: int64) -> int64 {
+    case f of {
+        1 -> 6;
+        4 -> 0;
+        5 -> 9;
+        _: int64 -> 3
+    }
+}
+
+fn face_row(f: int64) -> int64 {
+    case f of {
+        0 -> 0;
+        3 -> 6;
+        _: int64 -> 3
+    }
+}
+
+// The top left corner of sticker i's square, 30 points a side.
+fn net_x(i: int64) -> int64 {
+    590 + (face_col(i / 9) + i % 3) * 30
+}
+
+fn net_y(i: int64) -> int64 {
+    26 + (face_row(i / 9) + (i % 9) / 3) * 30
+}
+
+fn net_from(c: string, i: int64, acc: string) -> string {
+    case i >= 54 of {
+        true -> acc;
+        false -> {
+            square: string <- gui@fill_round_rect(net_x(i) + 1, net_y(i) + 1, 28, 28, 5, paint(cube@at(c, i)));
+            case i % 9 == 4 of {
+                true -> net_from(c, i + 1, gui@join3(acc, square, gui@text(net_x(i) + 10, net_y(i) + 7, 12, ink(cube@at(c, i)), cube@slice("URFDLB", i / 9, i / 9 + 1))));
+                false -> net_from(c, i + 1, concat(acc, square))
+            }
+        }
+    }
+}
+
+// The cube unfolded, each centre with its face's letter.
+fn net(c: string) -> string {
+    net_from(c, 0, "")
+}
+
+fn cell_from(x: int64, y: int64, i: int64) -> int64 {
+    case i >= 54 of {
+        true -> 0 - 1;
+        false -> case x >= net_x(i) and x < net_x(i) + 30 and y >= net_y(i) and y < net_y(i) + 30 of {
+            true -> i;
+            false -> cell_from(x, y, i + 1)
+        }
+    }
+}
+
+// The sticker of the unfolded cube at the point (x, y) of the canvas, or -1.
+fn cell_at(x: int64, y: int64) -> int64 {
+    cell_from(x, y, 0)
+}
+
+// ---- the colours to paint with --------------------------------------------------------------
+
+// Swatch n's colour: the six colours, then grey for a sticker not known yet.
+fn swatch_code(n: int64) -> int64 {
+    cube@at("WRGYOB.", n)
+}
+
+fn swatch_x(n: int64) -> int64 {
+    590 + n * 52
+}
+
+fn swatch_y() -> int64 { 336 }
+
+fn swatches(brush: int64, n: int64, acc: string) -> string {
+    case n >= 7 of {
+        true -> acc;
+        false -> {
+            ring: string <- case swatch_code(n) == brush of {
+                true -> gui@fill_round_rect(swatch_x(n) - 4, swatch_y() - 4, 48, 48, 11, 0xFFFFFFFF);
+                false -> ""
+            };
+            well: string <- gui@fill_round_rect(swatch_x(n), swatch_y(), 40, 40, 8, paint(swatch_code(n)));
+            key: string <- gui@text(swatch_x(n) + 15, swatch_y() + 11, 13, ink(swatch_code(n)), cube@slice("1234560", n, n + 1));
+            swatches(brush, n + 1, gui@join4(acc, ring, well, key))
+        }
+    }
+}
+
+// The seven swatches, the one being painted with ringed in white.
+fn palette(brush: int64) -> string {
+    swatches(brush, 0, gui@text(590, 308, 12, 0x9AA3ACFF, "Paint with (click one, or press its number):"))
+}
+
+fn swatch_from(x: int64, y: int64, n: int64) -> int64 {
+    case n >= 7 of {
+        true -> 0 - 1;
+        false -> case x >= swatch_x(n) and x < swatch_x(n) + 40 and y >= swatch_y() and y < swatch_y() + 40 of {
+            true -> swatch_code(n);
+            false -> swatch_from(x, y, n + 1)
+        }
+    }
+}
+
+// The colour of the swatch at the point (x, y) of the canvas, or -1.
+fn swatch_at(x: int64, y: int64) -> int64 {
+    swatch_from(x, y, 0)
+}
+
+// ---- the moves of the step ------------------------------------------------------------------
+
+fn tiles(seq: string, done: int64, i: int64, acc: string) -> string {
+    case i >= length_bytes(seq) of {
+        true -> acc;
+        false -> {
+            x: int64 <- 590 + i * 46;
+            tile: int64 <- case i < done of {
+                true -> 0x2A2F36FF;
+                false -> case i == done of {
+                    true -> 0xFFD54AFF;
+                    false -> 0x3B424CFF
+                }
+            };
+            word: int64 <- case i < done of {
+                true -> 0x6F7882FF;
+                false -> case i == done of {
+                    true -> 0x111111FF;
+                    false -> 0xF2F2ECFF
+                }
+            };
+            tiles(seq, done, i + 1, gui@join3(acc, gui@fill_round_rect(x, 420, 42, 36, 8, tile), gui@text(x + 9, 428, 16, word, cube@move_name(cube@move_at(seq, i)))))
+        }
+    }
+}
+
+// The moves of a step as tiles: those done dimmed, the next one bright.
+fn strip(seq: string, done: int64) -> string {
+    tiles(seq, done, 0, gui@text(590, 396, 12, 0x9AA3ACFF, "This step's moves, the next one bright:"))
+}
+
+// A line of help where the tiles go while no lesson runs.
+fn hint(line: string) -> string {
+    gui@text(590, 410, 12, 0x9AA3ACFF, line)
+}

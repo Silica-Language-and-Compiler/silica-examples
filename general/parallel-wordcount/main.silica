@@ -419,16 +419,17 @@ fn core_count() -> int64 {
 }
 
 // Spawns mapper i, pinned to core i, and hands it its chunk; then the next, up to n mappers.
-fn start_mappers(red: actor_ref, lines: List[string, mem(normal)], i: int64, n: int64) -> int64 {
+// core is i as a uint64, which is the type spawn takes.
+fn start_mappers(red: actor_ref, lines: List[string, mem(normal)], i: int64, n: int64, core: uint64) -> int64 {
     case i >= n of {
         true -> n;
         false -> {
             sequence proc[concurrency]
-                m: actor_ref <- spawn({ reducer: red, core: i }, mapper, stack_policy(0, :keep_last_message), state_policy(:keep_state_area), to_uint64(i));
+                m: actor_ref <- spawn({ reducer: red, core: i }, mapper, stack_policy(0, :keep_last_message), state_policy(:keep_state_area), core);
                 chunk: string <- chunk_for(lines, i, n, 0);
                 _: boolean <- cast(m, chunk impl ActorMessage {})
             produces
-                pure start_mappers(red, lines, i + 1, n)
+                pure start_mappers(red, lines, i + 1, n, core + 1)
             end
         }
     }
@@ -452,7 +453,7 @@ fn main() -> int64 {
         n: int64 <- core_count();
         _: atom <- say_n("cores used: ", n);
         red: actor_ref <- spawn(initial_reducer(n), reducer, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
-        _: int64 <- start_mappers(red, corpus(), 0, n);
+        _: int64 <- start_mappers(red, corpus(), 0, n, 0);
         code: int64 <- wait_for_exit()
     produces
         pure code
