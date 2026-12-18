@@ -1,0 +1,947 @@
+// game: the game itself, one actor that every event and every reply comes to. It keeps the cube,
+// the lesson, the move being shown and the view, and it sends the gui worker the window's words
+// and pictures.
+//
+//   the gui events worker ──(:gui_reply) an event──▶ game ──wait_event──▶ (the next event)
+//   the frame timer, every 16 ms ──:timer event──▶ game: the turn moves on, a picture if one is due
+//   game ──apply (draw the canvas, set the words)──▶ gui worker ──(:gui_reply)──▶ game
+//
+// Its state:
+//
+//   cube    the cube as the picture shows it at rest: before the move being shown
+//   lesson  whether a lesson runs, its plan (solver), the step and how many of its moves are done,
+//           whether it plays by itself, and what to say when there is no lesson
+//   anim    the move being shown (-1 for none) and when it began, the moves waiting behind it, and
+//           the milliseconds a quarter turn takes
+//   cam     the view's two angles, the colour to paint with, and the mouse: what it holds (1 the
+//           cube, 2 the unfolded cube, 3 nothing), where it was, how far it has gone
+//   gfx     whether the window is up, whether a picture is on its way, whether the picture has
+//           changed since the last one, the pictures drawn, and the words last sent
+//   test    the self-test's step, its snapshot's path, and what it waits for
+//
+// The lesson's place is always ahead of the picture: Next moves the place on at once and puts
+// the move in the queue, and the picture catches up, a turn at a time. Anything that needs the
+// cube as it will be (painting, Solve) first finishes the queue in one go.
+//
+// Request ids: 1 wait_event, 2 the window, 3 words and other commands, 4 a picture, 5 the
+// self-test's snapshot.
+module game;
+
+use gui;
+use cube;
+use solver;
+use plan;
+use lessons;
+use view;
+use hud;
+
+export launch/2;
+
+// ---- small things ---------------------------------------------------------------------------
+
+fn say(s: string) -> atom {
+    sequence proc[device_io]
+        o: atom <- println(s)
+    produces
+        pure o
+    end
+}
+
+fn complain(s: string) -> atom {
+    sequence proc[device_io]
+        o: atom <- println_stderr(s)
+    produces
+        pure o
+    end
+}
+
+fn clock() -> int64 {
+    sequence proc[concurrency]
+        t: int64 <- monotonic_time()
+    produces
+        pure t
+    end
+}
+
+fn finish(code: int64) -> boolean {
+    sequence proc[concurrency]
+        r: boolean <- cast_exit(code)
+    produces
+        pure r
+    end
+}
+
+fn magnitude(n: int64) -> int64 {
+    case n < 0 of {
+        true -> 0 - n;
+        false -> n
+    }
+}
+
+fn clamp(n: int64, lo: int64, hi: int64) -> int64 {
+    case n < lo of {
+        true -> lo;
+        false -> case n > hi of {
+            true -> hi;
+            false -> n
+        }
+    }
+}
+
+// Where a byte is in a short text, or -1.
+fn index_of(text: string, code: int64, i: int64) -> int64 {
+    case i >= length_bytes(text) of {
+        true -> 0 - 1;
+        false -> case cube@at(text, i) == code of {
+            true -> i;
+            false -> index_of(text, code, i + 1)
+        }
+    }
+}
+
+// ---- the state ------------------------------------------------------------------------------
+
+fn first_state(test: boolean, path: string) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    pace: int64 <- case test of {
+        true -> 40;
+        false -> 280
+    };
+    {
+        cube: cube@solved(),
+        lesson: { on: false, plan: "", step: 0, done: 0, play: false, said: "" },
+        anim: { move: 0 - 1, since: 0, queue: "", pace: pace },
+        cam: { yaw: 0 - 400, pitch: 300, brush: 82, held: 0, mx: 0, my: 0, travel: 0 },
+        gfx: { up: false, busy: false, dirty: true, frames: 0, words: "" },
+        test: { on: test, step: 0, path: path, wait: 0, done: false, mark: 0 }
+    }
+}
+
+fn with_cube(s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }, v: string) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    { cube: v, lesson: s.lesson, anim: s.anim, cam: s.cam, gfx: s.gfx, test: s.test }
+}
+
+fn with_lesson(s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }, v: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    { cube: s.cube, lesson: v, anim: s.anim, cam: s.cam, gfx: s.gfx, test: s.test }
+}
+
+fn with_anim(s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }, v: { move: int64, since: int64, queue: string, pace: int64 }) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    { cube: s.cube, lesson: s.lesson, anim: v, cam: s.cam, gfx: s.gfx, test: s.test }
+}
+
+fn with_cam(s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }, v: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    { cube: s.cube, lesson: s.lesson, anim: s.anim, cam: v, gfx: s.gfx, test: s.test }
+}
+
+fn with_gfx(s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }, v: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    { cube: s.cube, lesson: s.lesson, anim: s.anim, cam: s.cam, gfx: v, test: s.test }
+}
+
+fn with_test(s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }, v: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 }) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    { cube: s.cube, lesson: s.lesson, anim: s.anim, cam: s.cam, gfx: s.gfx, test: v }
+}
+
+fn lesson_play(s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }, v: boolean) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    with_lesson(s, { on: s.lesson.on, plan: s.lesson.plan, step: s.lesson.step, done: s.lesson.done, play: v, said: s.lesson.said })
+}
+
+fn cam_brush(s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }, v: int64) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    with_cam(s, { yaw: s.cam.yaw, pitch: s.cam.pitch, brush: v, held: s.cam.held, mx: s.cam.mx, my: s.cam.my, travel: s.cam.travel })
+}
+
+fn gfx_up(s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }, v: boolean) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    with_gfx(s, { up: v, busy: s.gfx.busy, dirty: s.gfx.dirty, frames: s.gfx.frames, words: s.gfx.words })
+}
+
+fn gfx_dirty(s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }, v: boolean) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    with_gfx(s, { up: s.gfx.up, busy: s.gfx.busy, dirty: v, frames: s.gfx.frames, words: s.gfx.words })
+}
+
+fn gfx_words(s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }, v: string) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    with_gfx(s, { up: s.gfx.up, busy: s.gfx.busy, dirty: s.gfx.dirty, frames: s.gfx.frames, words: v })
+}
+
+fn test_done(s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }, v: boolean) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    with_test(s, { on: s.test.on, step: s.test.step, path: s.test.path, wait: s.test.wait, done: v, mark: s.test.mark })
+}
+
+// The picture has changed.
+fn dirty(s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    gfx_dirty(s, true)
+}
+
+fn at_step(s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }, step: int64, wait: int64) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    with_test(s, { on: s.test.on, step: step, path: s.test.path, wait: wait, done: s.test.done, mark: s.test.mark })
+}
+
+// The program is ending: no more events are asked for.
+fn exiting(s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }, code: int64) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    _: boolean <- finish(code);
+    test_done(s, true)
+}
+
+// ---- the actor ------------------------------------------------------------------------------
+
+// Starts the game actor. main then asks for the window, and the replies come here.
+fn launch(test: boolean, path: string) -> actor_ref {
+    sequence proc[concurrency]
+        me: actor_ref <- spawn(first_state(test, path), run, stack_policy(0, :release_on_return), state_policy(:keep_state_area))
+    produces
+        pure me
+    end
+}
+
+// Every reply comes here, and is re-created first, as anything from a dangerous worker must be.
+fn run(msg: (:gui_reply, string), s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }) -> (:no_reply, { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }) {
+    case msg of {
+        (:gui_reply, raw: string) -> {
+            sequence proc[transport, concurrency]
+                me: actor_ref <- self();
+                rc: (:ok, string) | (:rejected, atom) <- recreate(raw, { max_bytes: 1048576 });
+                next: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } <- case rc of {
+                    (:ok, text: string) -> on_gui(gui@decode(text), me, s);
+                    (:rejected, why: atom) -> refused(s, why)
+                }
+            produces
+                pure (:no_reply, next)
+            end
+        }
+    }
+}
+
+fn refused(s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }, why: atom) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    _: atom <- complain(concat("rubics: a reply was refused by recreate: ", atom_name(why)));
+    exiting(s, 1)
+}
+
+fn failed(s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }, what: string, r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    _: atom <- complain(concat(concat(concat("rubics: ", what), " failed: "), r.error_text));
+    case s.test.on of {
+        true -> test_failed(s, concat(what, " failed"));
+        false -> exiting(s, 1)
+    }
+}
+
+fn on_gui(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }, me: actor_ref, s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    case r.id of {
+        1 -> case r.ok of {
+            true -> on_event(gui@event_of(r.info), me, s);
+            false -> failed(s, "waiting for an event", r)
+        };
+        2 -> case r.ok of {
+            true -> started(me, s);
+            false -> no_window(r, s)
+        };
+        4 -> case r.ok of {
+            true -> drawn(s);
+            false -> failed(s, "drawing a picture", r)
+        };
+        5 -> test_snapshot(r, s);
+        _: int64 -> case r.ok of {
+            true -> s;
+            false -> failed(s, "a gui command", r)
+        }
+    }
+}
+
+// Without a window server (over SSH, or in CI without a session) every request answers
+// :no_display.
+fn no_window(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }, s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    case r.error == :no_display of {
+        true -> case s.test.on of {
+            true -> {
+                _: atom <- say("self-test: skipped, there is no window server (log in to a macOS desktop session)");
+                exiting(s, 2)
+            };
+            false -> {
+                _: atom <- complain("rubics: there is no window server; log in to a macOS desktop session");
+                exiting(s, 1)
+            }
+        };
+        false -> failed(s, "opening the window", r)
+    }
+}
+
+// The window is up: ask for the first event. The self-test also sets its time limit.
+fn started(me: actor_ref, s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    _1: boolean <- gui@wait_event(me, 1, 0 - 1);
+    _2: boolean <- case s.test.on of {
+        true -> gui@apply(me, 3, gui@timer(hud@limit_id(), 120000, false));
+        false -> true
+    };
+    worded(me, gfx_up(s, true))
+}
+
+// A picture is on the canvas.
+fn drawn(s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    with_gfx(s, { up: s.gfx.up, busy: false, dirty: s.gfx.dirty, frames: s.gfx.frames + 1, words: s.gfx.words })
+}
+
+// ---- the move being shown -------------------------------------------------------------------
+
+// How long the move being shown takes, in nanoseconds: a half turn half as long again, and
+// every move fast while several wait behind it.
+fn span_ns(a: { move: int64, since: int64, queue: string, pace: int64 }) -> int64 {
+    ms: int64 <- case length_bytes(a.queue) > 2 and a.pace > 70 of {
+        true -> 70;
+        false -> a.pace
+    };
+    case a.move % 3 == 1 of {
+        true -> ms * 1500000;
+        false -> ms * 1000000
+    }
+}
+
+// How far the move is, in 1024ths, starting and stopping gently.
+fn turn_of(a: { move: int64, since: int64, queue: string, pace: int64 }, now: int64) -> int64 {
+    case a.move < 0 of {
+        true -> 0;
+        false -> {
+            t: int64 <- clamp((now - a.since) * 1024 / span_ns(a), 0, 1024);
+            t * t * (3072 - 2 * t) / 1048576
+        }
+    }
+}
+
+// What is shown once the move being shown is over: the next one waiting, or nothing.
+fn after(a: { move: int64, since: int64, queue: string, pace: int64 }, now: int64) -> { move: int64, since: int64, queue: string, pace: int64 } {
+    case a.queue == "" of {
+        true -> { move: 0 - 1, since: now, queue: "", pace: a.pace };
+        false -> { move: cube@move_at(a.queue, 0), since: now, queue: cube@slice(a.queue, 1, length_bytes(a.queue)), pace: a.pace }
+    }
+}
+
+// The turn moves on; when it is over, the cube takes the move.
+fn moved(s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }, now: int64) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    a: { move: int64, since: int64, queue: string, pace: int64 } <- s.anim;
+    case a.move < 0 of {
+        true -> s;
+        false -> case now - a.since >= span_ns(a) of {
+            true -> dirty(with_anim(with_cube(s, cube@turned(s.cube, a.move)), after(a, now)));
+            false -> dirty(s)
+        }
+    }
+}
+
+// More moves to show, after those already waiting.
+fn queued(s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }, seq: string) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    a: { move: int64, since: int64, queue: string, pace: int64 } <- s.anim;
+    case seq == "" of {
+        true -> s;
+        false -> case a.move < 0 of {
+            true -> dirty(with_anim(s, { move: cube@move_at(seq, 0), since: clock(), queue: cube@slice(seq, 1, length_bytes(seq)), pace: a.pace }));
+            false -> with_anim(s, { move: a.move, since: a.since, queue: concat(a.queue, seq), pace: a.pace })
+        }
+    }
+}
+
+// The move being shown and those waiting, all done at once.
+fn settled(s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    a: { move: int64, since: int64, queue: string, pace: int64 } <- s.anim;
+    case a.move < 0 of {
+        true -> s;
+        false -> dirty(with_anim(with_cube(s, cube@run(cube@turned(s.cube, a.move), a.queue)), { move: 0 - 1, since: clock(), queue: "", pace: a.pace }))
+    }
+}
+
+// ---- the lesson -----------------------------------------------------------------------------
+
+fn no_lesson(s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }, said: string) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    dirty(with_lesson(s, { on: false, plan: "", step: 0, done: 0, play: false, said: said }))
+}
+
+fn at_place(s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }, step: int64, done: int64, play: boolean) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    dirty(with_lesson(s, { on: true, plan: s.lesson.plan, step: step, done: done, play: play, said: "" }))
+}
+
+fn taught(s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }, w: { cube: string, plan: string, err: int64 }) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    case w.err != 0 of {
+        true -> no_lesson(s, lessons@fault(w.err));
+        false -> case w.plan == "" of {
+            true -> no_lesson(s, "This cube is solved already. Press Scramble for one to practise on, or paint it as your own cube looks.");
+            false -> dirty(with_lesson(s, { on: true, plan: w.plan, step: 0, done: 0, play: false, said: "" }))
+        }
+    }
+}
+
+// Solve: says what is wrong with the cube as painted, or starts its lesson.
+fn solve_now(s0: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } <- settled(s0);
+    said: string <- solver@complaint(s.cube);
+    case said == "" of {
+        true -> taught(s, solver@solve(s.cube));
+        false -> no_lesson(s, said)
+    }
+}
+
+// The lesson's next move. Without a lesson, Next starts one.
+fn forward(s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    case s.lesson.on of {
+        true -> next_move(s, plan@moves(s.lesson.plan, s.lesson.step));
+        false -> solve_now(s)
+    }
+}
+
+fn next_move(s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }, seq: string) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    l: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string } <- s.lesson;
+    case seq == "" of {
+        true -> lesson_play(s, false);
+        false -> case l.done + 1 >= length_bytes(seq) of {
+            true -> at_place(queued(s, cube@letter(cube@move_at(seq, l.done))), l.step + 1, 0, l.play);
+            false -> at_place(queued(s, cube@letter(cube@move_at(seq, l.done))), l.step, l.done + 1, l.play)
+        }
+    }
+}
+
+// One move back, and the lesson no longer plays by itself.
+fn backward(s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    l: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string } <- s.lesson;
+    case l.on of {
+        false -> s;
+        true -> case l.done > 0 of {
+            true -> undo_at(s, l.step, l.done - 1);
+            false -> case l.step > 0 of {
+                true -> undo_at(s, l.step - 1, length_bytes(plan@moves(l.plan, l.step - 1)) - 1);
+                false -> lesson_play(s, false)
+            }
+        }
+    }
+}
+
+fn undo_at(s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }, step: int64, done: int64) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    m: int64 <- cube@move_at(plan@moves(s.lesson.plan, step), done);
+    at_place(queued(s, cube@letter(cube@inverse(m))), step, done, false)
+}
+
+// Play or Pause. Without a lesson, Play starts one.
+fn toggled(s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    case s.lesson.on of {
+        true -> lesson_play(s, s.lesson.play == false);
+        false -> {
+            s1: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } <- solve_now(s);
+            lesson_play(s1, s1.lesson.on)
+        }
+    }
+}
+
+// While the lesson plays, the next move follows a short rest after the last.
+fn played(s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }, now: int64) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    case s.lesson.on and s.lesson.play and s.anim.move < 0 and now - s.anim.since >= s.anim.pace * 1200000 of {
+        true -> forward(s);
+        false -> s
+    }
+}
+
+// ---- changing the cube ----------------------------------------------------------------------
+
+// Sticker i takes the colour being painted with. During a lesson nothing is painted, so that a
+// stray click does not end it: Escape leaves the lesson first.
+fn painted(s0: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }, i: int64) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    case s0.lesson.on of {
+        true -> s0;
+        false -> repainted(settled(s0), i)
+    }
+}
+
+fn repainted(s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }, i: int64) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    case cube@at(s.cube, i) == s.cam.brush of {
+        true -> s;
+        false -> no_lesson(with_cube(s, cube@painted(s.cube, i, s.cam.brush)), "")
+    }
+}
+
+// Escape: out of the lesson, with the cube as it is.
+fn left(s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    case s.lesson.on of {
+        true -> no_lesson(settled(s), "You left the lesson. Paint the cube, or press Solve for a new lesson from here.");
+        false -> s
+    }
+}
+
+fn by_hand(s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }, m: int64) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    said: string <- case s.lesson.on of {
+        true -> "You turned the cube yourself, so the lesson stopped. Press Solve for a new one from here.";
+        false -> s.lesson.said
+    };
+    queued(no_lesson(s, said), cube@letter(m))
+}
+
+fn scrambled(s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    queued(no_lesson(s, "Scrambled. Press Solve for the lesson, or turn it yourself with the keys U R F D L B."), cube@shuffled(clock() / 1000, 24))
+}
+
+fn fresh(s0: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }, c: string) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } <- settled(s0);
+    no_lesson(with_cube(s, c), "")
+}
+
+fn picked(s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }, code: int64) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    case code < 0 of {
+        true -> s;
+        false -> dirty(cam_brush(s, code))
+    }
+}
+
+fn reset_view(s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    c: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 } <- s.cam;
+    dirty(with_cam(s, { yaw: 0 - 400, pitch: 300, brush: c.brush, held: c.held, mx: c.mx, my: c.my, travel: c.travel }))
+}
+
+// ---- the mouse ------------------------------------------------------------------------------
+
+fn holding(s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }, held: int64, x: int64, y: int64, travel: int64) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    c: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 } <- s.cam;
+    with_cam(s, { yaw: c.yaw, pitch: c.pitch, brush: c.brush, held: held, mx: x, my: y, travel: travel })
+}
+
+// A press on the unfolded cube paints at once, one on a swatch picks its colour, and one on the
+// cube's side of the canvas may become a drag that turns the view or a click that paints.
+fn pressed(e: { kind: atom, widget: int64, value: int64, x: int64, y: int64, key: int64, modifiers: int64, text: string }, s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    case e.key != 0 of {
+        true -> s;
+        false -> case e.x < view@cube_side() of {
+            true -> holding(s, 1, e.x, e.y, 0);
+            false -> case view@cell_at(e.x, e.y) >= 0 of {
+                true -> painted(holding(s, 2, e.x, e.y, 0), view@cell_at(e.x, e.y));
+                false -> picked(holding(s, 3, e.x, e.y, 0), view@swatch_at(e.x, e.y))
+            }
+        }
+    }
+}
+
+fn dragged(e: { kind: atom, widget: int64, value: int64, x: int64, y: int64, key: int64, modifiers: int64, text: string }, s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    c: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 } <- s.cam;
+    case c.held of {
+        1 -> dirty(with_cam(s, { yaw: c.yaw + (e.x - c.mx) * 5, pitch: clamp(c.pitch + (e.y - c.my) * 5, 0 - 1000, 1000), brush: c.brush, held: 1, mx: e.x, my: e.y, travel: c.travel + magnitude(e.x - c.mx) + magnitude(e.y - c.my) }));
+        2 -> case view@cell_at(e.x, e.y) >= 0 of {
+            true -> painted(s, view@cell_at(e.x, e.y));
+            false -> s
+        };
+        _: int64 -> s
+    }
+}
+
+fn released(e: { kind: atom, widget: int64, value: int64, x: int64, y: int64, key: int64, modifiers: int64, text: string }, s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    c: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 } <- s.cam;
+    s1: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } <- holding(s, 0, e.x, e.y, 0);
+    case c.held == 1 and c.travel < 5 of {
+        true -> {
+            i: int64 <- view@sticker_at(c.yaw, c.pitch, e.x, e.y);
+            case i >= 0 of {
+                true -> painted(s1, i);
+                false -> s1
+            }
+        };
+        false -> s1
+    }
+}
+
+// ---- the keys and the buttons ---------------------------------------------------------------
+
+// A letter turns a face (with Shift the other way), a digit picks a colour.
+fn lettered(s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }, text: string) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    case length_bytes(text) == 1 of {
+        false -> s;
+        true -> {
+            code: int64 <- cube@at(text, 0);
+            low: int64 <- index_of("urfdlby", code, 0);
+            high: int64 <- index_of("URFDLBY", code, 0);
+            digit: int64 <- index_of("1234560", code, 0);
+            case low >= 0 of {
+                true -> by_hand(s, low * 3);
+                false -> case high >= 0 of {
+                    true -> by_hand(s, high * 3 + 2);
+                    false -> case digit >= 0 of {
+                        true -> picked(s, cube@at("WRGYOB.", digit));
+                        false -> s
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn typed(e: { kind: atom, widget: int64, value: int64, x: int64, y: int64, key: int64, modifiers: int64, text: string }, s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    case gui@has_command(e.modifiers) of {
+        true -> s;
+        false -> case e.key == gui@key_right() of {
+            true -> forward(lesson_play(s, false));
+            false -> case e.key == gui@key_left() of {
+                true -> backward(s);
+                false -> case e.value == 1 of {
+                    true -> s;
+                    false -> case e.key == gui@key_return() of {
+                        true -> solve_now(s);
+                        false -> case e.key == gui@key_space() of {
+                            true -> toggled(s);
+                            false -> case e.key == gui@key_escape() of {
+                                true -> left(s);
+                                false -> lettered(s, e.text)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The buttons, by their ids (hud).
+fn clicked(widget: int64, s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    case widget of {
+        10 -> solve_now(s);
+        11 -> backward(s);
+        12 -> forward(lesson_play(s, false));
+        13 -> toggled(s);
+        14 -> scrambled(s);
+        15 -> fresh(s, cube@solved());
+        16 -> fresh(s, cube@blank());
+        17 -> reset_view(s);
+        _: int64 -> s
+    }
+}
+
+// ---- events ---------------------------------------------------------------------------------
+
+// Handles one event, then asks for the next. While the self-test runs, the real mouse and keys
+// are not listened to, so that a person at the Mac cannot disturb it.
+fn on_event(e: { kind: atom, widget: int64, value: int64, x: int64, y: int64, key: int64, modifiers: int64, text: string }, me: actor_ref, s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    next: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } <- handle(e, me, s);
+    _: boolean <- case next.test.done of {
+        true -> true;
+        false -> gui@wait_event(me, 1, 0 - 1)
+    };
+    next
+}
+
+fn handle(e: { kind: atom, widget: int64, value: int64, x: int64, y: int64, key: int64, modifiers: int64, text: string }, me: actor_ref, s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    case e.kind of {
+        :timer -> case e.widget == hud@limit_id() of {
+            true -> test_failed(s, "it took more than two minutes");
+            false -> tick(me, s)
+        };
+        :mouse_moved -> s;
+        :closed -> exiting(s, 2);
+        :quit -> exiting(s, 2);
+        _: atom -> case s.test.on of {
+            true -> s;
+            false -> worded(me, acted(e, s))
+        }
+    }
+}
+
+// What the player's event does to the game (the self-test calls it too).
+fn acted(e: { kind: atom, widget: int64, value: int64, x: int64, y: int64, key: int64, modifiers: int64, text: string }, s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    case e.kind of {
+        :mouse_down -> pressed(e, s);
+        :mouse_dragged -> dragged(e, s);
+        :mouse_up -> released(e, s);
+        :key_down -> typed(e, s);
+        :clicked -> clicked(e.widget, s);
+        _: atom -> s
+    }
+}
+
+// ---- a tick ---------------------------------------------------------------------------------
+
+// Every 16 ms: the move being shown moves on, the lesson plays its next move if it is time, and
+// a picture goes out if the last one has arrived and something has changed.
+fn tick(me: actor_ref, s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    now: int64 <- clock();
+    s1: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } <- played(moved(s, now), now);
+    s2: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } <- case s1.test.on of {
+        true -> test_tick(me, s1);
+        false -> s1
+    };
+    s3: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } <- case s2.lesson.play or s2.test.on of {
+        true -> worded(me, s2);
+        false -> s2
+    };
+    framed(me, s3, now)
+}
+
+// The canvas's display list: the cube, the unfolded cube, the colours, and the step's moves.
+fn picture(s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }, now: int64) -> string {
+    l: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string } <- s.lesson;
+    below: string <- case l.on of {
+        true -> view@strip(plan@moves(l.plan, l.step), l.done);
+        false -> view@hint("Click or drag here to paint. Drag the cube on the left to look around it.")
+    };
+    gui@join5(gui@clear_to(view@background()), view@cube_picture(s.cube, s.cam.yaw, s.cam.pitch, s.anim.move, turn_of(s.anim, now)), view@net(s.cube), view@palette(s.cam.brush), below)
+}
+
+fn framed(me: actor_ref, s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }, now: int64) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    g: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string } <- s.gfx;
+    case g.up and g.dirty and g.busy == false of {
+        false -> s;
+        true -> {
+            _: boolean <- gui@apply(me, 4, gui@draw(hud@canvas_id(), picture(s, now)));
+            with_gfx(s, { up: true, busy: true, dirty: false, frames: g.frames, words: g.words })
+        }
+    }
+}
+
+// ---- the words under the picture ------------------------------------------------------------
+
+fn ended(l: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }) -> boolean {
+    l.step >= plan@steps(l.plan)
+}
+
+fn title_of(l: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }) -> string {
+    case l.on of {
+        false -> "Paint your cube";
+        true -> case ended(l) of {
+            true -> "Solved!";
+            false -> gui@join5(lessons@title(plan@stage(l.plan, l.step)), "        step ", gui@decimal(l.step + 1), " of ", gui@decimal(plan@steps(l.plan)))
+        }
+    }
+}
+
+fn idea_of(l: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }) -> string {
+    case l.on of {
+        false -> "Hold your cube with one face towards you, and keep holding it that way. Pick a colour, then click or drag over the stickers of the unfolded cube, or click them on the cube, until the picture is your cube: U is its top face, F the face towards you, R the right one. Drag the cube to look around it.";
+        true -> lessons@idea(plan@stage(l.plan, l.step))
+    }
+}
+
+fn note_of(l: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }) -> string {
+    case l.on of {
+        false -> case l.said == "" of {
+            true -> "When every sticker matches your cube, press Solve (or Return). Scramble gives you a cube to practise on.";
+            false -> l.said
+        };
+        true -> case ended(l) of {
+            true -> gui@join5("That was ", gui@decimal(length_bytes(plan@all_moves(l.plan))), " moves in ", gui@decimal(plan@steps(l.plan)), " steps. Back takes them back one at a time; Scramble, or a new painting, starts another lesson.");
+            false -> plan@note(l.plan, l.step)
+        }
+    }
+}
+
+fn next_of(l: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }) -> string {
+    case l.on of {
+        false -> "Keys: U R F D L B turn a face clockwise, with Shift the other way; Y turns the whole cube · 1 to 6 pick a colour, 0 the grey · Return solves";
+        true -> case ended(l) of {
+            true -> "Keys: ← takes one move back · Esc leaves the lesson, to paint again · U R F D L B turn a face yourself";
+            false -> next_words(l, cube@move_at(plan@moves(l.plan, l.step), l.done))
+        }
+    }
+}
+
+fn next_words(l: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, m: int64) -> string {
+    count: string <- gui@join4("Move ", gui@decimal(plan@moves_before(l.plan, l.step) + l.done + 1), " of ", gui@decimal(length_bytes(plan@all_moves(l.plan))));
+    gui@join6(count, ":   ", cube@move_name(m), "   turns ", lessons@move_words(m), ".      → or Next does it, ← takes one back, Space plays, Esc leaves the lesson.")
+}
+
+// Sends the four lines when any of them has changed.
+fn worded(me: actor_ref, s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    l: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string } <- s.lesson;
+    title: string <- title_of(l);
+    note: string <- note_of(l);
+    next: string <- next_of(l);
+    all: string <- gui@join4(title, note, next, case l.play of {
+        true -> "+";
+        false -> "-"
+    });
+    case all == s.gfx.words or s.gfx.up == false of {
+        true -> s;
+        false -> {
+            _: boolean <- gui@apply(me, 3, hud@words(title, idea_of(l), note, next, l.play));
+            gfx_words(s, all)
+        }
+    }
+}
+
+// ---- the self-test --------------------------------------------------------------------------
+//
+// A program cannot move the real mouse or press real keys, so the self-test hands acted the
+// events a player's mouse and keys would send. From there everything is what a player gets.
+
+fn ev(kind: atom, widget: int64, x: int64, y: int64, key: int64, text: string) -> { kind: atom, widget: int64, value: int64, x: int64, y: int64, key: int64, modifiers: int64, text: string } {
+    { kind: kind, widget: widget, value: 0, x: x, y: y, key: key, modifiers: 0, text: text }
+}
+
+fn click(s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }, x: int64, y: int64) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    acted(ev(:mouse_up, 2, x, y, 0, ""), acted(ev(:mouse_down, 2, x, y, 0, ""), s))
+}
+
+fn press(s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }, button: int64) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    acted(ev(:clicked, button, 0, 0, 0, ""), s)
+}
+
+fn key(s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }, code: int64, text: string) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    acted(ev(:key_down, 2, 0, 0, code, text), s)
+}
+
+fn keys(s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }, text: string, i: int64) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    case i >= length_bytes(text) of {
+        true -> s;
+        false -> keys(key(s, 0 - 1, cube@slice(text, i, i + 1)), text, i + 1)
+    }
+}
+
+// A click on sticker i of the unfolded cube.
+fn click_cell(s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }, i: int64) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    click(s, view@net_x(i) + 15, view@net_y(i) + 15)
+}
+
+fn test_failed(s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }, why: string) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    _: atom <- say(concat("self-test: FAILED: ", why));
+    exiting(s, 1)
+}
+
+fn test_tick(me: actor_ref, s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    case s.test.done of {
+        true -> s;
+        false -> case s.test.wait > 0 of {
+            true -> at_step(s, s.test.step, s.test.wait - 1);
+            false -> test_step(me, s)
+        }
+    }
+}
+
+fn test_step(me: actor_ref, s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    case s.test.step of {
+        0 -> case s.gfx.frames > 0 of {
+            true -> test_window(s);
+            false -> s
+        };
+        1 -> test_method(s, 1, 0, 0);
+        2 -> test_paint(s);
+        3 -> test_flip(s);
+        4 -> test_turns(s);
+        5 -> case s.anim.move < 0 of {
+            true -> test_lesson(s);
+            false -> s
+        };
+        6 -> case plan@stage(s.lesson.plan, s.lesson.step) >= 3 and s.anim.move < 0 of {
+            true -> at_step(press(s, hud@play_id()), 7, 10);
+            false -> s
+        };
+        7 -> {
+            _: boolean <- gui@apply(me, 5, gui@snapshot(hud@window_id(), s.test.path));
+            at_step(s, 8, 0)
+        };
+        9 -> case ended(s.lesson) and s.anim.move < 0 of {
+            true -> test_ended(s);
+            false -> s
+        };
+        10 -> case s.anim.move < 0 of {
+            true -> test_back(s);
+            false -> s
+        };
+        _: int64 -> s
+    }
+}
+
+fn test_window(s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    _: atom <- say("self-test: the window is up, and the cube is drawn");
+    at_step(s, 1, 0)
+}
+
+// The method itself, with no window: 60 scrambles, each solved and its plan checked by turning.
+fn test_method(s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }, n: int64, total: int64, most: int64) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    case n > 60 of {
+        true -> {
+            _: atom <- say(gui@join5("self-test: 60 scrambled cubes solved by the method: ", gui@decimal(total / 60), " moves on average, ", gui@decimal(most), " at most"));
+            at_step(s, 2, 0)
+        };
+        false -> {
+            c: string <- cube@run(cube@solved(), cube@shuffled(n * 7919, 30));
+            w: { cube: string, plan: string, err: int64 } <- solver@solve(c);
+            moves: string <- plan@all_moves(w.plan);
+            case w.err == 0 and solver@complaint(c) == "" and cube@all_ok(cube@run(c, moves)) of {
+                true -> test_method(s, n + 1, total + length_bytes(moves), case length_bytes(moves) > most of {
+                    true -> length_bytes(moves);
+                    false -> most
+                });
+                false -> test_failed(s, concat("the method did not solve ", c))
+            }
+        }
+    }
+}
+
+// A blank cube, a sticker painted on the unfolded cube and one on the cube itself, and what
+// Solve says of a cube that is not painted yet.
+fn test_paint(s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    s1: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } <- click_cell(key(press(s, hud@blank_id()), 0 - 1, "2"), 0);
+    i: int64 <- view@sticker_at(s1.cam.yaw, s1.cam.pitch, 265, 250);
+    s2: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } <- solve_now(click(s1, 265, 250));
+    case i >= 0 and i != 0 and cube@at(s2.cube, 0) == 82 and cube@at(s2.cube, clamp(i, 0, 53)) == 82 and s2.lesson.on == false of {
+        true -> {
+            _1: atom <- say(concat("self-test: on a blank cube, a click on the unfolded cube painted sticker 0 red, and a click on the cube itself sticker ", gui@decimal(i)));
+            _2: atom <- say(concat("self-test: Solve said: ", s2.lesson.said));
+            at_step(s2, 3, 0)
+        };
+        false -> test_failed(s2, "painting did not paint")
+    }
+}
+
+// A solved cube with the two stickers of one edge exchanged: no turning solves it.
+fn test_flip(s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    s1: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } <- click_cell(key(press(s, hud@solved_id()), 0 - 1, "3"), 7);
+    s2: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } <- key(click_cell(key(s1, 0 - 1, "1"), 19), gui@key_return(), "");
+    case s2.lesson.on == false and s2.lesson.said == lessons@fault(2) of {
+        true -> {
+            _: atom <- say("self-test: with one edge painted the wrong way round, Solve said that an edge is flipped");
+            at_step(s2, 4, 0)
+        };
+        false -> test_failed(s2, concat("a flipped edge was not found: ", s2.lesson.said))
+    }
+}
+
+fn test_turns(s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    _: atom <- say("self-test: 16 turns from the keyboard: R U' F D' L B' R U F' D L' B y R' U F");
+    at_step(keys(press(s, hud@solved_id()), "rUfDlBruFdLbyRuf", 0), 5, 0)
+}
+
+fn test_lesson(s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    case s.cube == cube@run(cube@solved(), cube@moves_of("R U' F D' L B' R U F' D L' B y R' U F")) of {
+        false -> test_failed(s, "the keys did not turn the cube as their moves do");
+        true -> {
+            s1: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } <- key(s, gui@key_return(), "");
+            case s1.lesson.on of {
+                false -> test_failed(s1, concat("no lesson: ", s1.lesson.said));
+                true -> {
+                    _: atom <- say(gui@join5("self-test: Return started the lesson: ", gui@decimal(plan@steps(s1.lesson.plan)), " steps, ", gui@decimal(length_bytes(plan@all_moves(s1.lesson.plan))), " moves"));
+                    at_step(key(s1, gui@key_space(), " "), 6, 0)
+                }
+            }
+        }
+    }
+}
+
+fn test_snapshot(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }, s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    case r.ok of {
+        true -> {
+            _: atom <- say(concat("self-test: Space played it as far as stage 3; snapshot of the window in ", s.test.path));
+            at_step(press(s, hud@play_id()), 9, 0)
+        };
+        false -> test_failed(s, concat("no snapshot: ", r.error_text))
+    }
+}
+
+fn test_ended(s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    case cube@all_ok(s.cube) of {
+        true -> {
+            _: atom <- say("self-test: the lesson played to its end, and the cube is solved");
+            at_step(key(key(key(s, gui@key_left(), ""), gui@key_left(), ""), gui@key_left(), ""), 10, 0)
+        };
+        false -> test_failed(s, "the lesson ended with the cube not solved")
+    }
+}
+
+fn test_back(s: { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } }) -> { cube: string, lesson: { on: boolean, plan: string, step: int64, done: int64, play: boolean, said: string }, anim: { move: int64, since: int64, queue: string, pace: int64 }, cam: { yaw: int64, pitch: int64, brush: int64, held: int64, mx: int64, my: int64, travel: int64 }, gfx: { up: boolean, busy: boolean, dirty: boolean, frames: int64, words: string }, test: { on: boolean, step: int64, path: string, wait: int64, done: boolean, mark: int64 } } {
+    left: int64 <- length_bytes(plan@all_moves(s.lesson.plan)) - plan@moves_before(s.lesson.plan, s.lesson.step) - s.lesson.done;
+    case left == 3 and cube@all_ok(s.cube) == false of {
+        true -> {
+            _1: atom <- say("self-test: ← three times took three moves back");
+            _0: atom <- say(case click_cell(s, 0).cube == s.cube and key(s, gui@key_escape(), "").lesson.on == false of {
+                true -> "self-test: a click during the lesson painted nothing, and Escape left the lesson";
+                false -> "self-test: FAILED: the lesson did not keep the cube from the mouse"
+            });
+            _2: atom <- say(gui@join3("self-test: ", gui@decimal(s.gfx.frames), " pictures drawn"));
+            _3: atom <- say("self-test: passed");
+            exiting(s, 2)
+        };
+        false -> test_failed(s, "going back did not take three moves back")
+    }
+}
