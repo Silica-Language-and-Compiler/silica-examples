@@ -91,17 +91,39 @@ fn octal4(m: int64) -> string {
     concat(join3(digit(m / 512 % 8), digit(m / 64 % 8), digit(m / 8 % 8)), digit(m % 8))
 }
 
+// Silica converts no types, so a value changes type bit by bit: unsigned gives the uint64 with
+// the 64 bits of n, and signed gives the int64 with the 64 bits of u.
+fn unsigned(n: int64) -> uint64 {
+    case n < 0 of {
+        true -> bnot unsigned(0 - 1 - n);
+        false -> case n == 0 of {
+            true -> 0;
+            false -> (unsigned(n / 2) shl 1) bor (case n % 2 == 1 of { true -> 1; false -> 0 })
+        }
+    }
+}
+
+fn signed(u: uint64) -> int64 {
+    case (u shr 63) == 1 of {
+        true -> 0 - 1 - signed(bnot u);
+        false -> case u == 0 of {
+            true -> 0;
+            false -> signed(u shr 1) * 2 + (case (u band 1) == 1 of { true -> 1; false -> 0 })
+        }
+    }
+}
+
 fn and_bits(a: int64, b: int64) -> int64 {
-    to_int64(to_uint64(a) band to_uint64(b))
+    signed(unsigned(a) band unsigned(b))
 }
 
 fn or_bits(a: int64, b: int64) -> int64 {
-    to_int64(to_uint64(a) bor to_uint64(b))
+    signed(unsigned(a) bor unsigned(b))
 }
 
 // a less the bits of b.
 fn without(a: int64, b: int64) -> int64 {
-    to_int64(to_uint64(a) band bnot to_uint64(b))
+    signed(unsigned(a) band bnot unsigned(b))
 }
 
 fn has_bits(a: int64, b: int64) -> boolean {

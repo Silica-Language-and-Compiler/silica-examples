@@ -12,6 +12,8 @@
 module mkdir_mode;
 
 export parse/2;
+export unsigned/1;
+export signed/1;
 
 fn at(s: string, i: int64) -> int64 {
     sequence proc[transport]
@@ -19,6 +21,28 @@ fn at(s: string, i: int64) -> int64 {
     produces
         pure b
     end
+}
+
+// Silica converts no types, so a value changes type bit by bit: unsigned gives the uint64 with
+// the 64 bits of n, and signed gives the int64 with the 64 bits of u.
+fn unsigned(n: int64) -> uint64 {
+    case n < 0 of {
+        true -> bnot unsigned(0 - 1 - n);
+        false -> case n == 0 of {
+            true -> 0;
+            false -> (unsigned(n / 2) shl 1) bor (case n % 2 == 1 of { true -> 1; false -> 0 })
+        }
+    }
+}
+
+fn signed(u: uint64) -> int64 {
+    case (u shr 63) == 1 of {
+        true -> 0 - 1 - signed(bnot u);
+        false -> case u == 0 of {
+            true -> 0;
+            false -> signed(u shr 1) * 2 + (case (u band 1) == 1 of { true -> 1; false -> 0 })
+        }
+    }
 }
 
 // The byte at i, or -1 at the end.
@@ -109,7 +133,7 @@ fn change(s: string, i: int64, who: uint64, mask: uint64, r: { next: int64, mode
                 (value: int64, next: int64) <- d;
                 after: int64 <- peek_at(s, next);
                 case value <= 4095 and who == 0 and (after == 44 or after < 0) of {
-                    true -> apply(r, at(s, i), to_uint64(value), 4095, 4095, mask, next);
+                    true -> apply(r, at(s, i), unsigned(value), 4095, 4095, mask, next);
                     false -> invalid()
                 }
             };
@@ -161,7 +185,7 @@ fn octal_mode(s: string) -> { next: int64, mode: uint64, bits: uint64 } {
     case value <= 4095 and next == length_bytes(s) of {
         false -> invalid();
         true -> {
-            v: uint64 <- to_uint64(value);
+            v: uint64 <- unsigned(value);
             // Five digits or more spell out the set-ID bits even when they are 0.
             named: uint64 <- case next < 5 of { true -> (v band 3072) bor 1023; false -> 4095 };
             { next: next, mode: v, bits: named }
@@ -174,7 +198,7 @@ fn octal_mode(s: string) -> { next: int64, mode: uint64, bits: uint64 } {
 fn parse(s: string, mask: int64) -> { ok: boolean, mode: int64, bits: int64 } {
     r: { next: int64, mode: uint64, bits: uint64 } <- case is_octal(peek_at(s, 0)) of {
         true -> octal_mode(s);
-        false -> clause(s, 0, 0, to_uint64(mask), { next: 0, mode: 511, bits: 0 })
+        false -> clause(s, 0, 0, unsigned(mask), { next: 0, mode: 511, bits: 0 })
     };
-    { ok: r.next >= 0, mode: to_int64(r.mode), bits: to_int64(r.bits) }
+    { ok: r.next >= 0, mode: signed(r.mode), bits: signed(r.bits) }
 }

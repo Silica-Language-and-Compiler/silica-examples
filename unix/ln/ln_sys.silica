@@ -42,7 +42,7 @@ fn take() -> string {
     end
 }
 
-fn nap(ms: int64) -> int64 {
+fn nap(ms: uint64) -> int64 {
     sequence proc[concurrency]
         r: int64 <- call_registered(:ln_napper, ms impl ActorMessage {})
     produces
