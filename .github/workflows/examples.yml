@@ -51,6 +51,11 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      # The installer and `silica build` download release files with curl, which by default waits
+      # five minutes on a connection that stalls and then gives up. This makes it try again soon.
+      - name: Have curl retry stalled downloads
+        run: printf 'connect-timeout = 15\nretry = 5\n' >> "$HOME/.curlrc"
+
       - name: Install the silica CLI and the latest compiler
         run: |
           curl -fsSL https://github.com/Silica-Language-and-Compiler/silica-cli/releases/latest/download/install.sh | bash
