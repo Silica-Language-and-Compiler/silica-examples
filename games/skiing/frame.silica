@@ -1,0 +1,283 @@
+// frame: the numbers `render` is given for a frame, as lists of float64 that gpu@f32_bytes packs.
+// It is pure.
+//
+// A float32 cannot hold a place 50 km down the mountain to the millimetre, so places go to the GPU
+// in metres from an origin: the corner, a multiple of 512 m, of the stretch the skier is on, and
+// heights from the plane the slope falls along at that corner (slope@base_y). The GPU is told the
+// origin, and works its noise out from whole numbers about it, as slope.silica does.
+//
+//   frame   24: the eye, the point looked at, the field of view, the seconds, the origin, the
+//           time of day, the points of the trail, the view, and the box about the trail
+//   skier   16: where, the way the skis point, lean, tuck, the time since a fall, spin, the slope
+//           under them, speed, the seconds, and whether to draw them (not through the goggles)
+//   trail   64 points of 4: where (x, z), and 1 where the skis were on the snow
+//   gates   16 of 4: first how many follow; then for each, its middle (x, height of the snow, z)
+//           and its colour, 0 red, 1 blue, 2 the finish arch
+module frame;
+
+use maths;
+use slope;
+
+export origin_x/1;
+export origin_z/1;
+export frame/4;
+export skier/4;
+export trail/3;
+export gates/1;
+export add_point/2;
+
+fn origin_x(s: { x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, air: boolean, crash: float64, lean: float64, tuck: float64, spin: float64, airtime: float64, nx: float64, ny: float64, nz: float64, turn: float64 }) -> int64 {
+    slope@origin_of(s.x)
+}
+
+fn origin_z(s: { x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, air: boolean, crash: float64, lean: float64, tuck: float64, spin: float64, airtime: float64, nx: float64, ny: float64, nz: float64, turn: float64 }) -> int64 {
+    slope@origin_of(s.z)
+}
+
+fn flag(on: boolean) -> float64 {
+    case on of {
+        true -> 1.0;
+        false -> 0.0
+    }
+}
+
+fn floats0() -> List[float64, mem(normal)] {
+    sequence proc[mem(normal)]
+        none: List[float64, mem(normal)] <- empty[float64, mem(normal)]()
+    produces
+        pure none
+    end
+}
+
+fn push(x: float64, rest: List[float64, mem(normal)]) -> List[float64, mem(normal)] {
+    sequence proc[mem(normal)]
+        out: List[float64, mem(normal)] <- prepend[float64, mem(normal)](x, rest)
+    produces
+        pure out
+    end
+}
+
+fn push4(a: float64, b: float64, c: float64, d: float64, rest: List[float64, mem(normal)]) -> List[float64, mem(normal)] {
+    push(a, push(b, push(c, push(d, rest))))
+}
+
+fn zeros(n: int64, rest: List[float64, mem(normal)]) -> List[float64, mem(normal)] {
+    zero: float64 <- 0.0;
+    case n <= 0 of {
+        true -> rest;
+        false -> zeros(n - 1, push(zero, rest))
+    }
+}
+
+// ---- the frame ------------------------------------------------------------------------------
+
+fn frame(c: { kind: int64, yaw: float64, pitch: float64, zoom: float64, ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, drag: boolean, mx: int64, my: int64, dx: float64, dz: float64 }, s: { x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, air: boolean, crash: float64, lean: float64, tuck: float64, spin: float64, airtime: float64, nx: float64, ny: float64, nz: float64, turn: float64 }, e: { tod: float64, tod_to: int64, secs: float64, last_ns: int64, pace_ns: int64, debt_ns: int64, ticks: int64 }, t: List[{ x: float64, z: float64, on: float64 }, mem(normal)]) -> List[float64, mem(normal)] {
+    ox: int64 <- origin_x(s);
+    oz: int64 <- origin_z(s);
+    fx: float64 <- maths@whole(ox);
+    fz: float64 <- maths@whole(oz);
+    y0: float64 <- slope@base_y(oz);
+    fov: float64 <- case c.kind == 3 of {
+        true -> 72.0;
+        false -> 58.0
+    };
+    big: float64 <- 1000000.0;
+    small: float64 <- 0.0 - big;
+    lox: float64 <- least_x(t, big) - fx;
+    loz: float64 <- least_z(t, big) - fz;
+    hix: float64 <- most_x(t, small) - fx;
+    hiz: float64 <- most_z(t, small) - fz;
+    box: List[float64, mem(normal)] <- push4(lox, loz, hix, hiz, zeros(4, floats0()));
+    mid: List[float64, mem(normal)] <- push4(c.lz - fz, fov, e.secs, fx, push4(fz, e.tod, maths@whole(count(t)), maths@whole(c.kind), zeros(3, box)));
+    all: List[float64, mem(normal)] <- push4(c.ex - fx, c.ey - y0, c.ez - fz, c.lx - fx, push(c.ly - y0, mid));
+    all
+}
+
+// The box about the trail.
+fn least_x(t: List[{ x: float64, z: float64, on: float64 }, mem(normal)], m: float64) -> float64 {
+    out: float64 <- case t of {
+        []: List[{ x: float64, z: float64, on: float64 }, mem(normal)] -> m;
+        [h: { x: float64, z: float64, on: float64 }, rest: List[{ x: float64, z: float64, on: float64 }, mem(normal)]] -> least_x(rest, maths@least(m, h.x))
+    };
+    out
+}
+
+fn least_z(t: List[{ x: float64, z: float64, on: float64 }, mem(normal)], m: float64) -> float64 {
+    out: float64 <- case t of {
+        []: List[{ x: float64, z: float64, on: float64 }, mem(normal)] -> m;
+        [h: { x: float64, z: float64, on: float64 }, rest: List[{ x: float64, z: float64, on: float64 }, mem(normal)]] -> least_z(rest, maths@least(m, h.z))
+    };
+    out
+}
+
+fn most_x(t: List[{ x: float64, z: float64, on: float64 }, mem(normal)], m: float64) -> float64 {
+    out: float64 <- case t of {
+        []: List[{ x: float64, z: float64, on: float64 }, mem(normal)] -> m;
+        [h: { x: float64, z: float64, on: float64 }, rest: List[{ x: float64, z: float64, on: float64 }, mem(normal)]] -> most_x(rest, maths@most(m, h.x))
+    };
+    out
+}
+
+fn most_z(t: List[{ x: float64, z: float64, on: float64 }, mem(normal)], m: float64) -> float64 {
+    out: float64 <- case t of {
+        []: List[{ x: float64, z: float64, on: float64 }, mem(normal)] -> m;
+        [h: { x: float64, z: float64, on: float64 }, rest: List[{ x: float64, z: float64, on: float64 }, mem(normal)]] -> most_z(rest, maths@most(m, h.z))
+    };
+    out
+}
+
+// ---- the skier ------------------------------------------------------------------------------
+
+fn skier(s: { x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, air: boolean, crash: float64, lean: float64, tuck: float64, spin: float64, airtime: float64, nx: float64, ny: float64, nz: float64, turn: float64 }, e: { tod: float64, tod_to: int64, secs: float64, last_ns: int64, pace_ns: int64, debt_ns: int64, ticks: int64 }, view: int64, rest: List[float64, mem(normal)]) -> List[float64, mem(normal)] {
+    ox: float64 <- maths@whole(origin_x(s));
+    oz: float64 <- maths@whole(origin_z(s));
+    y0: float64 <- slope@base_y(origin_z(s));
+    shown: float64 <- flag(view != 3);
+    tail: List[float64, mem(normal)] <- push4(s.ny, s.nz, s.speed, e.secs, push4(shown, 0.0, 0.0, 0.0, rest));
+    out: List[float64, mem(normal)] <- push4(s.x - ox, s.y - y0, s.z - oz, s.heading, push4(s.lean, s.tuck, s.crash, s.spin, push(s.nx, tail)));
+    out
+}
+
+// ---- the trail ------------------------------------------------------------------------------
+
+// The skier's last 64 points, newest first, one each metre: a point is added when the skier is
+// a metre or more from the newest.
+fn add_point(t: List[{ x: float64, z: float64, on: float64 }, mem(normal)], s: { x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, air: boolean, crash: float64, lean: float64, tuck: float64, spin: float64, airtime: float64, nx: float64, ny: float64, nz: float64, turn: float64 }) -> List[{ x: float64, z: float64, on: float64 }, mem(normal)] {
+    on: float64 <- flag(s.crash == 0.0 and not s.air);
+    p: { x: float64, z: float64, on: float64 } <- { x: s.x, z: s.z, on: on };
+    case t of {
+        []: List[{ x: float64, z: float64, on: float64 }, mem(normal)] -> one(p);
+        [h: { x: float64, z: float64, on: float64 }, _rest: List[{ x: float64, z: float64, on: float64 }, mem(normal)]] -> case far_from(h, s) or h.on != on of {
+            true -> first(prepend_pt(p, t), 64);
+            false -> t
+        }
+    }
+}
+
+fn far_from(h: { x: float64, z: float64, on: float64 }, s: { x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, air: boolean, crash: float64, lean: float64, tuck: float64, spin: float64, airtime: float64, nx: float64, ny: float64, nz: float64, turn: float64 }) -> boolean {
+    dx: float64 <- h.x - s.x;
+    dz: float64 <- h.z - s.z;
+    dx * dx + dz * dz >= 1.0
+}
+
+fn one(p: { x: float64, z: float64, on: float64 }) -> List[{ x: float64, z: float64, on: float64 }, mem(normal)] {
+    sequence proc[mem(normal)]
+        out: List[{ x: float64, z: float64, on: float64 }, mem(normal)] <- [p]
+    produces
+        pure out
+    end
+}
+
+fn prepend_pt(p: { x: float64, z: float64, on: float64 }, t: List[{ x: float64, z: float64, on: float64 }, mem(normal)]) -> List[{ x: float64, z: float64, on: float64 }, mem(normal)] {
+    sequence proc[mem(normal)]
+        out: List[{ x: float64, z: float64, on: float64 }, mem(normal)] <- prepend[{ x: float64, z: float64, on: float64 }, mem(normal)](p, t)
+    produces
+        pure out
+    end
+}
+
+fn no_points() -> List[{ x: float64, z: float64, on: float64 }, mem(normal)] {
+    sequence proc[mem(normal)]
+        none: List[{ x: float64, z: float64, on: float64 }, mem(normal)] <- empty[{ x: float64, z: float64, on: float64 }, mem(normal)]()
+    produces
+        pure none
+    end
+}
+
+fn first(t: List[{ x: float64, z: float64, on: float64 }, mem(normal)], n: int64) -> List[{ x: float64, z: float64, on: float64 }, mem(normal)] {
+    case t of {
+        []: List[{ x: float64, z: float64, on: float64 }, mem(normal)] -> t;
+        [h: { x: float64, z: float64, on: float64 }, rest: List[{ x: float64, z: float64, on: float64 }, mem(normal)]] -> case n <= 0 of {
+            true -> no_points();
+            false -> prepend_pt(h, first(rest, n - 1))
+        }
+    }
+}
+
+fn count(t: List[{ x: float64, z: float64, on: float64 }, mem(normal)]) -> int64 {
+    case t of {
+        []: List[{ x: float64, z: float64, on: float64 }, mem(normal)] -> 0;
+        [_h: { x: float64, z: float64, on: float64 }, rest: List[{ x: float64, z: float64, on: float64 }, mem(normal)]] -> 1 + count(rest)
+    }
+}
+
+// The trail as 64 points of 4 floats, from the origin, padded with zeros.
+fn trail(t: List[{ x: float64, z: float64, on: float64 }, mem(normal)], ox: float64, oz: float64) -> List[float64, mem(normal)] {
+    out: List[float64, mem(normal)] <- points(t, ox, oz, zeros((64 - count(t)) * 4, floats0()));
+    out
+}
+
+fn points(t: List[{ x: float64, z: float64, on: float64 }, mem(normal)], ox: float64, oz: float64, rest: List[float64, mem(normal)]) -> List[float64, mem(normal)] {
+    case t of {
+        []: List[{ x: float64, z: float64, on: float64 }, mem(normal)] -> rest;
+        [h: { x: float64, z: float64, on: float64 }, more: List[{ x: float64, z: float64, on: float64 }, mem(normal)]] -> point(h, ox, oz, points(more, ox, oz, rest))
+    }
+}
+
+fn point(h: { x: float64, z: float64, on: float64 }, ox: float64, oz: float64, rest: List[float64, mem(normal)]) -> List[float64, mem(normal)] {
+    out: List[float64, mem(normal)] <- push4(h.x - ox, h.z - oz, 0.0, h.on, rest);
+    out
+}
+
+// ---- the gates ------------------------------------------------------------------------------
+
+// The gates from one behind the skier to ten ahead, and the finish arch while it is within 1.5 km.
+fn gates(s: { x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, air: boolean, crash: float64, lean: float64, tuck: float64, spin: float64, airtime: float64, nx: float64, ny: float64, nz: float64, turn: float64 }) -> List[float64, mem(normal)] {
+    ox: float64 <- maths@whole(origin_x(s));
+    oz: float64 <- maths@whole(origin_z(s));
+    y0: float64 <- slope@base_y(origin_z(s));
+    after: float64 <- (s.z - 18.0) / 36.0;
+    k0: int64 <- maths@floor_of(after);
+    fz: float64 <- slope@finish_z();
+    near: boolean <- maths@absolute(fz - s.z) < 1500.0;
+    arches: int64 <- case near of {
+        true -> 1;
+        false -> 0
+    };
+    n: int64 <- how_many(k0 - 1, k0 + 10) + arches;
+    padding: List[float64, mem(normal)] <- zeros(60 - n * 4, floats0());
+    arch: List[float64, mem(normal)] <- case near of {
+        true -> finish_arch(ox, oz, y0, padding);
+        false -> padding
+    };
+    listed: List[float64, mem(normal)] <- course(k0 - 1, k0 + 10, ox, oz, y0, arch);
+    out: List[float64, mem(normal)] <- push4(maths@whole(n), 0.0, 0.0, 0.0, listed);
+    out
+}
+
+fn how_many(k: int64, last: int64) -> int64 {
+    case k > last of {
+        true -> 0;
+        false -> case slope@gate_on(k) of {
+            true -> 1 + how_many(k + 1, last);
+            false -> how_many(k + 1, last)
+        }
+    }
+}
+
+fn course(k: int64, last: int64, ox: float64, oz: float64, y0: float64, rest: List[float64, mem(normal)]) -> List[float64, mem(normal)] {
+    case k > last of {
+        true -> rest;
+        false -> case slope@gate_on(k) of {
+            true -> one_gate(k, ox, oz, y0, course(k + 1, last, ox, oz, y0, rest));
+            false -> course(k + 1, last, ox, oz, y0, rest)
+        }
+    }
+}
+
+fn one_gate(k: int64, ox: float64, oz: float64, y0: float64, rest: List[float64, mem(normal)]) -> List[float64, mem(normal)] {
+    gz: float64 <- slope@gate_z(k);
+    gx: float64 <- slope@gate_x(k);
+    gy: float64 <- slope@ground(gx, gz);
+    colour: float64 <- maths@whole(k % 2);
+    out: List[float64, mem(normal)] <- push4(gx - ox, gy - y0, gz - oz, colour, rest);
+    out
+}
+
+fn finish_arch(ox: float64, oz: float64, y0: float64, rest: List[float64, mem(normal)]) -> List[float64, mem(normal)] {
+    fz: float64 <- slope@finish_z();
+    fx: float64 <- slope@centre(fz);
+    fy: float64 <- slope@ground(fx, fz);
+    out: List[float64, mem(normal)] <- push4(fx - ox, fy - y0, fz - oz, 2.0, rest);
+    out
+}

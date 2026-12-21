@@ -1,0 +1,183 @@
+// camera: where the eye is, and the numbers the GPU is given for each frame. It is pure.
+//
+// The camera is a record { kind, yaw, pitch, zoom, ex, ey, ez, lx, ly, lz, drag, mx, my, dx, dz }.
+// kind is one of four views: 0 behind the skier, 1 low and close, 2 from high behind, 3 from the
+// skier's own eyes. A drag of the mouse turns the view about the skier (yaw) and raises or lowers
+// it (pitch); scrolling changes zoom. (ex, ey, ez) is where the eye is now and (lx, ly, lz) the
+// point it looks at; (dx, dz) is the way the camera faces across the snow, which follows the
+// skis a little late, so that the view swings wide in a turn and does not twitch with every
+// correction. They all glide toward where they should be by a part that depends on the time
+// that has passed, the same whether frames come fast or slowly. The eye is never under the snow.
+module camera;
+
+use maths;
+use slope;
+
+export start/1;
+export target/2;
+export glide/4;
+export eased/3;
+export pressed/3;
+export dragged/3;
+export released/1;
+export zoomed/2;
+export cycled/1;
+export kind_name/1;
+
+fn spot(ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64) -> { ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64 } {
+    { ex: ex, ey: ey, ez: ez, lx: lx, ly: ly, lz: lz }
+}
+
+fn kind_name(kind: int64) -> string {
+    case kind of {
+        0 -> "behind";
+        1 -> "low";
+        2 -> "from above";
+        _: int64 -> "through the goggles"
+    }
+}
+
+// The way the camera faces, turned by the drag.
+fn face_x(c: { kind: int64, yaw: float64, pitch: float64, zoom: float64, ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, drag: boolean, mx: int64, my: int64, dx: float64, dz: float64 }) -> float64 {
+    out: float64 <- c.dx * maths@cosine(c.yaw) + c.dz * maths@sine(c.yaw);
+    out
+}
+
+fn face_z(c: { kind: int64, yaw: float64, pitch: float64, zoom: float64, ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, drag: boolean, mx: int64, my: int64, dx: float64, dz: float64 }) -> float64 {
+    out: float64 <- c.dz * maths@cosine(c.yaw) - c.dx * maths@sine(c.yaw);
+    out
+}
+
+// Behind the skier by dist metres, pitch radians up, looking at a point ahead of them and down
+// the slope.
+fn behind(c: { kind: int64, yaw: float64, pitch: float64, zoom: float64, ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, drag: boolean, mx: int64, my: int64, dx: float64, dz: float64 }, s: { x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, air: boolean, crash: float64, lean: float64, tuck: float64, spin: float64, airtime: float64, nx: float64, ny: float64, nz: float64, turn: float64 }, dist: float64, pitch: float64, ahead: float64) -> { ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64 } {
+    fx: float64 <- face_x(c);
+    fz: float64 <- face_z(c);
+    flat: float64 <- dist * maths@cosine(pitch);
+    wx: float64 <- s.x - fx * flat;
+    wz: float64 <- s.z - fz * flat;
+    high: float64 <- s.y + dist * maths@sine(pitch) + 1.1;
+    floor: float64 <- slope@ground(wx, wz) + 0.7;
+    wy: float64 <- maths@most(high, floor);
+    tx: float64 <- s.x + fx * ahead;
+    tz: float64 <- s.z + fz * ahead;
+    ty: float64 <- maths@most(s.y - ahead * 0.22, slope@ground(tx, tz)) + 0.9;
+    out: { ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64 } <- spot(wx, wy, wz, tx, ty, tz);
+    out
+}
+
+// Through the skier's goggles, looking where the skis point and a little down.
+fn goggles(c: { kind: int64, yaw: float64, pitch: float64, zoom: float64, ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, drag: boolean, mx: int64, my: int64, dx: float64, dz: float64 }, s: { x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, air: boolean, crash: float64, lean: float64, tuck: float64, spin: float64, airtime: float64, nx: float64, ny: float64, nz: float64, turn: float64 }) -> { ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64 } {
+    fx: float64 <- face_x(c);
+    fz: float64 <- face_z(c);
+    ey: float64 <- s.y + 1.55 - s.tuck * 0.5;
+    tx: float64 <- s.x + fx * 14.0;
+    tz: float64 <- s.z + fz * 14.0;
+    ty: float64 <- slope@ground(tx, tz) + 1.0 - c.pitch * 8.0;
+    out: { ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64 } <- spot(s.x + fx * 0.3, ey, s.z + fz * 0.3, tx, ty, tz);
+    out
+}
+
+// Where the eye should be.
+fn target(c: { kind: int64, yaw: float64, pitch: float64, zoom: float64, ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, drag: boolean, mx: int64, my: int64, dx: float64, dz: float64 }, s: { x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, air: boolean, crash: float64, lean: float64, tuck: float64, spin: float64, airtime: float64, nx: float64, ny: float64, nz: float64, turn: float64 }) -> { ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64 } {
+    dist: float64 <- c.zoom * 5.2;
+    close: float64 <- c.zoom * 3.0;
+    far: float64 <- c.zoom * 22.0;
+    low: float64 <- c.pitch * 0.3;
+    out: { ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64 } <- case c.kind of {
+        0 -> behind(c, s, dist, c.pitch, 7.0);
+        1 -> behind(c, s, close, low, 5.0);
+        2 -> behind(c, s, far, 0.55, 10.0);
+        _: int64 -> goggles(c, s)
+    };
+    out
+}
+
+fn start(s: { x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, air: boolean, crash: float64, lean: float64, tuck: float64, spin: float64, airtime: float64, nx: float64, ny: float64, nz: float64, turn: float64 }) -> { kind: int64, yaw: float64, pitch: float64, zoom: float64, ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, drag: boolean, mx: int64, my: int64, dx: float64, dz: float64 } {
+    c: { kind: int64, yaw: float64, pitch: float64, zoom: float64, ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, drag: boolean, mx: int64, my: int64, dx: float64, dz: float64 } <- { kind: 0, yaw: 0.0, pitch: 0.2, zoom: 1.0, ex: 0.0, ey: 0.0, ez: 0.0, lx: 0.0, ly: 0.0, lz: 0.0, drag: false, mx: 0, my: 0, dx: 0.0, dz: 1.0 };
+    t: { ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64 } <- target(c, s);
+    { kind: c.kind, yaw: c.yaw, pitch: c.pitch, zoom: c.zoom, ex: t.ex, ey: t.ey, ez: t.ez, lx: t.lx, ly: t.ly, lz: t.lz, drag: c.drag, mx: c.mx, my: c.my, dx: c.dx, dz: c.dz }
+}
+
+fn toward(c: float64, t: float64, k: float64) -> float64 {
+    out: float64 <- c + (t - c) * k;
+    out
+}
+
+// The eye dt seconds closer to t: the part of the way is r dt / (1 + r dt), which never
+// overshoots however long dt is. The way it faces follows the skis at r = 3, and does not move
+// while the skier lies in the snow or flies (so a spin is seen from outside). Through the
+// goggles, and after a jump of the view, it goes all the way at once.
+fn glide(c: { kind: int64, yaw: float64, pitch: float64, zoom: float64, ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, drag: boolean, mx: int64, my: int64, dx: float64, dz: float64 }, t: { ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64 }, s: { x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, air: boolean, crash: float64, lean: float64, tuck: float64, spin: float64, airtime: float64, nx: float64, ny: float64, nz: float64, turn: float64 }, dt: float64) -> { kind: int64, yaw: float64, pitch: float64, zoom: float64, ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, drag: boolean, mx: int64, my: int64, dx: float64, dz: float64 } {
+    gap: float64 <- maths@absolute(t.ex - c.ex) + maths@absolute(t.ey - c.ey) + maths@absolute(t.ez - c.ez);
+    direct: boolean <- c.kind == 3 or gap > 60.0;
+    pull: float64 <- dt * 14.0;
+    draw: float64 <- dt * 40.0;
+    swing: float64 <- dt * 3.0;
+    k: float64 <- case direct of {
+        true -> 1.0;
+        false -> pull / (1.0 + pull)
+    };
+    kl: float64 <- case direct of {
+        true -> 1.0;
+        false -> draw / (1.0 + draw)
+    };
+    kd: float64 <- case skier_steady(s) of {
+        true -> swing / (1.0 + swing);
+        false -> 0.0
+    };
+    wx: float64 <- toward(c.dx, maths@sine(s.heading), kd);
+    wz: float64 <- toward(c.dz, maths@cosine(s.heading), kd);
+    len: float64 <- maths@most(maths@root(wx * wx + wz * wz), 0.001);
+    out: { kind: int64, yaw: float64, pitch: float64, zoom: float64, ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, drag: boolean, mx: int64, my: int64, dx: float64, dz: float64 } <- { kind: c.kind, yaw: c.yaw, pitch: c.pitch, zoom: c.zoom, ex: toward(c.ex, t.ex, k), ey: toward(c.ey, t.ey, k), ez: toward(c.ez, t.ez, k), lx: toward(c.lx, t.lx, kl), ly: toward(c.ly, t.ly, kl), lz: toward(c.lz, t.lz, kl), drag: c.drag, mx: c.mx, my: c.my, dx: wx / len, dz: wz / len };
+    out
+}
+
+fn skier_steady(s: { x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, air: boolean, crash: float64, lean: float64, tuck: float64, spin: float64, airtime: float64, nx: float64, ny: float64, nz: float64, turn: float64 }) -> boolean {
+    s.crash == 0.0 and not s.air
+}
+
+fn turned_to(c: { kind: int64, yaw: float64, pitch: float64, zoom: float64, ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, drag: boolean, mx: int64, my: int64, dx: float64, dz: float64 }, yaw: float64, pitch: float64) -> { kind: int64, yaw: float64, pitch: float64, zoom: float64, ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, drag: boolean, mx: int64, my: int64, dx: float64, dz: float64 } {
+    { kind: c.kind, yaw: yaw, pitch: pitch, zoom: c.zoom, ex: c.ex, ey: c.ey, ez: c.ez, lx: c.lx, ly: c.ly, lz: c.lz, drag: c.drag, mx: c.mx, my: c.my, dx: c.dx, dz: c.dz }
+}
+
+fn held_at(c: { kind: int64, yaw: float64, pitch: float64, zoom: float64, ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, drag: boolean, mx: int64, my: int64, dx: float64, dz: float64 }, drag: boolean, mx: int64, my: int64) -> { kind: int64, yaw: float64, pitch: float64, zoom: float64, ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, drag: boolean, mx: int64, my: int64, dx: float64, dz: float64 } {
+    { kind: c.kind, yaw: c.yaw, pitch: c.pitch, zoom: c.zoom, ex: c.ex, ey: c.ey, ez: c.ez, lx: c.lx, ly: c.ly, lz: c.lz, drag: drag, mx: mx, my: my, dx: c.dx, dz: c.dz }
+}
+
+// While the skier moves and the mouse is up, the view swings back behind them.
+fn eased(c: { kind: int64, yaw: float64, pitch: float64, zoom: float64, ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, drag: boolean, mx: int64, my: int64, dx: float64, dz: float64 }, speed: float64, dt: float64) -> { kind: int64, yaw: float64, pitch: float64, zoom: float64, ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, drag: boolean, mx: int64, my: int64, dx: float64, dz: float64 } {
+    back: float64 <- c.yaw / (1.0 + dt * 1.5);
+    case c.drag or speed < 3.0 of {
+        true -> c;
+        false -> turned_to(c, back, c.pitch)
+    }
+}
+
+fn pressed(c: { kind: int64, yaw: float64, pitch: float64, zoom: float64, ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, drag: boolean, mx: int64, my: int64, dx: float64, dz: float64 }, x: int64, y: int64) -> { kind: int64, yaw: float64, pitch: float64, zoom: float64, ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, drag: boolean, mx: int64, my: int64, dx: float64, dz: float64 } {
+    held_at(c, true, x, y)
+}
+
+// A drag turns the view: 0.006 radians a point sideways, 0.004 up and down.
+fn dragged(c: { kind: int64, yaw: float64, pitch: float64, zoom: float64, ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, drag: boolean, mx: int64, my: int64, dx: float64, dz: float64 }, x: int64, y: int64) -> { kind: int64, yaw: float64, pitch: float64, zoom: float64, ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, drag: boolean, mx: int64, my: int64, dx: float64, dz: float64 } {
+    yaw: float64 <- maths@wrap(c.yaw + maths@whole(x - c.mx) * 0.006);
+    pitch: float64 <- c.pitch + maths@whole(y - c.my) * 0.004;
+    case c.drag of {
+        true -> held_at(turned_to(c, yaw, maths@clamp(pitch, -0.05, 1.2)), true, x, y);
+        false -> c
+    }
+}
+
+fn released(c: { kind: int64, yaw: float64, pitch: float64, zoom: float64, ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, drag: boolean, mx: int64, my: int64, dx: float64, dz: float64 }) -> { kind: int64, yaw: float64, pitch: float64, zoom: float64, ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, drag: boolean, mx: int64, my: int64, dx: float64, dz: float64 } {
+    held_at(c, false, 0, 0)
+}
+
+fn zoomed(c: { kind: int64, yaw: float64, pitch: float64, zoom: float64, ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, drag: boolean, mx: int64, my: int64, dx: float64, dz: float64 }, factor: float64) -> { kind: int64, yaw: float64, pitch: float64, zoom: float64, ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, drag: boolean, mx: int64, my: int64, dx: float64, dz: float64 } {
+    zoom: float64 <- maths@clamp(c.zoom * factor, 0.5, 3.0);
+    { kind: c.kind, yaw: c.yaw, pitch: c.pitch, zoom: zoom, ex: c.ex, ey: c.ey, ez: c.ez, lx: c.lx, ly: c.ly, lz: c.lz, drag: c.drag, mx: c.mx, my: c.my, dx: c.dx, dz: c.dz }
+}
+
+// The next of the four views, from straight behind.
+fn cycled(c: { kind: int64, yaw: float64, pitch: float64, zoom: float64, ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, drag: boolean, mx: int64, my: int64, dx: float64, dz: float64 }) -> { kind: int64, yaw: float64, pitch: float64, zoom: float64, ex: float64, ey: float64, ez: float64, lx: float64, ly: float64, lz: float64, drag: boolean, mx: int64, my: int64, dx: float64, dz: float64 } {
+    { kind: (c.kind + 1) % 4, yaw: 0.0, pitch: 0.2, zoom: c.zoom, ex: c.ex, ey: c.ey, ez: c.ez, lx: c.lx, ly: c.ly, lz: c.lz, drag: false, mx: 0, my: 0, dx: c.dx, dz: c.dz }
+}

@@ -1,0 +1,366 @@
+// slope: the mountain, from whole numbers. It is pure.
+//
+// x runs across the valley and z down it, in metres; y is up. Nothing of the mountain is stored:
+// the height of the ground at a point, and what stands on each cell of 8 m, are worked out from
+// the point's or the cell's numbers by `scramble`, and the Metal kernel (kernels.silica) does
+// the very same sums on the GPU. So the trees the skier runs into here are the trees drawn
+// there, and the self-test compares the two over 4096 cells.
+//
+// The ground falls 0.3 m for every metre down. The piste is 60 m wide and winds from side to
+// side (`centre`); beyond it the ground rises into banks, then forest, then mountains. Every
+// 400 m there is a kicker across the middle of the piste, and down the first 2 km a course of
+// gates, alternately red and blue, set 7 m to either side of the middle.
+module slope;
+
+use maths;
+
+export scramble/3;
+export centre/1;
+export centre_mm/1;
+export ground/2;
+export object/2;
+export cell_of/1;
+export origin_of/1;
+export gate_on/1;
+export gate_z/1;
+export gate_x/1;
+export gate_crossed/2;
+export finish_z/0;
+export kicker_crossed/2;
+export base_y/1;
+export grade/0;
+
+fn modulus() -> int64 { 4294967296 }
+
+fn grade() -> float64 { 0.3 }
+
+fn finish_z() -> float64 { 2000.0 }
+
+// The low 32 bits of n, as a uint holds them.
+fn u32(n: int64) -> int64 {
+    ((n % modulus()) + modulus()) % modulus()
+}
+
+// A number from 0 to 2^24 - 1 for (a, b, seed): sums and products that keep their low 32 bits,
+// as a uint does in Metal, where h / 65536 is h >> 16.
+fn scramble(a: int64, b: int64, seed: int64) -> int64 {
+    h1: int64 <- (u32(a) * 374761393 + u32(b) * 668265263 + seed * 1013904223) % modulus();
+    h2: int64 <- (((h1 / 65536 + h1) % modulus()) * 1103515245) % modulus();
+    h3: int64 <- (((h2 / 8192 + h2) % modulus()) * 69069) % modulus();
+    h3 / 256
+}
+
+// Division that rounds down, also for negative numbers.
+fn floor_div(a: int64, b: int64) -> int64 {
+    case a >= 0 of {
+        true -> a / b;
+        false -> 0 - (0 - a + b - 1) / b
+    }
+}
+
+fn floor_mod(a: int64, b: int64) -> int64 {
+    a - floor_div(a, b) * b
+}
+
+// The 8 m cell a coordinate is in, and the corner (a multiple of 512 m) the GPU measures from.
+fn cell_of(x: float64) -> int64 {
+    scaled: float64 <- x / 8.0;
+    maths@floor_of(scaled)
+}
+
+fn origin_of(x: float64) -> int64 {
+    scaled: float64 <- x / 512.0;
+    maths@floor_of(scaled) * 512
+}
+
+// The height at z = 0 of the plane the slope falls along, at a given origin: places sent to the
+// GPU are measured from it.
+fn base_y(oz: int64) -> float64 {
+    out: float64 <- 0.0 - grade() * maths@whole(oz);
+    out
+}
+
+// ---- noise --------------------------------------------------------------------------------
+
+fn lat(i: int64, j: int64, seed: int64) -> float64 {
+    out: float64 <- maths@whole(scramble(i, j, seed)) / 16777216.0;
+    out
+}
+
+fn lat8(j: int64, seed: int64) -> float64 {
+    out: float64 <- maths@whole(scramble(j, 0, seed) / 65536) / 256.0;
+    out
+}
+
+fn fade3(f: float64) -> float64 {
+    out: float64 <- f * f * (3.0 - f * 2.0);
+    out
+}
+
+fn fade5(f: float64) -> float64 {
+    out: float64 <- f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    out
+}
+
+fn mix(a: float64, b: float64, f: float64) -> float64 {
+    out: float64 <- a + (b - a) * f;
+    out
+}
+
+// Value noise, 0 to 1, on a lattice of side size.
+fn noise2(x: float64, z: float64, size: float64, seed: int64) -> float64 {
+    qx: float64 <- x / size;
+    qz: float64 <- z / size;
+    ix: int64 <- maths@floor_of(qx);
+    iz: int64 <- maths@floor_of(qz);
+    fx: float64 <- fade3(qx - maths@whole(ix));
+    fz: float64 <- fade3(qz - maths@whole(iz));
+    top: float64 <- mix(lat(ix, iz, seed), lat(ix + 1, iz, seed), fx);
+    bottom: float64 <- mix(lat(ix, iz + 1, seed), lat(ix + 1, iz + 1, seed), fx);
+    out: float64 <- mix(top, bottom, fz);
+    out
+}
+
+fn noise1(z: float64, size: float64, seed: int64) -> float64 {
+    q: float64 <- z / size;
+    i: int64 <- maths@floor_of(q);
+    f: float64 <- fade3(q - maths@whole(i));
+    out: float64 <- mix(lat8(i, seed), lat8(i + 1, seed), f);
+    out
+}
+
+// The 16 directions of the gradients, a sixteenth of a turn apart.
+fn dir_x(h: int64) -> float64 {
+    a: float64 <- maths@whole(h) * 0.39269908169872414;
+    out: float64 <- maths@cosine(a);
+    out
+}
+
+fn dir_z(h: int64) -> float64 {
+    a: float64 <- maths@whole(h) * 0.39269908169872414;
+    out: float64 <- maths@sine(a);
+    out
+}
+
+fn grad(i: int64, j: int64, seed: int64, fx: float64, fz: float64) -> float64 {
+    h: int64 <- scramble(i, j, seed) % 16;
+    out: float64 <- dir_x(h) * fx + dir_z(h) * fz;
+    out
+}
+
+// Gradient noise, about -0.7 to 0.7.
+fn gnoise2(x: float64, z: float64, size: float64, seed: int64) -> float64 {
+    qx: float64 <- x / size;
+    qz: float64 <- z / size;
+    ix: int64 <- maths@floor_of(qx);
+    iz: int64 <- maths@floor_of(qz);
+    fx: float64 <- qx - maths@whole(ix);
+    fz: float64 <- qz - maths@whole(iz);
+    gx: float64 <- fx - 1.0;
+    gz: float64 <- fz - 1.0;
+    a: float64 <- grad(ix, iz, seed, fx, fz);
+    b: float64 <- grad(ix + 1, iz, seed, gx, fz);
+    c: float64 <- grad(ix, iz + 1, seed, fx, gz);
+    d: float64 <- grad(ix + 1, iz + 1, seed, gx, gz);
+    wx: float64 <- fade5(fx);
+    wz: float64 <- fade5(fz);
+    out: float64 <- mix(mix(a, b, wx), mix(c, d, wx), wz);
+    out
+}
+
+// ---- the piste ------------------------------------------------------------------------------
+
+// The middle of the piste at z, in metres across.
+fn centre(z: float64) -> float64 {
+    wide: float64 <- noise1(z, 512.0, 11) * 119.808 - 60.0;
+    narrow: float64 <- noise1(z, 128.0, 12) * 30.0 - 15.0;
+    out: float64 <- wide + narrow;
+    out
+}
+
+// The same in whole millimetres, at the middle of the row of cells iz, in whole numbers only:
+// what grows where is decided from this, so that the GPU cannot decide otherwise by a rounding.
+fn centre_mm(iz: int64) -> int64 {
+    ja: int64 <- floor_div(iz, 64);
+    qa: int64 <- 2 * (iz - ja * 64) + 1;
+    a: int64 <- scramble(ja, 0, 11) / 65536;
+    b: int64 <- scramble(ja + 1, 0, 11) / 65536;
+    va: int64 <- a * 2097152 + (b - a) * (qa * qa * (384 - 2 * qa));
+    jb: int64 <- floor_div(iz, 16);
+    qb: int64 <- 2 * (iz - jb * 16) + 1;
+    c: int64 <- scramble(jb, 0, 12) / 65536;
+    d: int64 <- scramble(jb + 1, 0, 12) / 65536;
+    vb: int64 <- c * 32768 + (d - c) * (qb * qb * (96 - 2 * qb));
+    (va / 4096) * 117 / 128 - 60000 + (vb / 256) * 30000 / 32768 - 15000
+}
+
+// The kicker of the jump every 400 m, at z = 300 + 400 k: a ramp of 14 m up to a lip 2 m high,
+// across the middle 18 m of the piste.
+fn kicker(z: float64, u: float64) -> float64 {
+    s0: float64 <- z - 300.0;
+    turns: float64 <- s0 / 400.0 + 0.5;
+    s: float64 <- s0 - maths@whole(maths@floor_of(turns)) * 400.0;
+    across: float64 <- 1.0 - maths@smooth(maths@absolute(u), 9.0, 12.0);
+    r: float64 <- (s + 14.0) / 14.0;
+    lip: float64 <- 1.0 - s / 1.2;
+    up: float64 <- case s < -14.0 of {
+        true -> 0.0;
+        false -> case s < 0.0 of {
+            true -> r * r * 2.0;
+            false -> case s < 1.2 of {
+                true -> lip * 2.0;
+                false -> 0.0
+            }
+        }
+    };
+    out: float64 <- up * across;
+    out
+}
+
+// The mountains, from 120 m out: ridges of four sizes, bent by a fifth.
+fn ridges(x: float64, z: float64, i: int64, amp: float64) -> float64 {
+    r: float64 <- 1.0 - maths@absolute(gnoise2(x, z, octave(i), 21 + i) * 1.5);
+    here: float64 <- amp * r * r;
+    next: float64 <- amp * 0.45;
+    out: float64 <- case i >= 3 of {
+        true -> here;
+        false -> here + ridges(x, z, i + 1, next)
+    };
+    out
+}
+
+fn octave(i: int64) -> float64 {
+    case i of {
+        0 -> 512.0;
+        1 -> 256.0;
+        2 -> 128.0;
+        _: int64 -> 64.0
+    }
+}
+
+fn mountains(x: float64, z: float64, au: float64) -> float64 {
+    wx: float64 <- x + gnoise2(x, z, 512.0, 25) * 160.0;
+    wz: float64 <- z + gnoise2(x, z, 512.0, 26) * 160.0;
+    m: float64 <- ridges(wx, wz, 0, 1.0);
+    out: float64 <- m * 300.0 * maths@smooth(au, 120.0, 700.0);
+    out
+}
+
+// The height of the ground at (x, z).
+fn ground(x: float64, z: float64) -> float64 {
+    c: float64 <- centre(z);
+    u: float64 <- x - c;
+    au: float64 <- maths@absolute(u);
+    a: float64 <- maths@most(au - 30.0, 0.0);
+    side: float64 <- a * 0.07 + a * a * 0.0005;
+    m: float64 <- case au > 120.0 of {
+        true -> mountains(x, z, au);
+        false -> 0.0
+    };
+    bumps: float64 <- (noise2(x, z, 32.0, 31) - 0.5) * 4.0 + (noise2(x, z, 16.0, 32) - 0.5) * 1.5;
+    rough: float64 <- maths@smooth(au, 26.0, 55.0) * bumps;
+    roll: float64 <- (noise2(x, z, 64.0, 33) - 0.5) * 1.2;
+    out: float64 <- side + m + rough + roll + kicker(z, u) - z * grade();
+    out
+}
+
+// ---- what stands on a cell ------------------------------------------------------------------
+
+// What stands on the cell (cx, cz): kind 0 nothing, 1 a pine h metres tall whose lowest branches
+// reach r metres out, 2 a rock of radius r; (x, z) is its middle. Trees grow thickly from 6 m
+// past the edge of the piste, thin out on the mountain from 380 m and stop at 560 m; on the
+// piste a few stand near the edges, never within 12 m of the middle, where the gates are.
+// code is the number the GPU's probe writes for it.
+fn none_here() -> { kind: int64, x: float64, z: float64, h: float64, r: float64, code: int64 } {
+    { kind: 0, x: 0.0, z: 0.0, h: 0.0, r: 0.0, code: 0 }
+}
+
+fn density(u: int64) -> int64 {
+    case u < 12 of {
+        true -> 0;
+        false -> case u < 28 of {
+            true -> 8;
+            false -> case u < 36 of {
+                true -> 8 + (u - 28) * 60;
+                false -> case u < 380 of {
+                    true -> 520;
+                    false -> case u < 560 of {
+                        true -> 520 - (u - 380) * 14 / 5;
+                        false -> 10
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn object(cx: int64, cz: int64) -> { kind: int64, x: float64, z: float64, h: float64, r: float64, code: int64 } {
+    h: int64 <- scramble(cx, cz, 7);
+    um: int64 <- cx * 8000 + 4000 - centre_mm(cz);
+    u: int64 <- case um < 0 of { true -> (0 - um) / 1000; false -> um / 1000 };
+    rocks: int64 <- case u < 28 of { true -> 45; false -> 8 };
+    case h % 1000 >= density(u) of {
+        true -> none_here();
+        false -> placed(cx, cz, h, (h / 1024) % 100 < rocks)
+    }
+}
+
+fn placed(cx: int64, cz: int64, h: int64, rock: boolean) -> { kind: int64, x: float64, z: float64, h: float64, r: float64, code: int64 } {
+    jx: int64 <- (h / 4096) % 64;
+    jz: int64 <- (h / 262144) % 64;
+    x: float64 <- maths@whole(cx * 80 + 5 + jx) / 10.0;
+    z: float64 <- maths@whole(cz * 80 + 5 + jz) / 10.0;
+    case rock of {
+        true -> {
+            size: int64 <- (h / 16) % 12;
+            r: float64 <- maths@whole(size) * 0.12 + 0.5;
+            { kind: 2, x: x, z: z, h: 0.0, r: r, code: 2 + 2 * size + 32 * jx + 2048 * jz }
+        };
+        false -> {
+            size: int64 <- (h / 16) % 9;
+            tall: float64 <- maths@whole(size + 7);
+            r: float64 <- tall * 0.24;
+            { kind: 1, x: x, z: z, h: tall, r: r, code: 1 + 2 * size + 32 * jx + 2048 * jz }
+        }
+    }
+}
+
+// ---- the course ----------------------------------------------------------------------------
+
+// Gate k (1 to 54) stands at z = 36 k + 18, but none from 20 m before a kicker to 40 m after it.
+fn gate_on(k: int64) -> boolean {
+    s: int64 <- floor_mod(36 * k + 18 - 300, 400);
+    k >= 1 and k <= 54 and s < 380 and s >= 40
+}
+
+fn gate_z(k: int64) -> float64 {
+    maths@whole(36 * k + 18)
+}
+
+// The middle of gate k: 7 m left of the middle of the piste for the even ones, right for the odd.
+fn gate_x(k: int64) -> float64 {
+    c: float64 <- centre(gate_z(k));
+    out: float64 <- case k % 2 == 1 of {
+        true -> c + 7.0;
+        false -> c - 7.0
+    };
+    out
+}
+
+// The gate whose line was crossed going from z0 to z1 (downhill), or 0.
+fn gate_crossed(z0: float64, z1: float64) -> int64 {
+    before: float64 <- (z0 - 18.0) / 36.0;
+    after: float64 <- (z1 - 18.0) / 36.0;
+    k: int64 <- maths@floor_of(after);
+    case maths@floor_of(before) < k and gate_on(k) of {
+        true -> k;
+        false -> 0
+    }
+}
+
+// Whether the lip of a kicker was passed going from z0 to z1.
+fn kicker_crossed(z0: float64, z1: float64) -> boolean {
+    before: float64 <- (z0 - 300.0) / 400.0;
+    after: float64 <- (z1 - 300.0) / 400.0;
+    maths@floor_of(before) < maths@floor_of(after)
+}

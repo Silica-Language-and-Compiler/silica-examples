@@ -1,0 +1,158 @@
+// hud: what the window shows around and over the picture, as gui commands, and its words. It is
+// pure: it only writes commands down, and the game actor sends them.
+//
+// The ids the program gives its window, widgets and timers:
+//
+//    1 the window       3 the status line       90 the frame timer (every 16 ms)
+//    2 the canvas       4 the line of keys      91 the self-test's time limit
+module hud;
+
+use gui;
+use maths;
+use slope;
+use skier;
+use run;
+use camera;
+
+export window_id/0;
+export canvas_id/0;
+export status_id/0;
+export keys_id/0;
+export timer_id/0;
+export limit_id/0;
+export interface/2;
+export status/4;
+export keys/1;
+export overlay/3;
+export kmh/1;
+export light_name/1;
+
+fn window_id() -> int64 { 1 }
+fn canvas_id() -> int64 { 2 }
+fn status_id() -> int64 { 3 }
+fn keys_id() -> int64 { 4 }
+fn timer_id() -> int64 { 90 }
+fn limit_id() -> int64 { 91 }
+
+// The window: the picture on a canvas of the render's size, and two lines of text under it, on a
+// dark background. The canvas takes the keyboard, and the frame timer starts.
+fn interface(width: int64, height: int64) -> string {
+    lines: string <- gui@padded(8, gui@column(0, 3, concat(gui@label(status_id(), "Waxing the skis…"), gui@label(keys_id(), keys(0)))));
+    body: string <- gui@column(5, 0, concat(gui@canvas(canvas_id(), width, height), lines));
+    gui@join8(
+        gui@set_app_name("Skiing"),
+        gui@window(window_id(), "Skiing", width, height + 46, body),
+        gui@set_resizable(window_id(), false),
+        gui@set_color(5, 0x101418FF),
+        gui@set_color(canvas_id(), 0xC8D4E0FF),
+        gui@join3(gui@set_font(status_id(), 13, true), gui@set_color(status_id(), 0xF2F4F8FF), gui@set_font(keys_id(), 11, false)),
+        gui@join2(gui@set_color(keys_id(), 0x9AA4B0FF), gui@focus(canvas_id())),
+        gui@timer(timer_id(), 16, true))
+}
+
+// ---- words ----------------------------------------------------------------------------------
+
+// A speed in metres a second as kilometres an hour.
+fn kmh(speed: float64) -> int64 {
+    scaled: float64 <- maths@absolute(speed) * 3.6;
+    maths@rounded(scaled)
+}
+
+fn light_name(tod: int64) -> string {
+    case tod % 4 of {
+        0 -> "morning";
+        1 -> "midday";
+        2 -> "evening";
+        _: int64 -> "snowfall"
+    }
+}
+
+fn metres(x: float64) -> string {
+    concat(gui@decimal(maths@rounded(x)), " m")
+}
+
+// The status line: how far down, the gates, the falls, the best jump, the light and the view.
+fn status(s: { x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, air: boolean, crash: float64, lean: float64, tuck: float64, spin: float64, airtime: float64, nx: float64, ny: float64, nz: float64, turn: float64 }, r: { started: boolean, done: boolean, secs: float64, gates: int64, missed: int64, crashes: int64, air: float64, spins: int64, msg: string, msg_secs: float64, final: float64, dist: float64 }, tod: int64, view: int64) -> string {
+    sep: string <- "   ·   ";
+    down: string <- concat(metres(maths@most(s.z, 0.0)), " down");
+    gates: string <- concat(concat(concat("gates ", gui@decimal(r.gates)), " of "), gui@decimal(r.gates + r.missed));
+    falls: string <- case r.crashes == 1 of {
+        true -> "1 fall";
+        false -> concat(gui@decimal(r.crashes), " falls")
+    };
+    scaled: float64 <- r.air * 10.0;
+    air: string <- concat(concat("best air ", run@tenths(maths@rounded(scaled))), " s");
+    first: string <- concat(concat(down, sep), concat(gates, concat(sep, falls)));
+    concat(concat(first, concat(sep, air)), concat(sep, concat(light_name(tod), concat(sep, concat("seen ", camera@kind_name(view))))))
+}
+
+fn keys(fps: int64) -> string {
+    moves: string <- "W tuck · S brake · A D carve, and spin in the air · Space jump · V view · T light · R restart · drag, scroll: look";
+    case fps > 0 of {
+        true -> concat(moves, concat("     ", concat(gui@decimal(fps), " fps")));
+        false -> moves
+    }
+}
+
+// ---- drawn over the picture -----------------------------------------------------------------
+
+// About how wide a line of text is.
+fn width_of(text: string, size: int64) -> int64 {
+    length_bytes(text) * size * 56 / 100
+}
+
+// The clock and the gates at the top left.
+fn clock(r: { started: boolean, done: boolean, secs: float64, gates: int64, missed: int64, crashes: int64, air: float64, spins: int64, msg: string, msg_secs: float64, final: float64, dist: float64 }) -> string {
+    shown: float64 <- case r.done of {
+        true -> r.final;
+        false -> r.secs
+    };
+    gates: string <- concat(concat(concat("Gates ", gui@decimal(r.gates)), " / "), gui@decimal(r.gates + r.missed));
+    gui@join3(
+        gui@fill_round_rect(16, 14, 150, 58, 8, 0x0A1424AA),
+        gui@text(28, 18, 24, 0xFFFFFFFF, run@clock_text(shown)),
+        gui@text(28, 48, 13, 0xD6E2F0FF, gates))
+}
+
+// The last thing worth saying, in the middle at the top, while it lasts.
+fn message(size: { width: int64, height: int64 }, r: { started: boolean, done: boolean, secs: float64, gates: int64, missed: int64, crashes: int64, air: float64, spins: int64, msg: string, msg_secs: float64, final: float64, dist: float64 }) -> string {
+    w: int64 <- width_of(r.msg, 22) + 36;
+    x: int64 <- (size.width - w) / 2;
+    case r.msg_secs > 0.0 and length_bytes(r.msg) > 0 of {
+        true -> gui@join2(
+            gui@fill_round_rect(x, 22, w, 40, 10, 0x0A1424BB),
+            gui@text(x + 18, 28, 22, 0xFFFFFFFF, r.msg));
+        false -> ""
+    }
+}
+
+fn hint(size: { width: int64, height: int64 }, r: { started: boolean, done: boolean, secs: float64, gates: int64, missed: int64, crashes: int64, air: float64, spins: int64, msg: string, msg_secs: float64, final: float64, dist: float64 }) -> string {
+    text: string <- "Press W to push off";
+    w: int64 <- width_of(text, 20) + 36;
+    x: int64 <- (size.width - w) / 2;
+    case r.started of {
+        true -> "";
+        false -> gui@join2(
+            gui@fill_round_rect(x, size.height - 120, w, 38, 10, 0x0A1424BB),
+            gui@text(x + 18, size.height - 114, 20, 0xFFFFFFFF, text))
+    }
+}
+
+// The speed at the bottom right, with a bar that fills toward 130 km/h.
+fn dial(size: { width: int64, height: int64 }, s: { x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, air: boolean, crash: float64, lean: float64, tuck: float64, spin: float64, airtime: float64, nx: float64, ny: float64, nz: float64, turn: float64 }) -> string {
+    x: int64 <- size.width - 150;
+    y: int64 <- size.height - 74;
+    share: float64 <- maths@absolute(s.speed) / 36.0 * 126.0;
+    bar: int64 <- maths@rounded(maths@clamp(share, 0.0, 126.0));
+    gui@join5(
+        gui@fill_round_rect(x, y, 134, 58, 8, 0x0A142499),
+        gui@text(x + 12, y + 6, 26, 0xFFFFFFFF, gui@decimal(kmh(s.speed))),
+        gui@text(x + 78, y + 18, 12, 0xD6E2F0FF, "km/h"),
+        gui@fill_round_rect(x + 4, y + 44, 126, 6, 3, 0xFFFFFF33),
+        gui@fill_round_rect(x + 4, y + 44, bar, 6, 3, 0x2F8CFFFF))
+}
+
+// What is drawn over the picture, after it.
+fn overlay(size: { width: int64, height: int64 }, s: { x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, air: boolean, crash: float64, lean: float64, tuck: float64, spin: float64, airtime: float64, nx: float64, ny: float64, nz: float64, turn: float64 }, r: { started: boolean, done: boolean, secs: float64, gates: int64, missed: int64, crashes: int64, air: float64, spins: int64, msg: string, msg_secs: float64, final: float64, dist: float64 }) -> string {
+    concat(concat(clock(r), message(size, r)), concat(hint(size, r), dial(size, s)))
+}

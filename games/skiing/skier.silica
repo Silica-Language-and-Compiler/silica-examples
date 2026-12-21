@@ -1,0 +1,243 @@
+// skier: how the skier moves. It is pure.
+//
+// The skier is a record: (x, y, z) is where the feet are; heading is the way the skis point, 0
+// straight down the fall line (+z) and growing to the right (+x); speed is metres a second along
+// the heading, vy upward; air whether they fly; crash the seconds since a fall, 0 when standing;
+// lean how far they lean into a turn, tuck how far they crouch (0 to 1), spin how far they have
+// turned about in the air; airtime the seconds of the flight so far; (nx, ny, nz) the slope under
+// them, for drawing the skis flat on it; turn how fast the heading changes.
+//
+// On the snow the slope pulls them along the skis, snow and air hold them back, a turn costs a
+// little speed and S brakes hard. Where the ground falls away faster than a body can follow (the
+// lip of a kicker, a sharp crest at speed) they fly, and in the air A and D spin them. They land
+// well if they come down the right way round and not too hard; otherwise, as when they meet a
+// tree or a rock, they fall, slide to a stop and are put back on their feet in the middle of
+// the piste after 2.2 s.
+module skier;
+
+use maths;
+use slope;
+
+export start/0;
+export step/3;
+export jumped/1;
+export standing/1;
+export spins/1;
+export at/2;
+
+fn g() -> float64 { 9.81 }
+
+// At the top of the course, in the middle of the piste, facing down.
+fn start() -> { x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, air: boolean, crash: float64, lean: float64, tuck: float64, spin: float64, airtime: float64, nx: float64, ny: float64, nz: float64, turn: float64 } {
+    zero: float64 <- 0.0;
+    out: { x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, air: boolean, crash: float64, lean: float64, tuck: float64, spin: float64, airtime: float64, nx: float64, ny: float64, nz: float64, turn: float64 } <- at(zero, zero);
+    out
+}
+
+// Standing still at (centre + x, z), facing down.
+fn at(x: float64, z: float64) -> { x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, air: boolean, crash: float64, lean: float64, tuck: float64, spin: float64, airtime: float64, nx: float64, ny: float64, nz: float64, turn: float64 } {
+    cx: float64 <- slope@centre(z) + x;
+    y: float64 <- slope@ground(cx, z);
+    { x: cx, y: y, z: z, heading: 0.0, speed: 0.0, vy: 0.0, air: false, crash: 0.0, lean: 0.0, tuck: 0.0, spin: 0.0, airtime: 0.0, nx: 0.0, ny: 1.0, nz: 0.0, turn: 0.0 }
+}
+
+fn held(key: boolean) -> float64 {
+    case key of {
+        true -> 1.0;
+        false -> 0.0
+    }
+}
+
+fn standing(s: { x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, air: boolean, crash: float64, lean: float64, tuck: float64, spin: float64, airtime: float64, nx: float64, ny: float64, nz: float64, turn: float64 }) -> boolean {
+    s.crash == 0.0 and not s.air
+}
+
+// Whole turns spun in the air, rounded.
+fn spins(s: { x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, air: boolean, crash: float64, lean: float64, tuck: float64, spin: float64, airtime: float64, nx: float64, ny: float64, nz: float64, turn: float64 }) -> int64 {
+    turns: float64 <- maths@absolute(s.spin) / (maths@pi() * 2.0);
+    maths@rounded(turns)
+}
+
+// Space: a jump off the snow, of 4.2 m/s upward.
+fn jumped(s: { x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, air: boolean, crash: float64, lean: float64, tuck: float64, spin: float64, airtime: float64, nx: float64, ny: float64, nz: float64, turn: float64 }) -> { x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, air: boolean, crash: float64, lean: float64, tuck: float64, spin: float64, airtime: float64, nx: float64, ny: float64, nz: float64, turn: float64 } {
+    vy: float64 <- s.vy + 4.2;
+    out: { x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, air: boolean, crash: float64, lean: float64, tuck: float64, spin: float64, airtime: float64, nx: float64, ny: float64, nz: float64, turn: float64 } <- case standing(s) and s.speed > 0.5 of {
+        true -> { x: s.x, y: s.y, z: s.z, heading: s.heading, speed: s.speed, vy: vy, air: true, crash: s.crash, lean: s.lean, tuck: s.tuck, spin: s.spin, airtime: 0.0, nx: s.nx, ny: s.ny, nz: s.nz, turn: s.turn };
+        false -> s
+    };
+    out
+}
+
+// dt seconds on.
+fn step(s: { x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, air: boolean, crash: float64, lean: float64, tuck: float64, spin: float64, airtime: float64, nx: float64, ny: float64, nz: float64, turn: float64 }, k: { tuck: boolean, brake: boolean, left: boolean, right: boolean, jump: boolean }, dt: float64) -> { x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, air: boolean, crash: float64, lean: float64, tuck: float64, spin: float64, airtime: float64, nx: float64, ny: float64, nz: float64, turn: float64 } {
+    moved: { x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, air: boolean, crash: float64, lean: float64, tuck: float64, spin: float64, airtime: float64, nx: float64, ny: float64, nz: float64, turn: float64 } <- case s.crash > 0.0 of {
+        true -> fallen(s, dt);
+        false -> case s.air of {
+            true -> flying(s, k, dt);
+            false -> skiing(s, k, dt)
+        }
+    };
+    out: { x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, air: boolean, crash: float64, lean: float64, tuck: float64, spin: float64, airtime: float64, nx: float64, ny: float64, nz: float64, turn: float64 } <- case moved.crash == 0.0 and struck(moved) of {
+        true -> crashed(moved);
+        false -> moved
+    };
+    out
+}
+
+// ---- on the snow ----------------------------------------------------------------------------
+
+// How fast the ground rises across (hx) and down (hz), a metre at a time.
+fn rise_x(x: float64, z: float64) -> float64 {
+    a: float64 <- x + 0.5;
+    b: float64 <- x - 0.5;
+    out: float64 <- slope@ground(a, z) - slope@ground(b, z);
+    out
+}
+
+fn rise_z(x: float64, z: float64) -> float64 {
+    a: float64 <- z + 0.5;
+    b: float64 <- z - 0.5;
+    out: float64 <- slope@ground(x, a) - slope@ground(x, b);
+    out
+}
+
+fn skiing(s: { x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, air: boolean, crash: float64, lean: float64, tuck: float64, spin: float64, airtime: float64, nx: float64, ny: float64, nz: float64, turn: float64 }, k: { tuck: boolean, brake: boolean, left: boolean, right: boolean, jump: boolean }, dt: float64) -> { x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, air: boolean, crash: float64, lean: float64, tuck: float64, spin: float64, airtime: float64, nx: float64, ny: float64, nz: float64, turn: float64 } {
+    hx: float64 <- rise_x(s.x, s.z);
+    hz: float64 <- rise_z(s.x, s.z);
+    norm: float64 <- maths@root(hx * hx + hz * hz + 1.0);
+    along: float64 <- hx * maths@sine(s.heading) + hz * maths@cosine(s.heading);
+    tuck: float64 <- maths@approach(s.tuck, held(k.tuck and not k.brake), dt * 4.0);
+    drag: float64 <- 0.0042 - tuck * 0.0024;
+    steer: float64 <- held(k.right) - held(k.left);
+    reach: float64 <- 1.9 / (s.speed / 22.0 + 1.0) * (1.0 - tuck * 0.45);
+    turn: float64 <- maths@approach(s.turn, steer * reach, dt * 6.0);
+    brake: float64 <- held(k.brake) * 6.0;
+    rub: float64 <- case s.speed > 0.05 of {
+        true -> g() * 0.045;
+        false -> 0.0
+    };
+    pull: float64 <- 0.0 - g() * along / norm;
+    a: float64 <- pull - rub - drag * s.speed * s.speed - maths@absolute(turn) * s.speed * 0.12 - brake;
+    speed: float64 <- maths@most(s.speed + a * dt, 0.0);
+    heading: float64 <- maths@clamp(s.heading + turn * dt, -1.75, 1.75);
+    x: float64 <- s.x + maths@sine(heading) * speed * dt;
+    z: float64 <- s.z + maths@cosine(heading) * speed * dt;
+    y: float64 <- slope@ground(x, z);
+    vy: float64 <- (y - s.y) / dt;
+    leaning: float64 <- turn * speed / g();
+    lean: float64 <- maths@approach(s.lean, maths@clamp(leaning, -0.9, 0.9), dt * 5.0);
+    // the ground falls away faster than gravity could bring them down to it: they fly
+    flies: boolean <- vy < s.vy - g() * dt * 1.5 and speed > 6.0;
+    nx: float64 <- 0.0 - hx / norm;
+    ny: float64 <- 1.0 / norm;
+    nz: float64 <- 0.0 - hz / norm;
+    rise: float64 <- s.y + s.vy * dt;
+    out: { x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, air: boolean, crash: float64, lean: float64, tuck: float64, spin: float64, airtime: float64, nx: float64, ny: float64, nz: float64, turn: float64 } <- case flies of {
+        true -> { x: x, y: rise, z: z, heading: heading, speed: speed, vy: s.vy, air: true, crash: 0.0, lean: lean, tuck: tuck, spin: 0.0, airtime: 0.0, nx: s.nx, ny: s.ny, nz: s.nz, turn: turn };
+        false -> { x: x, y: y, z: z, heading: heading, speed: speed, vy: vy, air: false, crash: 0.0, lean: lean, tuck: tuck, spin: 0.0, airtime: s.airtime, nx: nx, ny: ny, nz: nz, turn: turn }
+    };
+    out
+}
+
+// ---- in the air -----------------------------------------------------------------------------
+
+fn flying(s: { x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, air: boolean, crash: float64, lean: float64, tuck: float64, spin: float64, airtime: float64, nx: float64, ny: float64, nz: float64, turn: float64 }, k: { tuck: boolean, brake: boolean, left: boolean, right: boolean, jump: boolean }, dt: float64) -> { x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, air: boolean, crash: float64, lean: float64, tuck: float64, spin: float64, airtime: float64, nx: float64, ny: float64, nz: float64, turn: float64 } {
+    vy: float64 <- s.vy - g() * dt;
+    y: float64 <- s.y + vy * dt;
+    speed: float64 <- s.speed - s.speed * s.speed * 0.0015 * dt;
+    x: float64 <- s.x + maths@sine(s.heading) * speed * dt;
+    z: float64 <- s.z + maths@cosine(s.heading) * speed * dt;
+    steer: float64 <- held(k.right) - held(k.left);
+    spin: float64 <- s.spin + steer * dt * 5.5;
+    tuck: float64 <- maths@approach(s.tuck, held(k.tuck), dt * 4.0);
+    lean: float64 <- maths@approach(s.lean, 0.0, dt * 3.0);
+    floor: float64 <- slope@ground(x, z);
+    up: { x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, air: boolean, crash: float64, lean: float64, tuck: float64, spin: float64, airtime: float64, nx: float64, ny: float64, nz: float64, turn: float64 } <- { x: x, y: y, z: z, heading: s.heading, speed: speed, vy: vy, air: true, crash: 0.0, lean: lean, tuck: tuck, spin: spin, airtime: s.airtime + dt, nx: s.nx, ny: s.ny, nz: s.nz, turn: 0.0 };
+    out: { x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, air: boolean, crash: float64, lean: float64, tuck: float64, spin: float64, airtime: float64, nx: float64, ny: float64, nz: float64, turn: float64 } <- case y <= floor of {
+        true -> landed(up, floor);
+        false -> up
+    };
+    out
+}
+
+// Down on the snow: well, if the skis point along the way they go and the blow (how much faster
+// they come down than the slope falls away under them) is under 11 m/s; else a fall.
+fn landed(s: { x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, air: boolean, crash: float64, lean: float64, tuck: float64, spin: float64, airtime: float64, nx: float64, ny: float64, nz: float64, turn: float64 }, floor: float64) -> { x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, air: boolean, crash: float64, lean: float64, tuck: float64, spin: float64, airtime: float64, nx: float64, ny: float64, nz: float64, turn: float64 } {
+    hx: float64 <- rise_x(s.x, s.z);
+    hz: float64 <- rise_z(s.x, s.z);
+    norm: float64 <- maths@root(hx * hx + hz * hz + 1.0);
+    along: float64 <- hx * maths@sine(s.heading) + hz * maths@cosine(s.heading);
+    slope_vy: float64 <- along * s.speed;
+    blow: float64 <- slope_vy - s.vy;
+    off: float64 <- maths@absolute(maths@wrap(s.spin));
+    kept: float64 <- 1.0 - maths@clamp(blow * 0.02, 0.0, 0.3);
+    nx: float64 <- 0.0 - hx / norm;
+    ny: float64 <- 1.0 / norm;
+    nz: float64 <- 0.0 - hz / norm;
+    speed: float64 <- s.speed * kept;
+    down: { x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, air: boolean, crash: float64, lean: float64, tuck: float64, spin: float64, airtime: float64, nx: float64, ny: float64, nz: float64, turn: float64 } <- { x: s.x, y: floor, z: s.z, heading: s.heading, speed: speed, vy: slope_vy, air: false, crash: 0.0, lean: 0.0, tuck: s.tuck, spin: s.spin, airtime: s.airtime, nx: nx, ny: ny, nz: nz, turn: 0.0 };
+    out: { x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, air: boolean, crash: float64, lean: float64, tuck: float64, spin: float64, airtime: float64, nx: float64, ny: float64, nz: float64, turn: float64 } <- case blow > 11.0 or off > 0.75 of {
+        true -> crashed(down);
+        false -> down
+    };
+    out
+}
+
+// ---- falling --------------------------------------------------------------------------------
+
+fn crashed(s: { x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, air: boolean, crash: float64, lean: float64, tuck: float64, spin: float64, airtime: float64, nx: float64, ny: float64, nz: float64, turn: float64 }) -> { x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, air: boolean, crash: float64, lean: float64, tuck: float64, spin: float64, airtime: float64, nx: float64, ny: float64, nz: float64, turn: float64 } {
+    floor: float64 <- slope@ground(s.x, s.z);
+    { x: s.x, y: floor, z: s.z, heading: s.heading, speed: s.speed, vy: 0.0, air: false, crash: 0.001, lean: s.lean, tuck: 0.0, spin: s.spin, airtime: s.airtime, nx: s.nx, ny: s.ny, nz: s.nz, turn: 0.0 }
+}
+
+// Sliding to a stop on their side, then back on their feet in the middle of the piste.
+fn fallen(s: { x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, air: boolean, crash: float64, lean: float64, tuck: float64, spin: float64, airtime: float64, nx: float64, ny: float64, nz: float64, turn: float64 }, dt: float64) -> { x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, air: boolean, crash: float64, lean: float64, tuck: float64, spin: float64, airtime: float64, nx: float64, ny: float64, nz: float64, turn: float64 } {
+    speed: float64 <- s.speed / (dt * 3.0 + 1.0);
+    x: float64 <- s.x + maths@sine(s.heading) * speed * dt;
+    z: float64 <- s.z + maths@cosine(s.heading) * speed * dt;
+    floor: float64 <- slope@ground(x, z);
+    zero: float64 <- 0.0;
+    since: float64 <- s.crash + dt;
+    lean: float64 <- maths@approach(s.lean, 1.3, dt * 6.0);
+    out: { x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, air: boolean, crash: float64, lean: float64, tuck: float64, spin: float64, airtime: float64, nx: float64, ny: float64, nz: float64, turn: float64 } <- case since > 2.2 of {
+        true -> at(zero, z);
+        false -> { x: x, y: floor, z: z, heading: s.heading, speed: speed, vy: s.vy, air: s.air, crash: since, lean: lean, tuck: s.tuck, spin: s.spin, airtime: s.airtime, nx: s.nx, ny: s.ny, nz: s.nz, turn: s.turn }
+    };
+    out
+}
+
+// ---- trees and rocks ------------------------------------------------------------------------
+
+// Whether the skier is in a tree or a rock of the nine cells about them.
+fn struck(s: { x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, air: boolean, crash: float64, lean: float64, tuck: float64, spin: float64, airtime: float64, nx: float64, ny: float64, nz: float64, turn: float64 }) -> boolean {
+    cx: int64 <- slope@cell_of(s.x);
+    cz: int64 <- slope@cell_of(s.z);
+    in_row(s, cx, cz - 1) or in_row(s, cx, cz) or in_row(s, cx, cz + 1)
+}
+
+fn in_row(s: { x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, air: boolean, crash: float64, lean: float64, tuck: float64, spin: float64, airtime: float64, nx: float64, ny: float64, nz: float64, turn: float64 }, cx: int64, cz: int64) -> boolean {
+    meets(s, slope@object(cx - 1, cz)) or meets(s, slope@object(cx, cz)) or meets(s, slope@object(cx + 1, cz))
+}
+
+// A pine's branches reach out the less the higher up; the skier can jump a rock.
+fn meets(s: { x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, air: boolean, crash: float64, lean: float64, tuck: float64, spin: float64, airtime: float64, nx: float64, ny: float64, nz: float64, turn: float64 }, o: { kind: int64, x: float64, z: float64, h: float64, r: float64, code: int64 }) -> boolean {
+    dx: float64 <- s.x - o.x;
+    dz: float64 <- s.z - o.z;
+    d: float64 <- maths@root(dx * dx + dz * dz);
+    case o.kind of {
+        1 -> case d < o.r + 0.6 of {
+            true -> {
+                base: float64 <- slope@ground(o.x, o.z) - 0.4;
+                up: float64 <- (s.y - base + 1.0) / o.h;
+                reach: float64 <- (1.0 - maths@clamp(up, 0.0, 1.0)) * o.r * 0.55 + 0.55;
+                d < reach and s.y - base < o.h
+            };
+            false -> false
+        };
+        2 -> case d < o.r * 1.15 + 0.3 of {
+            true -> s.y < slope@ground(o.x, o.z) + o.r * 0.95;
+            false -> false
+        };
+        _: int64 -> false
+    }
+}

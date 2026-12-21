@@ -1,0 +1,142 @@
+// run: the clock, the gates, the falls and the jumps of a run, and what is said of them. It is
+// pure.
+//
+// The run is a record: started once the skier pushes off; done once they cross the finish at
+// 2 km; secs on the clock; gates passed and missed; crashes; air, the longest flight; spins, the
+// whole turns landed; msg the last thing worth saying and msg_secs how long it shows yet;
+// final the time at the finish, with 3 s for each gate missed; dist how far down they have come.
+module run;
+
+use maths;
+use slope;
+use skier;
+
+export start/0;
+export pushed/1;
+export after/4;
+export clock_text/1;
+export tenths/1;
+export penalty/0;
+
+fn penalty() -> float64 { 3.0 }
+
+fn start() -> { started: boolean, done: boolean, secs: float64, gates: int64, missed: int64, crashes: int64, air: float64, spins: int64, msg: string, msg_secs: float64, final: float64, dist: float64 } {
+    { started: false, done: false, secs: 0.0, gates: 0, missed: 0, crashes: 0, air: 0.0, spins: 0, msg: "", msg_secs: 0.0, final: 0.0, dist: 0.0 }
+}
+
+fn pushed(r: { started: boolean, done: boolean, secs: float64, gates: int64, missed: int64, crashes: int64, air: float64, spins: int64, msg: string, msg_secs: float64, final: float64, dist: float64 }) -> { started: boolean, done: boolean, secs: float64, gates: int64, missed: int64, crashes: int64, air: float64, spins: int64, msg: string, msg_secs: float64, final: float64, dist: float64 } {
+    { started: true, done: r.done, secs: r.secs, gates: r.gates, missed: r.missed, crashes: r.crashes, air: r.air, spins: r.spins, msg: "Go!", msg_secs: 1.2, final: r.final, dist: r.dist }
+}
+
+fn said(r: { started: boolean, done: boolean, secs: float64, gates: int64, missed: int64, crashes: int64, air: float64, spins: int64, msg: string, msg_secs: float64, final: float64, dist: float64 }, msg: string) -> { started: boolean, done: boolean, secs: float64, gates: int64, missed: int64, crashes: int64, air: float64, spins: int64, msg: string, msg_secs: float64, final: float64, dist: float64 } {
+    { started: r.started, done: r.done, secs: r.secs, gates: r.gates, missed: r.missed, crashes: r.crashes, air: r.air, spins: r.spins, msg: msg, msg_secs: 2.0, final: r.final, dist: r.dist }
+}
+
+// n tenths as "6.3".
+fn tenths(n: int64) -> string {
+    concat(concat(decimal(n / 10), "."), decimal(n % 10))
+}
+
+fn decimal(n: int64) -> string {
+    case n < 0 of {
+        true -> concat("-", decimal(0 - n));
+        false -> case n < 10 of {
+            true -> string_of_digit(n);
+            false -> concat(decimal(n / 10), string_of_digit(n % 10))
+        }
+    }
+}
+
+fn string_of_digit(d: int64) -> string {
+    case d of {
+        0 -> "0";
+        1 -> "1";
+        2 -> "2";
+        3 -> "3";
+        4 -> "4";
+        5 -> "5";
+        6 -> "6";
+        7 -> "7";
+        8 -> "8";
+        _: int64 -> "9"
+    }
+}
+
+// Seconds as "1:23.4".
+fn clock_text(secs: float64) -> string {
+    scaled: float64 <- secs * 10.0;
+    t: int64 <- maths@floor_of(scaled);
+    minutes: int64 <- t / 600;
+    rest: int64 <- t % 600;
+    pad: string <- case rest < 100 of {
+        true -> "0";
+        false -> ""
+    };
+    concat(concat(decimal(minutes), ":"), concat(pad, tenths(rest)))
+}
+
+// What the step from a to b did to the run, in dt seconds.
+fn after(r: { started: boolean, done: boolean, secs: float64, gates: int64, missed: int64, crashes: int64, air: float64, spins: int64, msg: string, msg_secs: float64, final: float64, dist: float64 }, a: { x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, air: boolean, crash: float64, lean: float64, tuck: float64, spin: float64, airtime: float64, nx: float64, ny: float64, nz: float64, turn: float64 }, b: { x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, air: boolean, crash: float64, lean: float64, tuck: float64, spin: float64, airtime: float64, nx: float64, ny: float64, nz: float64, turn: float64 }, dt: float64) -> { started: boolean, done: boolean, secs: float64, gates: int64, missed: int64, crashes: int64, air: float64, spins: int64, msg: string, msg_secs: float64, final: float64, dist: float64 } {
+    going: boolean <- r.started and not r.done;
+    secs: float64 <- case going of {
+        true -> r.secs + dt;
+        false -> r.secs
+    };
+    left: float64 <- r.msg_secs - dt;
+    far: float64 <- maths@most(r.dist, b.z);
+    ticked: { started: boolean, done: boolean, secs: float64, gates: int64, missed: int64, crashes: int64, air: float64, spins: int64, msg: string, msg_secs: float64, final: float64, dist: float64 } <- { started: r.started, done: r.done, secs: secs, gates: r.gates, missed: r.missed, crashes: r.crashes, air: r.air, spins: r.spins, msg: r.msg, msg_secs: left, final: r.final, dist: far };
+    g: { started: boolean, done: boolean, secs: float64, gates: int64, missed: int64, crashes: int64, air: float64, spins: int64, msg: string, msg_secs: float64, final: float64, dist: float64 } <- case going of {
+        true -> gate(ticked, slope@gate_crossed(a.z, b.z), b);
+        false -> ticked
+    };
+    f: { started: boolean, done: boolean, secs: float64, gates: int64, missed: int64, crashes: int64, air: float64, spins: int64, msg: string, msg_secs: float64, final: float64, dist: float64 } <- case going and a.z < slope@finish_z() and b.z >= slope@finish_z() of {
+        true -> finished(g);
+        false -> g
+    };
+    fell: { started: boolean, done: boolean, secs: float64, gates: int64, missed: int64, crashes: int64, air: float64, spins: int64, msg: string, msg_secs: float64, final: float64, dist: float64 } <- { started: f.started, done: f.done, secs: f.secs, gates: f.gates, missed: f.missed, crashes: f.crashes + 1, air: f.air, spins: f.spins, msg: f.msg, msg_secs: f.msg_secs, final: f.final, dist: f.dist };
+    c: { started: boolean, done: boolean, secs: float64, gates: int64, missed: int64, crashes: int64, air: float64, spins: int64, msg: string, msg_secs: float64, final: float64, dist: float64 } <- case a.crash == 0.0 and b.crash > 0.0 of {
+        true -> said(fell, "Crash!");
+        false -> f
+    };
+    out: { started: boolean, done: boolean, secs: float64, gates: int64, missed: int64, crashes: int64, air: float64, spins: int64, msg: string, msg_secs: float64, final: float64, dist: float64 } <- case a.air and not b.air and b.crash == 0.0 of {
+        true -> flown(c, b);
+        false -> c
+    };
+    out
+}
+
+fn gate(r: { started: boolean, done: boolean, secs: float64, gates: int64, missed: int64, crashes: int64, air: float64, spins: int64, msg: string, msg_secs: float64, final: float64, dist: float64 }, k: int64, b: { x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, air: boolean, crash: float64, lean: float64, tuck: float64, spin: float64, airtime: float64, nx: float64, ny: float64, nz: float64, turn: float64 }) -> { started: boolean, done: boolean, secs: float64, gates: int64, missed: int64, crashes: int64, air: float64, spins: int64, msg: string, msg_secs: float64, final: float64, dist: float64 } {
+    off: float64 <- maths@absolute(b.x - slope@gate_x(k));
+    passed: { started: boolean, done: boolean, secs: float64, gates: int64, missed: int64, crashes: int64, air: float64, spins: int64, msg: string, msg_secs: float64, final: float64, dist: float64 } <- { started: r.started, done: r.done, secs: r.secs, gates: r.gates + 1, missed: r.missed, crashes: r.crashes, air: r.air, spins: r.spins, msg: r.msg, msg_secs: r.msg_secs, final: r.final, dist: r.dist };
+    missed: { started: boolean, done: boolean, secs: float64, gates: int64, missed: int64, crashes: int64, air: float64, spins: int64, msg: string, msg_secs: float64, final: float64, dist: float64 } <- { started: r.started, done: r.done, secs: r.secs, gates: r.gates, missed: r.missed + 1, crashes: r.crashes, air: r.air, spins: r.spins, msg: r.msg, msg_secs: r.msg_secs, final: r.final, dist: r.dist };
+    case k == 0 of {
+        true -> r;
+        false -> case off < 3.0 of {
+            true -> passed;
+            false -> said(missed, "Gate missed: +3 s")
+        }
+    }
+}
+
+fn finished(r: { started: boolean, done: boolean, secs: float64, gates: int64, missed: int64, crashes: int64, air: float64, spins: int64, msg: string, msg_secs: float64, final: float64, dist: float64 }) -> { started: boolean, done: boolean, secs: float64, gates: int64, missed: int64, crashes: int64, air: float64, spins: int64, msg: string, msg_secs: float64, final: float64, dist: float64 } {
+    extra: float64 <- maths@whole(r.missed) * penalty();
+    total: float64 <- r.secs + extra;
+    done: { started: boolean, done: boolean, secs: float64, gates: int64, missed: int64, crashes: int64, air: float64, spins: int64, msg: string, msg_secs: float64, final: float64, dist: float64 } <- { started: r.started, done: true, secs: r.secs, gates: r.gates, missed: r.missed, crashes: r.crashes, air: r.air, spins: r.spins, msg: r.msg, msg_secs: r.msg_secs, final: total, dist: r.dist };
+    said(done, concat("Finish! ", clock_text(total)))
+}
+
+// Down from a flight: the longest is kept, and a landed spin is named.
+fn flown(r: { started: boolean, done: boolean, secs: float64, gates: int64, missed: int64, crashes: int64, air: float64, spins: int64, msg: string, msg_secs: float64, final: float64, dist: float64 }, b: { x: float64, y: float64, z: float64, heading: float64, speed: float64, vy: float64, air: boolean, crash: float64, lean: float64, tuck: float64, spin: float64, airtime: float64, nx: float64, ny: float64, nz: float64, turn: float64 }) -> { started: boolean, done: boolean, secs: float64, gates: int64, missed: int64, crashes: int64, air: float64, spins: int64, msg: string, msg_secs: float64, final: float64, dist: float64 } {
+    turns: int64 <- skier@spins(b);
+    longest: float64 <- maths@most(r.air, b.airtime);
+    scaled: float64 <- b.airtime * 10.0;
+    air: string <- concat(concat("Air ", tenths(maths@rounded(scaled))), " s");
+    kept: { started: boolean, done: boolean, secs: float64, gates: int64, missed: int64, crashes: int64, air: float64, spins: int64, msg: string, msg_secs: float64, final: float64, dist: float64 } <- { started: r.started, done: r.done, secs: r.secs, gates: r.gates, missed: r.missed, crashes: r.crashes, air: longest, spins: r.spins + turns, msg: r.msg, msg_secs: r.msg_secs, final: r.final, dist: r.dist };
+    case turns > 0 of {
+        true -> said(kept, concat(concat(decimal(turns * 360), "!  "), air));
+        false -> case b.airtime > 0.6 of {
+            true -> said(kept, air);
+            false -> kept
+        }
+    }
+}
