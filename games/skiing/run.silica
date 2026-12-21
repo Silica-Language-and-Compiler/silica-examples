@@ -34,7 +34,10 @@ fn said(r: { started: boolean, done: boolean, secs: float64, gates: int64, misse
 
 // n tenths as "6.3".
 fn tenths(n: int64) -> string {
-    concat(concat(decimal(n / 10), "."), decimal(n % 10))
+    case n < 0 of {
+        true -> concat("-", tenths(0 - n));
+        false -> concat(concat(decimal(n / 10), "."), decimal(n % 10))
+    }
 }
 
 fn decimal(n: int64) -> string {

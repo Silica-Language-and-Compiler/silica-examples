@@ -56,12 +56,12 @@ self-test: straight at a pine at 36 km/h: a fall, 9.0 m on
 self-test: W: the skier pushes off and tucks
 self-test: after 6.6 s it does 54 km/h, 51 m down the slope
 self-test: 415 frames drawn while it ran: 62.5 frames a second
-self-test: A for 0.5 s carved it 26 degrees to the left; S brakes
-self-test: it stops 20.4 m on; W, and then Space
-self-test: Space: a jump of 0.8 s, and down on its feet; T: the light turns to midday; D, and W again
-self-test: 930 frames ray-marched and drawn
-self-test: a frame takes 23.08 ms from the GPU run to the canvas: 10.91 ms on the GPU, 22.52 ms until its picture is back
-self-test: a tick (skier, camera, sending) takes 0.12 ms
+self-test: A carves it 21 degrees to the left; S brakes
+self-test: it stops 22.3 m on; D turns it back down the slope, W, and then Space
+self-test: Space: a jump of 0.8 s, and down on its feet; T: the light turns to midday; W again
+self-test: 919 frames ray-marched and drawn
+self-test: a frame takes 23.55 ms from the GPU run to the canvas: 11.45 ms on the GPU, 22.96 ms until its picture is back
+self-test: a tick (skier, camera, sending) takes 0.13 ms
 self-test: snapshot of the window in /tmp/skiing.png
 self-test: passed
 ```
@@ -70,7 +70,9 @@ The window opens and plays by itself for about 20 seconds, then the program exit
 program cannot press real keys, so the self-test hands the game's event handler the events a
 player's keys would send, and from there everything is what a player gets: the same code skis, the
 timer steps the world, and the frames really are ray-marched and drawn. The picture above is its
-snapshot. While it runs, the keys and the mouse of whoever sits at the Mac are let be.
+snapshot. Each step waits for what the skier does (turned 20 degrees, standing still, facing
+down the slope again), not for a number of ticks, so a slow machine, whose ticks come late, runs
+the same test. While it runs, the keys and the mouse of whoever sits at the Mac are let be.
 
 Its second line is the check that matters most: a kernel, `probe`, writes what the GPU makes of the
 64 by 64 cells around the skier (what stands on each, and the height of the snow at its corner),

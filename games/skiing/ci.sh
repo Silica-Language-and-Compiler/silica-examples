@@ -33,9 +33,9 @@ expected='^self-test: the window is up, and the GPU draws the slope, with its te
 ^self-test: W: the skier pushes off and tucks$
 ^self-test: after [0-9]+\.[0-9] s it does 54 km/h, [0-9]+ m down the slope$
 ^self-test: [0-9]+ frames drawn while it ran: [0-9]+\.[0-9] frames a second$
-^self-test: A for 0\.5 s carved it [0-9]+ degrees to the left; S brakes$
-^self-test: it stops [0-9]+\.[0-9] m on; W, and then Space$
-^self-test: Space: a jump of [0-9]+\.[0-9] s, and down on its feet; T: the light turns to midday; D, and W again$
+^self-test: A carves it [0-9]+ degrees to the left; S brakes$
+^self-test: it stops [0-9]+\.[0-9] m on; D turns it back down the slope, W, and then Space$
+^self-test: Space: a jump of [0-9]+\.[0-9] s, and down on its feet; T: the light turns to midday; W again$
 ^self-test: [0-9]+ frames ray-marched and drawn$
 ^self-test: a frame takes [0-9.]+ ms from the GPU run to the canvas: [0-9.]+ ms on the GPU, [0-9.]+ ms until its picture is back$
 ^self-test: a tick \(skier, camera, sending\) takes [0-9.]+ ms$
