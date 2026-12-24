@@ -1,12 +1,12 @@
 // swift-tools-version:6.0
-// TEST ONLY (requirement 18.9.4): a TEMPUS edge that sends the viewer one message, for test_flows.py. It signs its own
-// pass with BEES's fixed test producer seed, so it lives outside the viewer's build (as tools/test-pass does).
+// TEST ONLY (requirement 18.9.4): a TEMPUS edge that sends the viewer one message, for test_flows.py. Its pass is
+// signed by tools/test-pass/test_pass.py with the test network's producer key, so it lives outside the viewer's build.
 import PackageDescription
 import Foundation
 
 let env = ProcessInfo.processInfo.environment
 let here = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-let beesRoot = env["BEES_ROOT"] ?? here.appendingPathComponent("../../../../../project-bees").standardized.path
+let beesRoot = env["BEES_ROOT"] ?? here.appendingPathComponent("../../../.deps/project-bees").standardized.path
 
 let package = Package(
     name: "test-sender",

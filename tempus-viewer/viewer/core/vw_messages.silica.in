@@ -163,7 +163,7 @@ fn unread(l: $MSGS$) -> int64 {
 fn all_read(l: $MSGS$) -> $MSGS$ {
     case l of {
         []: $MSGS$ -> l;
-        [h: $MSG$, t: $MSGS$] -> cons_msg({ id: h.id, network: h.network, sender: h.sender, typ: h.typ, addr: h.addr, topic: h.topic, body: h.body, at: h.at, read: true }, all_read(t))
+        [h: $MSG$, t: $MSGS$] -> cons_msg({ id: h.id, network: h.network, sender: h.sender, pub: h.pub, typ: h.typ, addr: h.addr, topic: h.topic, body: h.body, at: h.at, read: true }, all_read(t))
     }
 }
 
@@ -237,8 +237,8 @@ fn messages(msg: string, st: $CS$) -> (:no_reply, $CS$) {
     case ms_event(msg) of {
         (:ok, (:start, s: { now: int64, stored: List[{ key: string, value: string }, mem(normal)] })) -> (:no_reply, with_ms(st, started(ms, s.stored)));
         (:ok, (:nets, v: { list: $NETVS$ })) -> (:no_reply, with_ms(st, nets_changed(ms, v.list)));
-        (:ok, (:offer, o: { addr: string, body: string, network: string, offer: int64, sender: string, topic: string, typ: string })) ->
-            (:no_reply, with_ms(st, offered(ms, o.offer, { id: 0, network: o.network, sender: o.sender, typ: o.typ, addr: o.addr, topic: o.topic, body: o.body, at: 0, read: false })));
+        (:ok, (:offer, o: { addr: string, body: string, network: string, offer: int64, pub: string, sender: string, topic: string, typ: string })) ->
+            (:no_reply, with_ms(st, offered(ms, o.offer, { id: 0, network: o.network, sender: o.sender, pub: o.pub, typ: o.typ, addr: o.addr, topic: o.topic, body: o.body, at: 0, read: false })));
         (:ok, (:setting, s: { key: string, network: string, value: string })) -> (:no_reply, with_ms(st, setting(ms, s.network, s.key, s.value)));
         (:ok, (:block, b: { network: string, peer: string })) -> (:no_reply, with_ms(st, blocking(ms, b.network, b.peer, true)));
         (:ok, (:unblock, b: { network: string, peer: string })) -> (:no_reply, with_ms(st, blocking(ms, b.network, b.peer, false)));
@@ -334,13 +334,13 @@ fn offered(ms: $MS$, offer: int64, m: $MSG$) -> $MS$ {
     recent: List[int64, mem(normal)] <- since(rate_of(ms.rates, m.sender), now - 60000);
     tl: int64 <- length_bytes(m.topic);
     ok: boolean <- net.id != "" and net.receiving and has_s(net.types, m.typ) and not has_s(net.blocked, m.sender)
-                   and length_bytes(m.sender) == 64 and tl >= 1 and tl <= topic_max() and length_bytes(m.body) <= body_max()
+                   and length_bytes(m.sender) == 64 and (length_bytes(m.pub) == 0 or length_bytes(m.pub) == 1568) and tl >= 1 and tl <= topic_max() and length_bytes(m.body) <= body_max()
                    and len_i(recent) < ms.conf.rate;
     _: boolean <- post_verdict(offer, ok);
     case ok of {
         false -> ms;
         true -> {
-            kept: $MSG$ <- { id: ms.next, network: m.network, sender: m.sender, typ: m.typ, addr: m.addr, topic: m.topic, body: m.body, at: wall(), read: false };
+            kept: $MSG$ <- { id: ms.next, network: m.network, sender: m.sender, pub: m.pub, typ: m.typ, addr: m.addr, topic: m.topic, body: m.body, at: wall(), read: false };
             m2: $MS$ <- { list: take(cons_msg(kept, ms.list), ms.conf.cap), conf: ms.conf, known: ms.known, rates: rates_put(ms.rates, m.sender, vw_etf@cons_i(now, recent)),
                           next: ms.next + 1, req: ms.req, snds: ms.snds, joined: ms.joined, listening: ms.listening };
             _: boolean <- post_messages(m2);
@@ -440,8 +440,8 @@ fn compose(ms: $MS$, rf: int64, network: string, to: string, addr: string, topic
     tl: int64 <- length_bytes(topic);
     why: string <- case net.id == "" or not net.ready of {
         true -> "The network has no valid pass.";
-        false -> case length_bytes(to) != 64 of {
-            true -> "The recipient's key is not a key: it must be 64 bytes (128 hexadecimal digits).";
+        false -> case length_bytes(to) != 1568 of {
+            true -> "The recipient's key is not a key: it must be 1568 bytes (3136 hexadecimal digits).";
             false -> case h == "" or p == 0 of {
                 true -> "The recipient's address must be host:port.";
                 false -> case tl < 1 or tl > topic_max() of {

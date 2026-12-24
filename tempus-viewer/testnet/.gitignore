@@ -46,3 +46,15 @@ nodes/messenger/messenger
 nodes/messenger/bees-test.tempusnet
 nodes/messenger/*.tempuskey
 nodes/messenger/*.tempuspass
+# since tempus/2: what a build makes while its makefile is read, each node's key store, and the identities (keys/)
+nodes/*/node.role
+nodes/*/*.atoms
+!nodes/*/node.atoms
+nodes/*/pqc_keys.sildat
+nodes/*/.pqc_links
+nodes/*/__silica_runtime.*
+nodes/tempus/nodes/
+nodes/tempus/dangerous_sentinel
+nodes/tempus/dangerous_edge[0-9]
+nodes/*/trust_root.atoms
+keys/

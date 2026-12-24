@@ -6,7 +6,7 @@
 //                       router, asks itself again
 //   :pump               keeps the poller running after a restart (requirement 2.11; the OI-27 spike's pump)
 //   :router             reads the tag of each event and gives the event to the actor that owns it
-//   :networks           the network list (network-file/v1.md; phase 1 milestone 2)
+//   :networks           the network list (network-file/v2.md; phase 1 milestone 2)
 //   :tabs               every tab: its address, its render, its history
 //   :messages           message settings, the rules for received messages, the messages kept, sending (phase 2)
 // Every message between actors is one ETF term in a string (the host's messages pass through as they came), and every

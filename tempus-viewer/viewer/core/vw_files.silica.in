@@ -1,4 +1,4 @@
-// Checking network, key and pass files (network-file/v1.md sections 3, 4, 5.4 and 7). Each file is one ETF map with atom
+// Checking network, key and pass files (network-file/v2.md sections 3, 4, 5.4 and 7). Each file is one ETF map with atom
 // keys, walked by position (vw_term, OI-28). A refused file changes nothing; the first problem found is named.
 // Unknown keys are ignored (3.4). What needs keys the core does not hold (the token's signature) is checked by the host.
 module vw_files;
@@ -102,11 +102,15 @@ fn by_format(b: string) -> $FILE$ {
     k: int64 <- vw_term@map_get(b, 1, "kind");
     case f < 0 or not vw_term@int_ok(b, f) of {
         true -> refuse("The file has no format number.");
-        false -> case vw_term@ival(b, f) > 1 of {
+        false -> case vw_term@ival(b, f) > 2 of {
             true -> refuse("This file needs a newer viewer.");
-            false -> case vw_term@ival(b, f) < 1 or k < 0 or not vw_term@is_atom(b, k) of {
-                true -> refuse("This is not a TEMPUS network, key or pass file.");
-                false -> by_kind(b, vw_term@atm(b, k))
+            // format 1 was tempus/1 (Ed25519 keys and certificates): none of its keys or tokens is of use to tempus/2
+            false -> case vw_term@ival(b, f) == 1 of {
+                true -> refuse("This file was made for tempus/1, which this viewer no longer speaks. A new file is needed.");
+                false -> case vw_term@ival(b, f) < 1 or k < 0 or not vw_term@is_atom(b, k) of {
+                    true -> refuse("This is not a TEMPUS network, key or pass file.");
+                    false -> by_kind(b, vw_term@atm(b, k))
+                }
             }
         }
     }
@@ -148,8 +152,8 @@ fn producer(b: string, id: string, label: string, pr: int64) -> $FILE$ {
     y: int64 <- vw_term@map_get(b, pr, "key");
     case k < 0 or not bytes_ok(b, k, 1, 64) of {
         true -> refuse("producer: kid is not 1 to 64 bytes.");
-        false -> case y < 0 or not bytes_ok(b, y, 32, 32) of {
-            true -> refuse("producer: key is not 32 bytes.");
+        false -> case y < 0 or not bytes_ok(b, y, 2592, 2592) of {
+            true -> refuse("producer: key is not 2592 bytes (an ML-DSA-87 public key).");
             false -> peers(b, id, label, vw_term@bval(b, k), vw_term@bval(b, y))
         }
     }
@@ -206,10 +210,10 @@ fn read_peers(b: string, p: int64, n: int64, k: int64, what: string, ipv4_only: 
 }
 
 fn read_peer(b: string, p: int64, name: string, ipv4_only: boolean) -> ($PEER$, string) {
-    nothing: $PEER$ <- { host: "", port: 0, cert: "" };
+    nothing: $PEER$ <- { host: "", port: 0, key: "" };
     h: int64 <- vw_term@map_get(b, p, "host");
     o: int64 <- vw_term@map_get(b, p, "port");
-    c: int64 <- vw_term@map_get(b, p, "cert");
+    c: int64 <- vw_term@map_get(b, p, "key");
     host: string <- case h >= 0 and text_ok(b, h, 1, 253) of { true -> vw_address@host_text(vw_term@bval(b, h)); false -> "" };
     port: int64 <- case o < 0 of { true -> 481; false -> case vw_term@int_ok(b, o) of { true -> vw_term@ival(b, o); false -> 0 } };
     case vw_term@tag_at(b, p) != 116 of {
@@ -218,28 +222,28 @@ fn read_peer(b: string, p: int64, name: string, ipv4_only: boolean) -> ($PEER$, 
             true -> (nothing, concat(name, case ipv4_only of { true -> ": host is not an IPv4 address."; false -> ": host is not a domain name or an IP address." }));
             false -> case port < 1 or port > 65535 of {
                 true -> (nothing, concat(name, ": port is not 1 to 65535."));
-                false -> case c < 0 or not bytes_ok(b, c, 1, 4096) of {
-                    true -> (nothing, concat(name, ": cert is not 1 to 4096 bytes."));
-                    false -> ({ host: host, port: port, cert: vw_term@bval(b, c) }, "")
+                false -> case c < 0 or not bytes_ok(b, c, 1568, 1568) of {
+                    true -> (nothing, concat(name, ": key is not 1568 bytes (an ML-KEM-1024 public key)."));
+                    false -> ({ host: host, port: port, key: vw_term@bval(b, c) }, "")
                 }
             }
         }
     }
 }
 
-// ---- the pass file (7): the token is 64 signature bytes, then the ETF payload #{kid, sub, typ, nbf, exp}
+// ---- the pass file (7): the token is 4627 signature bytes (ML-DSA-87), then the ETF payload #{kid, sub, typ, nbf, exp}
 
 fn pass(b: string) -> $FILE$ {
     t: int64 <- vw_term@map_get(b, 1, "token");
-    case t < 0 or not bytes_ok(b, t, 65, 1024) of {
-        true -> refuse("token is not 65 to 1024 bytes.");
+    case t < 0 or not bytes_ok(b, t, 4628, 6675) of {
+        true -> refuse("token is not 4628 to 6675 bytes.");
         false -> {
             tok: string <- vw_term@bval(b, t);
-            case vw_etf@at(tok, 64) != 131 or vw_term@skip(tok, 65, 0, 2, false) != length_bytes(tok) or vw_term@tag_at(tok, 65) != 116 of {
+            case vw_etf@at(tok, 4627) != 131 or vw_term@skip(tok, 4628, 0, 2, false) != length_bytes(tok) or vw_term@tag_at(tok, 4628) != 116 of {
                 true -> refuse("The pass's token is not well formed.");
                 false -> {
-                    s: int64 <- vw_term@map_get(tok, 65, "sub");
-                    case s < 0 or not bytes_ok(tok, s, 32, 32) of {
+                    s: int64 <- vw_term@map_get(tok, 4628, "sub");
+                    case s < 0 or not bytes_ok(tok, s, 1568, 1568) of {
                         true -> refuse("The pass's token names no key.");
                         false -> { ok: true, why: "", kind: "pass", net: none_net(), token: tok, sub: vw_term@bval(tok, s) }
                     }

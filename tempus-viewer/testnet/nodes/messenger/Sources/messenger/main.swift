@@ -8,11 +8,14 @@
 //     store it asks for every 2 s, as requirement 18.1.4 finds a recipient) (one that is not the test network's own edge1..3), it sends
 //     that edge one message, topic "hello", and writes `greeted ID-HEX ADDR OUTCOME`. An edge that did not answer is
 //     tried again after 10 s, at most 6 times.
-// Its key is fixed (seed 32 bytes of 0x4d); its pass is a tempus_edge token signed with BEES's fixed test producer (seed
-// 00..1f, kid "k1"), valid 2026 to 2047. It reads the test network's network file (nodes/network_file.py) for the
-// producer key and the sentinel. It ends on the line `exit` on its standard input (testnet/network.sh stop).
+// Its identity is an ML-KEM-1024 key file (testnet/keys/messenger.pem) and its pass a tempus_edge token signed with BEES's
+// fixed test producer (kid "k1"), valid 2026 to 2047 (testnet/keys/messenger.token); nodes/provision.py makes both. It
+// reads the test network's network file (nodes/network_file.py) for the producer key, the sentinel and the keys of the
+// peers it accepts as bridge or sentinel. A tempus/2 connection is dialed to a key: it greets an edge at the address and
+// with the public key of the edge's descriptor. It ends on the line `exit` on its standard input (testnet/network.sh stop).
 //
-//   messenger [NETWORK.tempusnet]      (default: bees-test.tempusnet in the working directory, written by build.sh)
+//   messenger [NETWORK.tempusnet [KEY.pem TOKEN]]
+//       defaults: bees-test.tempusnet in the working directory, ../../keys/messenger.pem and ../../keys/messenger.token
 import Foundation
 import TempusClient
 import TempusNode
@@ -28,16 +31,19 @@ let advertise = "127.0.0.1:\(listenPort)"
 let ownEdges: Set<String> = ["127.0.0.1:24431", "127.0.0.1:24432", "127.0.0.1:24433"]
 let greeting = Array("Hello from the test network's messenger.".utf8)
 
-let nfPath = CommandLine.arguments.count == 2 ? CommandLine.arguments[1] : "bees-test.tempusnet"
-guard CommandLine.arguments.count <= 2, let data = FileManager.default.contents(atPath: nfPath),
+let argv = CommandLine.arguments
+let nfPath = argv.count >= 2 ? argv[1] : "bees-test.tempusnet"
+let keyPath = argv.count == 4 ? argv[2] : "../../keys/messenger.pem"
+let tokenPath = argv.count == 4 ? argv[3] : "../../keys/messenger.token"
+guard argv.count <= 2 || argv.count == 4, let data = FileManager.default.contents(atPath: nfPath),
       case .map(let nf)? = try? etfDecode(Array(data)), case .map(let producer)? = nf["producer"],
       case .binary(let kid)? = producer["kid"], case .binary(let producerKey)? = producer["key"],
       case .list(let sents)? = nf["sentinels"], case .list(let bridges)? = nf["bridges"] else {
-    fail("usage: messenger [NETWORK.tempusnet] (the test network's network file; cannot read \(nfPath))")
+    fail("usage: messenger [NETWORK.tempusnet [KEY.pem TOKEN]] (the test network's network file; cannot read \(nfPath))")
 }
-func peers(_ l: [Term]) -> [(host: String, port: Int, cert: [UInt8])] {
+func peers(_ l: [Term]) -> [(host: String, port: Int, key: [UInt8])] {
     l.compactMap { t in
-        guard case .map(let m) = t, case .binary(let h)? = m["host"], case .int(let p)? = m["port"], case .binary(let c)? = m["cert"] else { return nil }
+        guard case .map(let m) = t, case .binary(let h)? = m["host"], case .int(let p)? = m["port"], case .binary(let c)? = m["key"] else { return nil }
         return (String(decoding: h, as: UTF8.self), Int(p), c)
     }
 }
@@ -48,7 +54,7 @@ final class Greeter: @unchecked Sendable {
     var tries: [[UInt8]: (n: Int, last: Double, done: Bool)] = [:]
     let queue = DispatchQueue(label: "messenger.greet", attributes: .concurrent)
 
-    func seen(_ id: [UInt8], _ addr: String, identity: Identity, verifier: Verifier, self me: [UInt8]) {
+    func seen(_ id: [UInt8], _ addr: String, _ pub: [UInt8], identity: Identity, verifier: Verifier, self me: [UInt8]) {
         guard id != me, !ownEdges.contains(addr), !addr.isEmpty else { return }
         let now = Date().timeIntervalSince1970
         lock.lock()
@@ -63,7 +69,7 @@ final class Greeter: @unchecked Sendable {
             do {
                 let frame = try callFrame(reqId: reqId, module: module, function: "deliver",
                                           terms: [.binary(Array("hello".utf8)), .binary(greeting)])
-                let o = dial(addr, identity: identity, verifier: verifier, request: frame, timeout: 5, advertise: advertise)
+                let o = dial(addr, key: pub, identity: identity, verifier: verifier, request: frame, timeout: 5, advertise: advertise)
                 if case .other(kind: "result", fields: let f)? = o.frame, f["req_id"] == .binary(reqId) { out = "reply" } else { out = o.what }
             } catch { out = "failed" }
             lock.lock(); if out == "reply" { tries[id]?.done = true }; lock.unlock()
@@ -73,16 +79,12 @@ final class Greeter: @unchecked Sendable {
 }
 
 do {
-    let producerSeed = (0..<32).map { UInt8($0) }                    // TEST ONLY: BEES's fixed test producer
-    let seed = [UInt8](repeating: 0x4d, count: 32)
-    let key = try SigningKey(seed: seed)
-    let signer = try SigningKey(seed: producerSeed)
-    let payload = try tokenPayload(kid: kid, sub: key.pub, typ: "tempus_edge", nbf: 1767225600, exp: 2429913600)
-    let token = try signer.sign(payload) + payload
-    let me = sha512(key.pub)
-    let identity = try Identity(seed: seed, token: token, addr: advertise)
+    guard let token = FileManager.default.contents(atPath: tokenPath).map({ [UInt8]($0) }) else { fail("cannot read the token \(tokenPath) (testnet/build.sh makes it)") }
+    let key = try IdentityKey(pemFile: keyPath)
+    let me = key.peerId
+    let identity = Identity(key: key, token: token, addr: advertise)
     let verifier = Verifier(producerPub: producerKey, kid: kid, clock: { Int64(Date().timeIntervalSince1970) }, skew: 10,
-                            whitelist: Set(pinned.map { sha512($0.cert) }))
+                            whitelist: Set(pinned.map { sha512($0.key) }))
     // the sentinel takes at most these shuffle lengths (as the viewer's node uses: Gossip.swift); a short tick, so a new
     // edge is seen within seconds
     // its own shuffles are rare (one an hour): the test network's other nodes shuffle only when a check ticks them
@@ -92,9 +94,9 @@ do {
     let other = StoreConfig(capacity: 4, shuffleLength: 2, tickMs: 3_600_000)
     let config = TempusConfig(
         role: .edge, listenAddress: "127.0.0.1", port: listenPort,
-        sentinels: sentinels.map { Sentinel(host: $0.host, port: $0.port) },
+        sentinels: sentinels.map { Sentinel(host: $0.host, port: $0.port, key: $0.key) },
         edge: store, bridge: other, sentinel: other,
-        producerKid: kid, producerKey: producerKey, whitelist: pinned.map(\.cert),
+        producerKid: kid, producerKey: producerKey, whitelist: pinned.map(\.key),
         shuffleTimeoutMs: 5_000, inflightMax: 4, clockSkewMs: 10_000, clockBack: .hold, clockBackLimitS: nil,
         clockFail: .continue, clockReadMs: 1_000, joinRetryInitialMs: 1_000, joinRetryMaxMs: 10_000,
         edgeSpec: .list([ModulePermission(module: module, functions: [FunctionArity("deliver", 2)])]),
@@ -114,13 +116,12 @@ do {
         }
     }
     let greeter = Greeter()
-    let cert = try selfSignedCertificate(key: key, commonName: "testnet messenger", serial: 1)
-    let node = try TempusNode(config: config, identity: NodeIdentity(seed: seed, certificateDER: cert, token: token, address: advertise),
+    let node = try TempusNode(config: config, identity: NodeIdentity(key: key, token: token, address: advertise),
                               serving: serving, lines: { say($0) }, events: { ev in
         switch ev {
         case .view(let role, let entries) where role == .edge:
-            for e in entries { greeter.seen(e.id, String(decoding: e.d.addr, as: UTF8.self), identity: identity, verifier: verifier, self: me) }
-        case .joined: say("messenger: joined gossip, key \(hexs(me))")
+            for e in entries { greeter.seen(e.id, String(decoding: e.d.addr, as: UTF8.self), e.d.pub, identity: identity, verifier: verifier, self: me) }
+        case .joined: say("messenger: joined gossip, id \(hexs(me))")
         case .stopped(let t): say("messenger: stopped: \(t)")
         case .listenFailed(let t): say("messenger: could not listen: \(t)")
         default: break
@@ -133,9 +134,9 @@ do {
     sampler.setEventHandler {
         for st in sentinels {
             guard let frame = try? sample(store: "tempus_edge", n: 3) else { continue }
-            let o = dial("\(st.host):\(st.port)", identity: identity, verifier: verifier, request: frame, timeout: 3, advertise: advertise)
+            let o = dial("\(st.host):\(st.port)", key: st.key, identity: identity, verifier: verifier, request: frame, timeout: 3, advertise: advertise)
             if case .sampleReply(_, let entries)? = o.frame {
-                for e in entries { greeter.seen(e.d.id, String(decoding: e.d.addr, as: UTF8.self), identity: identity, verifier: verifier, self: me) }
+                for e in entries { greeter.seen(e.d.id, String(decoding: e.d.addr, as: UTF8.self), e.d.pub, identity: identity, verifier: verifier, self: me) }
             }
         }
     }

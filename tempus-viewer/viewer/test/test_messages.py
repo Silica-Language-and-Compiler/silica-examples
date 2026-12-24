@@ -15,10 +15,11 @@ import test_networks as n  # noqa: E402
 READY = n.START + n.ADD + n.PASS
 P1 = bytes([1]) * 64
 P2 = bytes([2]) * 64
+K1 = n.key(21)          # a sender's public key as gossip showed it (the host checks that its SHA-512 is the peer id)
 
 
-def offer(k, sender=P1, topic=b"hello", body=b"a body", typ="tempus_edge", network=b"bees-test"):
-    return ev("offer", offer=k, network=network, sender=sender, typ=typ.encode(), addr=b"127.0.0.1:24500", topic=topic, body=body)
+def offer(k, sender=P1, topic=b"hello", body=b"a body", typ="tempus_edge", network=b"bees-test", pub=K1):
+    return ev("offer", offer=k, network=network, sender=sender, pub=pub, typ=typ.encode(), addr=b"127.0.0.1:24500", topic=topic, body=body)
 
 
 def setting(key, value, network=b"bees-test"):
@@ -65,9 +66,13 @@ def main():
 
     # ---- bounds (18.2.6), the block list (18.2.4), the rate (18.2.5)
     cmds, code, err = run(READY + ON + [offer(1, topic=b""), offer(2, topic=b"x" * 33), offer(3, topic=b"x" * 32),
-                                        offer(4, body=b"b" * 16385), offer(5, body=b"b" * 16384), offer(6, sender=b"short"), ("wait", 300)] + n.END)
-    check("a topic of 1 to 32 bytes and a body of at most 16,384 bytes, from a 64-byte peer id",
-          verdicts(cmds) == {1: False, 2: False, 3: True, 4: False, 5: True, 6: False}, verdicts(cmds))
+                                        offer(4, body=b"b" * 16385), offer(5, body=b"b" * 16384), offer(6, sender=b"short"),
+                                        offer(7, pub=b""), offer(8, pub=K1[:-1]), ("wait", 300)] + n.END)
+    check("a topic of 1 to 32 bytes and a body of at most 16,384 bytes, from a 64-byte peer id, with its 1568-byte key or none",
+          verdicts(cmds) == {1: False, 2: False, 3: True, 4: False, 5: True, 6: False, 7: True, 8: False}, verdicts(cmds))
+    m = last(cmds, "messages")
+    check("the sender's public key is kept with the message, for a reply",
+          m and [x["pub"] for x in m["list"]] == [b"", K1, K1], m and [len(x["pub"]) for x in m["list"]])
     cmds, code, err = run(READY + ON + [ev("block", network=b"bees-test", peer=P1), ("wait", 100), offer(1), offer(2, sender=P2), ("wait", 200)]
                           + [ev("unblock", network=b"bees-test", peer=P1), ("wait", 100), offer(3), ("wait", 200)] + n.END)
     check("a blocked sender is refused, another is not, and unblocking lets it in", verdicts(cmds) == {1: False, 2: True, 3: True}, verdicts(cmds))
@@ -105,14 +110,15 @@ def main():
     check("and so do the listener and gossip", n.by(cmds, "listen") and n.by(cmds, "gossip"), (n.by(cmds, "listen"), n.by(cmds, "gossip")))
 
     # ---- sending (18.1)
-    good = dict(ref=7, network=b"bees-test", to=P2, addr=b"127.0.0.1:24500", topic=b"hi", body=b"hello there")
+    TO = n.key(22)          # the recipient's public key: a message is dialed to it
+    good = dict(ref=7, network=b"bees-test", to=TO, addr=b"127.0.0.1:24500", topic=b"hi", body=b"hello there")
     cmds, code, err = run(READY + [ev("compose", **good), ("wait", 200)] + n.END)
-    check("a valid message goes to the host to send", n.by(cmds, "send_message") == [{"addr": b"127.0.0.1:24500", "body": b"hello there", "network": b"bees-test", "req": 1, "to": P2, "topic": b"hi"}], n.by(cmds, "send_message"))
+    check("a valid message goes to the host to send", n.by(cmds, "send_message") == [{"addr": b"127.0.0.1:24500", "body": b"hello there", "network": b"bees-test", "req": 1, "to": TO, "topic": b"hi"}], n.by(cmds, "send_message"))
     cmds, code, err = run(READY + [ev("compose", **good), ("wait", 200), ev("sent", req=1, result=A("ok"), reply=b""), ev("compose", **dict(good, ref=8)), ("wait", 200),
                                    ev("sent", req=2, result=A("failed"), reply=b""), ("wait", 200)] + n.END)
     r = n.by(cmds, "send_result")
     check("the form is told the reply, or not delivered (18.1.3)", [(x["ref"], x["result"]) for x in r] == [(7, b"ok"), (8, b"failed")] and r[1]["text"] == b"Not delivered.", r)
-    bad = [(dict(good, to=b"x" * 10), "key"), (dict(good, addr=b"nohost:"), "address"), (dict(good, topic=b""), "topic"),
+    bad = [(dict(good, to=b"x" * 10), "key"), (dict(good, to=P2), "1568 bytes"), (dict(good, addr=b"nohost:"), "address"), (dict(good, topic=b""), "topic"),
            (dict(good, body=b"b" * 16385), "body"), (dict(good, network=b"other"), "pass")]
     cmds, code, err = run(READY + [x for g2, _ in bad for x in (ev("compose", **g2), ("wait", 100))] + n.END)
     r = n.by(cmds, "send_result")

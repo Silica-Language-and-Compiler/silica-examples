@@ -1,6 +1,6 @@
 """Emits the Silica units, manifests and tables of the testnet's three TRUST nodes and of the bridge, from gen.py's data.
 
-  python3 gen_nodes.py --node content|data|authority --out LEAF_DIR      writes LEAF_DIR/lib/*, LEAF_DIR/trust_whitelist.config
+  python3 gen_nodes.py --node content|data|authority --out LEAF_DIR      writes LEAF_DIR/lib/*, LEAF_DIR/node.role
   python3 gen_nodes.py --bridge --out LEAF_DIR                          writes LEAF_DIR/lib/*, edge.spec, bridge.role
 
 Which node serves which name, and with how many arguments, is NODES below (every argument is a byte string, owner ruling OI-17;
@@ -17,18 +17,18 @@ import gen
 from gen_silica import infer, unify, render, atoms_of, lit
 
 HOST = "127.0.0.1"
-# node -> ports (TRUST listener), certificate (BEES's TEST-ONLY n4 certificates) and the functions it serves: (name, arity)
+# node -> port (TRUST listener) and the functions it serves: (name, arity)
 TRUST_NODES = {
-    "content": {"port": 24400, "cert": "a",
+    "content": {"port": 24400,
                 "fns": [("home", 0), ("status", 0), ("directory", 0), ("docs_intro", 0), ("docs_commands", 0), ("gallery", 0), ("image_part", 3)]},
-    "data": {"port": 24410, "cert": "n",
+    "data": {"port": 24410,
              "fns": [("nodes", 0), ("nodes_summary", 0), ("nodes_table", 1), ("node", 1), ("events", 1), ("samples", 0), ("samples", 1), ("search", 0),
                      ("search_results", 6), ("live", 0), ("clock", 1), ("slow", 0), ("fail", 0), ("empty", 0)]},
-    "authority": {"port": 24420, "cert": "p", "fns": [("mark_of", 1), ("restart_node", 1)]},
+    "authority": {"port": 24420, "fns": [("mark_of", 1), ("restart_node", 1)]},
 }
 BRIDGE_ALIAS = {"tempus_mark": ("authority", "mark_of")}          # a bridge export that is another node's function
 CH = 8192                                                    # hex characters per image chunk literal (4096 bytes)
-SLOW_SPIN = 640000000                                        # busy-loop steps of `slow`; calibrated in the run, see run_all
+SLOW_SPIN = 1120000000                                       # busy-loop steps of `slow`; calibrated in the run, see run_all
 PAGED = {"events": "events", "samples": "samples_page"}      # name -> the function that serves its pages 1..20 (arity 1); samples also has the frame, arity 0
 IMPL = {("samples", 1): "samples_page"}                      # Silica function of an export whose name another export shares
 UNITS = {                                                    # node -> [(unit, [functions it holds])]
@@ -194,14 +194,21 @@ def emit_content_like(node, out):
         atoms_file(os.path.join(lib, unit + ".atoms"), natoms | ({"look_only", "does_something"} if "mark_of" in names else set()) | {"failed"}, "tags and keys of the reply type")
     marks_atoms = {"look_only", "does_something"} if node == "authority" else set()
     atoms_file(os.path.join(lib, "bees_trust_mfa.atoms"), natoms | marks_atoms, "the generated MFA table writes the reply type")
-    names = {"viewer", "failed"} | {n for n, _ in TRUST_NODES[node]["fns"]} | marks_atoms
-    atoms_file(os.path.join(lib, "node_names.atoms"), names, "the module and function names a peer may send")
+    # bees_trust_peer_0: the registered name this application gives the actor of its one whitelist entry (trust_node.role: t_names)
+    names = {"viewer", "failed", "bees_trust_peer_0"} | {n for n, _ in TRUST_NODES[node]["fns"]} | marks_atoms
+    atoms_file(os.path.join(lib, "node_names.atoms"), names, "the module and function names a peer may send, and the whitelist entry's actor")
     write(os.path.join(lib, "node.trust"), "\n".join(trust) + "\n")
-    # the whitelist (read at build time): the bridge's TRUST certificate (b.pem) is the only peer, for these functions only
-    perm = ", ".join("{%s, %d}" % (n, a) for n, a in TRUST_NODES[node]["fns"])
-    write(os.path.join(out, "trust_whitelist.config"),
-          "%% the bridge's TRUST certificate (b.pem of BEES's test-only certificates) is the only peer; it may call these functions only\n"
-          "#{\n  \"b.pem\" => [{viewer, [%s]}]\n}.\n" % perm)
+    # what the node's root unit takes from this table (nodes/trust_node.role): its name, its port and its one whitelist
+    # entry's permissions: the bridge's TRUST identity is the only peer, and it may call these functions only
+    perm = ", ".join('{ a: %d, f: "%s", m: "viewer" }' % (a, n) for n, a in TRUST_NODES[node]["fns"])
+    write(os.path.join(out, "node.role"),
+          "// written by gen_nodes.py: the %s node's own values, for nodes/trust_node.role\n"
+          'fn node_name() -> string { "%s@%s" }\n'
+          "fn node_port() -> int64 { %d }\n"
+          "fn node_perms() -> List[{ a: int64, f: string, m: string }, mem(normal)] {\n"
+          "    sequence proc[mem(normal)]\n"
+          "        xs: List[{ a: int64, f: string, m: string }, mem(normal)] <- [%s]\n"
+          "    produces pure xs end\n}\n" % (node, node, HOST, TRUST_NODES[node]["port"], perm))
 
 
 def image_part_code(out):

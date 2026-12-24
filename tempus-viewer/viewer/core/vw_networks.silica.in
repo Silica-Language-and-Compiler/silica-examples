@@ -1,5 +1,5 @@
 // The networks actor: the list of added networks, the imports of network and pass files, and what is kept across runs
-// (requirement 4, network-file/v1.md, host-interface/v1.md 6.4 and 7.4). It tells the host what it needs to admit the
+// (requirement 4, network-file/v2.md, host-interface/v1.md 6.4 and 7.4). It tells the host what it needs to admit the
 // viewer (`network`), what the network list window shows (`networks`), and the tabs which network each bridge belongs to.
 module vw_networks;
 use vw_etf;
@@ -386,7 +386,7 @@ fn on_confirm(nw0: $NW$, p: $PEND$, yes: boolean) -> $NW$ {
 fn on_key_made(nw0: $NW$, p: $PEND$, pub: string) -> $NW$ {
     nw: $NW$ <- { list: nw0.list, pend: drop_pend(nw0.pend, p.ref), ref: nw0.ref, now: nw0.now };
     o: $NET$ <- other_net(nw.list, p.net.id);
-    case p.what == "key" and length_bytes(pub) == 32 of {
+    case p.what == "key" and length_bytes(pub) == 1568 of {
         false -> nw;
         true -> case o.id != "" of {
             // another network was added while this key was made: the key is forgotten again (4.10)
@@ -470,10 +470,10 @@ fn on_remove(nw: $NW$, id: string) -> $NW$ {
     }
 }
 
-// The key file (network-file 5.4): #{format => 1, kind => tempus_key, network => Id, key => Pub}
+// The key file (network-file 5.4): #{format => 2, kind => tempus_key, network => Id, key => Pub}
 fn key_file(x: $NET$) -> string {
     sequence proc[mem(normal), transport]
-        b: string <- encode((:etf), { format: 1, key: x.pub, kind: :tempus_key, network: x.id })
+        b: string <- encode((:etf), { format: 2, key: x.pub, kind: :tempus_key, network: x.id })
     produces pure b end
 }
 

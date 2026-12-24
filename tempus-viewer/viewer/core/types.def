@@ -15,7 +15,7 @@ FLAGS = { strategy: :one_for_one | :one_for_all | :rest_for_one, allowed_restart
 
 
 # a bridge or sentinel of a network file (network-file 4)
-PEER = { host: string, port: int64, cert: string }
+PEER = { host: string, port: int64, key: string }
 PEERS = List[$PEER$, mem(normal)]
 # what a network file says
 NETF = { id: string, label: string, kid: string, pkey: string, bridges: $PEERS$, sentinels: $PEERS$ }
@@ -80,8 +80,9 @@ TX = { ts: $TS$, x: $TAB$ }
 AP = { regions: $TRGS$, touched: List[string, mem(normal)], title: string, emptied: List[string, mem(normal)], cleared: List[string, mem(normal)], keep: int64, language: string }
 
 # ---- messages (requirement 18): the messages actor's part of the state
-# one received message, kept in memory only (18.5.4): sender is the sender's peer id, at the wall clock in ms
-MSG = { id: int64, network: string, sender: string, typ: string, addr: string, topic: string, body: string, at: int64, read: boolean }
+# one received message, kept in memory only (18.5.4): sender is the sender's peer id (the SHA-512 of its public key), pub
+# its ML-KEM-1024 public key (1568 bytes; a reply is dialed to it), at the wall clock in ms
+MSG = { id: int64, network: string, sender: string, pub: string, typ: string, addr: string, topic: string, body: string, at: int64, read: boolean }
 MSGS = List[$MSG$, mem(normal)]
 # a network's message settings (18.6): receiving (off by default), the accepted sender types (none by default), the blocked
 # senders' peer ids
@@ -98,7 +99,7 @@ SNDS = List[$SND$, mem(normal)]
 # the messages actor: messages newest first, settings, the networks as the networks actor tells them, rates, the next
 # message id and request number, sends in flight, the networks whose gossip is joined and the port listened on
 MS = { list: $MSGS$, conf: $MSET$, known: $NETVS$, rates: $RTS$, next: int64, req: int64, snds: $SNDS$, joined: List[string, mem(normal)], listening: int64 }
-MS_EV = (:start, { now: int64, stored: List[{ key: string, value: string }, mem(normal)] }) | (:nets, { list: $NETVS$ }) | (:offer, { addr: string, body: string, network: string, offer: int64, sender: string, topic: string, typ: string }) | (:setting, { key: string, network: string, value: string }) | (:block, { network: string, peer: string }) | (:unblock, { network: string, peer: string }) | (:compose, { addr: string, body: string, network: string, ref: int64, to: string, topic: string }) | (:sent, { reply: string, req: int64, result: :ok | :failed }) | (:messages_read, {})
+MS_EV = (:start, { now: int64, stored: List[{ key: string, value: string }, mem(normal)] }) | (:nets, { list: $NETVS$ }) | (:offer, { addr: string, body: string, network: string, offer: int64, pub: string, sender: string, topic: string, typ: string }) | (:setting, { key: string, network: string, value: string }) | (:block, { network: string, peer: string }) | (:unblock, { network: string, peer: string }) | (:compose, { addr: string, body: string, network: string, ref: int64, to: string, topic: string }) | (:sent, { reply: string, req: int64, result: :ok | :failed }) | (:messages_read, {})
 
 CS = { n: int64, ts: $TS$, nw: $NW$, ms: $MS$ }
 SPEC = { id: atom, agent_type: :worker | :supervisor, initial_state: $CS$, behavior: fn(msg: string, state: $CS$) -> (:no_reply, $CS$), restart: :permanent | :temporary | :transient, shutdown: int64, flavor: :plain | :dangerous, state_policy: state_policy }

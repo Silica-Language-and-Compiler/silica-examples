@@ -24,7 +24,7 @@ not plain macOS or Safari practice is numbered MS-n (section 6) so it can be ove
 | New Window | ⌘N | |
 | Open Address… | ⌘L | Puts the focus in the address bar and selects its text. |
 | Reopen Closed Tab | ⇧⌘T | Reopens the last closed tab at its address. A render that came from a does-something request is not asked again; it shows the note of `vocabulary/v1.md` 5.5. |
-| Import Network or Pass… | ⌘O | Opens a `.tempusnet` or `.tempuspass` file (`network-file/v1.md`). |
+| Import Network or Pass… | ⌘O | Opens a `.tempusnet` or `.tempuspass` file (`network-file/v2.md`). |
 | Export My Key… | | Asks for a network, then writes its `.tempuskey` file. |
 | New Message… | | Opens the compose form (requirement 18.1.3). Disabled when no network has a pass. |
 | Close Tab | ⌘W | Closes the window when it is the last tab. |

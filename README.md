@@ -50,7 +50,7 @@ Small, runnable programs written in [Silica](https://github.com/Silica-Language-
 | [`unix/tr`](unix/tr/) | `tr` rewritten from scratch with every GNU option: `-c`, `-d`, `-s` and `-t`, with ranges, escapes, classes and repeats, byte for byte (NUL included) |
 | [`unix/uniq`](unix/uniq/) | `uniq` rewritten from scratch with GNU's options: `-c`, `-d`, `-D`, `-u`, `--group`, `-i`, `-f`, `-s`, `-w` and `-z`, keeping only the line it compares with |
 | [`unix/wc`](unix/wc/) | `wc` rewritten from scratch with every GNU option: lines, words, UTF-8 characters, bytes and display width, streaming in 64 KiB chunks, with `--files0-from` and `--total` |
-| [`tempus-viewer`](tempus-viewer/) | A larger project: a macOS viewer for TEMPUS networks, a SwiftUI app around a Silica core of supervised actors, with a local test network of Silica nodes built on BEES. Built with its own scripts, not the `silica` CLI, and needs [project-bees](https://github.com/Silica-Language-and-Compiler/project-bees) beside this repository; see its [RUNNING.md](tempus-viewer/RUNNING.md) |
+| [`tempus-viewer`](tempus-viewer/) | A larger project: a macOS viewer for TEMPUS networks, a SwiftUI app around a Silica core of supervised actors, with a local test network of Silica nodes built on BEES. Built with its own scripts, which fetch the latest releases of the Silica compiler, [project-bees](https://github.com/Silica-Language-and-Compiler/project-bees) and [PQC_encrypt](https://github.com/Silica-Language-and-Compiler/PQC_encrypt) through the `silica` CLI; see its [RUNNING.md](tempus-viewer/RUNNING.md) |
 
 `glass-mine` is the one example you play yourself: it reads the keyboard through the standard-input carrier.
 

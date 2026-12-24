@@ -7,3 +7,6 @@
 *.tempuskey
 *.tempuspass
 *.tempusnet
+# the latest releases the builds fetch (tools/toolchain.sh): the clone of project-bees with PQC_encrypt in it
+.deps/
+.silica_update.log

@@ -11,7 +11,7 @@
 //   VIEWER_EXPORT=network      after the imports, the key of this network is exported
 //   VIEWER_NETWORKS=1          the network list window is opened at launch
 //   VIEWER_STATE_DIR=dir       what the core keeps is kept in dir instead of Application Support (a separate test state)
-//   VIEWER_TEST_KEYS=dir       TEST: seeds are kept as files in dir instead of the Keychain (Requests.swift, Seeds)
+//   VIEWER_TEST_KEYS=dir       TEST: keys are kept as files dir/<network>.pem instead of the Keychain (Requests.swift, Keys)
 //   VIEWER_STEPS=steps         acts in the first tab, each "seconds:act" after the core is ready, separated by ";":
 //                              go=address, follow=item, press=item, retry=region, back, forward, reload,
 //                              outside=address (as if another application opened it), snapshot=file.png,
@@ -79,7 +79,7 @@ enum DevHooks {
             let p = arg.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
             guard p.count == 3 else { return }
             testOffer += 1
-            CoreLink.shared.push("offer", ["offer": .int(testOffer), "network": .text(p[0]), "sender": .bin(Array(repeating: 0xab, count: 64)),
+            CoreLink.shared.push("offer", ["offer": .int(testOffer), "network": .text(p[0]), "sender": .bin(Array(repeating: 0xab, count: 64)), "pub": .bin(Array(repeating: 0xcd, count: 1568)),
                                            "typ": .text("tempus_edge"), "addr": .text("127.0.0.1:24500"), "topic": .text(p[1]), "body": .text(p[2])])
             return
         }
@@ -150,7 +150,8 @@ enum DevHooks {
         let out: [String: Any] = ["tabs": tabs, "networks": store.networks.map { ["id": $0.id, "state": $0.state] },
                                   "node_events": MessageNodes.shared.eventsCopy(),
                                   "messages": store.messages.map { ["topic": shown($0.topic), "body": shown($0.body), "network": $0.network, "read": $0.read,
-                                                                     "sender": $0.sender.map { String(format: "%02x", $0) }.joined(), "typ": $0.typ] },
+                                                                     "sender": $0.sender.map { String(format: "%02x", $0) }.joined(),
+                                                                     "pub": $0.pub.map { String(format: "%02x", $0) }.joined(), "typ": $0.typ] },
                                   "unread": store.unread,
                                   "sent": store.sendResults.filter { $0.key > 1_000_000 }.sorted { $0.key < $1.key }
                                       .map { ["result": $0.value.0, "text": $0.value.1] },

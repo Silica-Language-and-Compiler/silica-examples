@@ -1,9 +1,9 @@
-// Messages, sending (requirement 18.1; phase 2): one message to one node, on its own TLS 1.3 connection through BEES's
-// Swift library: one `call` to `viewer_message:deliver/2`, one reply, then close (18.1.1).
+// Messages, sending (requirement 18.1; phase 2): one message to one node, on its own tempus/2 connection (a PQNoise
+// session) through BEES's Swift library: one `call` to `viewer_message:deliver/2`, one reply, then close (18.1.1).
 //
-// The recipient check (18.1.2): `dial`'s `expect` (BEES main a632ec2) compares the admitted peer's id, the one admission
-// proved against the TLS key, with the recipient's key, after admission and before the request is sent. A different
-// peer is refused ("not the expected peer") and is sent nothing.
+// The recipient check (18.1.2): the connection is dialed to the recipient's public key (ML-KEM-1024, 1568 bytes), and
+// only the holder of that key can complete the handshake. Another program at the address fails the handshake
+// ("handshake_failed") and is sent nothing: no advert, no token, no message.
 //
 // The core decides what may be sent (core/vw_messages: compose); the host only dials. Every failure, whether refused,
 // unreachable, timed out, not the expected peer or an answer that is not a result, is `failed`, shown as "not
@@ -25,22 +25,21 @@ enum Sending {
     /// The reply's bytes, or nil when the message was not delivered.
     private static func deliver(req: Int64, network: String, cfg: NetConfig?, to: [UInt8], addr: String, topic: [UInt8],
                                 body: [UInt8], advertise: String) -> [UInt8]? {
-        guard let cfg, !cfg.token.isEmpty, let seed = Seeds.seed(network: network) else {
+        guard let cfg, !cfg.token.isEmpty, let key = Keys.key(network: network) else {
             NSLog("viewer: message \(req): no key or pass for \(network)")
             return nil
         }
-        guard to.count == 64, let target = dialAddress(addr) else { return nil }
+        guard to.count == publicKeyBytes, let target = dialAddress(addr) else { return nil }
         do {
-            let identity = try Identity(seed: seed, token: cfg.token)
-            let whitelist = Set((cfg.bridges + cfg.sentinels).map { sha512($0.cert) })
+            let identity = Identity(key: key, token: cfg.token)
             let verifier = Verifier(producerPub: cfg.producerKey, kid: cfg.producerKid,
-                                    clock: { Int64(Date().timeIntervalSince1970) }, skew: 10, whitelist: whitelist)
+                                    clock: { Int64(Date().timeIntervalSince1970) }, skew: 10, whitelist: cfg.whitelist)
             let reqId = Array("m\(req)".utf8)
             let frame = try callFrame(reqId: reqId, module: messageModule, function: "deliver", terms: [.binary(topic), .binary(body)])
-            let out = dial(target, identity: identity, verifier: verifier, request: frame, timeout: requestTimeout,
-                           advertise: advertise, expect: to)
+            let out = dial(target, key: to, identity: identity, verifier: verifier, request: frame, timeout: requestTimeout,
+                           advertise: advertise)
             guard case .other(kind: "result", fields: let f)? = out.frame, f["req_id"] == .binary(reqId), let value = f["value"] else {
-                NSLog("viewer: message \(req) to \(senderFingerprint(to)) at \(target): \(out.line)")
+                NSLog("viewer: message \(req) to \(fingerprint(to)) at \(target): \(out.line)")
                 return nil
             }
             // the viewer's own reply is the empty binary (18.2.7); another node may answer any term, shown as given
