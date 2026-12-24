@@ -3,8 +3,14 @@
 (In `silica-examples/tempus-viewer` since 2026-12-07.)
 
 This guide takes you from a fresh checkout to the viewer showing pages from a local TEMPUS network, and sending and
-receiving messages on it. Everything runs on one Mac. The network is a **test network**: its keys, certificates and
-passes are BEES's fixed test values and must never be used for anything real.
+receiving messages on it. Everything runs on one Mac. The network is a **test network**: its producer key is BEES's
+fixed test key, which anyone can make, so its passes prove nothing. It must never be used for anything real.
+
+The builds use the **latest published release** of the Silica compiler, of
+[Project BEES](https://github.com/Silica-Language-and-Compiler/project-bees) and of
+[PQC_encrypt](https://github.com/Silica-Language-and-Compiler/PQC_encrypt), looked up at every build. No version is
+pinned. BEES's networks use post-quantum cryptography only (ML-KEM-1024, ML-DSA-87, AES-256-GCM, SHA-512, through
+PQC_encrypt): there is no TLS and no certificate.
 
 ## 1. What you need
 
@@ -13,41 +19,46 @@ passes are BEES's fixed test values and must never be used for anything real.
   their macOS 26 SDK, because they lack the SwiftUI macro plugin that the macOS 27 SDK needs. Keep a macOS 26 SDK
   installed with them (`/Library/Developer/CommandLineTools/SDKs/MacOSX26.*.sdk`), or install Xcode.
 - Homebrew's OpenSSL 4.1 or later: `brew install openssl`. The builds look for it in `/opt/homebrew/opt/openssl`.
-  Set `OPENSSL_PREFIX` if yours is elsewhere. The viewer's build refuses an older OpenSSL.
-- Python 3 and git.
-- A checkout of `project-bees` on its `main` branch, next to the `silica-examples` repository
-  (`../../project-bees` from this folder).
-- An internet connection for the first build. It downloads the latest Silica release compiler and clones Silica's
-  sources (requirement 2.9: always the latest release).
+  Set `OPENSSL_PREFIX` if yours is elsewhere. The viewer's build refuses an older OpenSSL. BEES's Swift library takes
+  its cryptography from OpenSSL's `libcrypto`, and the test tools use the `openssl` command. The Silica nodes do not
+  use OpenSSL.
+- Python 3 with the `cryptography` package, 50.0.2 or later (`pip3 install cryptography`), for the test network's
+  producer key and its checks. And git.
+- The [`silica` command line](https://github.com/Silica-Language-and-Compiler/silica-cli), installed as the
+  [README of this repository](../README.md#install-the-cli) says. The builds get the compiler, the standard library and
+  PQC_encrypt through it.
+- An internet connection for the builds. Each one runs `silica update`, looks up the latest BEES release on GitHub,
+  and clones it into `.deps/project-bees` here (requirement 2.9: always the latest release). Set `TOOLCHAIN_OFFLINE=1`
+  to build again with what an earlier build fetched.
 
-The layout the scripts expect:
+Nothing has to sit beside the repository: the BEES the builds use is their own clone, in `tempus-viewer/.deps/`. To
+build against a `project-bees` checkout of your own instead (for BEES work not yet released), set `BEES_ROOT` to it; to
+build against an older BEES release, set `BEES_RELEASE` to its tag. `tools/toolchain.sh` describes these.
 
-    some-folder/
-      project-bees/          (on branch main)
-      silica-examples/
-        tempus-viewer/       (this example)
-
-Run every command below from `silica-examples/tempus-viewer/`. To use a `project-bees` checkout somewhere else, set
-`BEES_ROOT` to it for `viewer/build.sh` and `tools/test-pass/build.sh`, and give it as `BEES_SOURCE` to
-`testnet/build.sh`.
+Run every command below from `silica-examples/tempus-viewer/`.
 
 Unlike the other examples in this repository, this one is not built with the `silica` CLI: it is a Swift app with a
-Silica core, plus a test network of Silica nodes, so it has its own build scripts. They download the latest Silica
-release compiler themselves.
+Silica core, plus a test network of Silica nodes, so it has its own build scripts. They call the `silica` command line
+for the compiler and for PQC_encrypt.
 
 ## 2. Build (once, and again after changes)
 
-    tools/make_signing_cert.sh                               # once per Mac: a self-signed identity to sign the app
-    BEES_SOURCE=../../project-bees BEES_BRANCH=main testnet/build.sh   # the test network (about 6 minutes)
-    viewer/build.sh                                          # the viewer (about 5 minutes; the Silica core is most of it)
-    tools/test-pass/build.sh                                 # the TEST ONLY tool that signs a pass for your key
+    tools/make_signing_cert.sh     # once per Mac: a self-signed identity to sign the app
+    testnet/build.sh               # the test network (about 20 minutes: PQC_encrypt is compiled into each of its nodes)
+    viewer/build.sh                # the viewer (about 5 minutes; the Silica core is most of it)
+    swift build -c release --package-path viewer/test/sender --disable-sandbox \
+        -Xcc -I/opt/homebrew/opt/openssl/include -Xlinker -L/opt/homebrew/opt/openssl/lib   # optional: the TEST ONLY sender, for the flow tests
 
 What they make:
 
-- `testnet/build.sh` copies `../../project-bees` into `testnet/.deps/` and builds every node. It also writes the test
-  network file, `testnet/nodes/messenger/bees-test.tempusnet`.
+- `testnet/build.sh` builds every node, then makes each node's identity. A node's identity is a key pair that the
+  node's own program makes and PQC_encrypt keeps, in a key store beside the node and in your login Keychain. It also
+  writes `testnet/keys/` (the test producer's key, each node's public key, each node's start arguments) and the test
+  network file, `testnet/nodes/messenger/bees-test.tempusnet`. Stop the network before you build again:
+  the identities are made anew by every build, so after a rebuild import the new network file into the viewer
+  (it updates the network) and sign a new pass only if the viewer says it needs one.
 - `viewer/build.sh` makes `viewer/build/TEMPUS Viewer.app`.
-- `tools/test-pass/build.sh` makes `tools/test-pass/.build/release/test-pass`.
+- `tools/test-pass/test_pass.py` is the TEST ONLY tool that signs a pass for your key. It needs no build.
 
 The signing identity lets the app keep using its Keychain items across rebuilds, so macOS does not ask each time.
 
@@ -76,13 +87,14 @@ Each node writes its log to `testnet/run/NAME.log`. The messenger's log lists ev
    `testnet/nodes/messenger/bees-test.tempusnet`. The viewer shows what the file holds and asks you to confirm. Choose
    Add Network. The viewer makes a key for this network and keeps it in your Keychain.
 3. **Export your key.** Choose File > Export My Key…, or use the Networks window (Window > Networks, ⌥⌘1), and save
-   `bees-test.tempuskey`. It holds only your public key.
+   `bees-test.tempuskey`. It holds only your public key (an ML-KEM-1024 key, 1568 bytes).
 4. **Sign a pass for it (TEST ONLY).** On a real network you would send the key file to the network's owner. Here the
    test tool plays the owner:
 
-       tools/test-pass/.build/release/test-pass ~/Downloads/bees-test.tempuskey
+       tools/test-pass/test_pass.py ~/Downloads/bees-test.tempuskey
 
-   Use the path you saved to. The tool writes `bees-test.tempuspass` next to the key file.
+   Use the path you saved to. The tool signs with the test producer's key, `testnet/keys/producer.pem`, and writes
+   `bees-test.tempuspass` next to the key file.
 5. **Import the pass.** Choose File > Import Network or Pass… again and pick the `.tempuspass` file. The Networks window
    now says "Pass valid until …" instead of "Needs a pass".
 
@@ -119,15 +131,15 @@ size (⌘+ and ⌘−), and the details panel (View > Show Details, ⌥⌘I), wh
 ### Send
 
 1. In the Messages window, select the messenger's greeting and choose **Reply**. This fills in the messenger's key.
+   A message is sent to a public key: only the holder of that key can complete the connection.
 2. If the address is empty, type `127.0.0.1:24440`.
 3. Type a topic (1 to 32 bytes) and a body, then choose **Send**. The form shows the messenger's reply, `received`.
    You can also see the message in `testnet/run/messenger.log`.
 
-The viewer checks that the node at the address holds the key you named before it sends anything. Try changing one
-digit of the key: the form says "Not delivered", and the messenger never sees the message.
+Try changing one digit of the key: the form says "Not delivered", and the messenger never sees the message.
 
-You can also start a new message with File > New Message…. You then type the key (128 hexadecimal digits) and the
-address yourself.
+You can also start a new message with File > New Message…. You then give the key (3136 hexadecimal digits: paste it)
+and the address yourself. The messenger's key is the value of `messenger.key` in `testnet/keys/keys.json`.
 
 ### Settings
 
@@ -143,9 +155,7 @@ Your network, key and pass stay: the key in the Keychain, the rest in the app's 
 ## 8. Run the tests (optional)
 
     testnet/run_all.sh             # the test network's own checks (starts and stops the network)
-    swift build -c release --package-path viewer/test/sender --disable-sandbox \
-        -Xcc -I/opt/homebrew/opt/openssl/include -Xlinker -L/opt/homebrew/opt/openssl/lib   # once: the TEST ONLY sender
-    python3 viewer/test/test_flows.py   # the built app against the live network (starts it if it is not running)
+    python3 viewer/test/test_flows.py   # the built app against the live network (starts it if it is not running); needs the TEST ONLY sender
 
 `test_flows.py` uses its own temporary state and test keys, so it does not touch the network you added by hand. The
 other suites are listed in `viewer/README.md`.
@@ -154,7 +164,9 @@ other suites are listed in `viewer/README.md`.
 
 | What you see | What to do |
 | --- | --- |
-| `network.sh start` says the BEES clone or its certificates are gone | Run `testnet/build.sh` again. The nodes name files inside `testnet/.deps/project-bees` by absolute path. |
+| `network.sh start` says the nodes have no identities yet | Run `testnet/build.sh`. It makes them as its last step. |
+| A node does not become ready after a rebuild of one node | Run `testnet/build.sh` (with the node's name to build only it): a program built afresh cannot open the key store an earlier build made, so the identities must be made again. |
+| The build says the silica command line was not found | Install it (see section 1), or add `~/.silica/bin` to your `PATH`. |
 | `start: ... is still there`, or a port is in use | Run `testnet/network.sh stop`, then start again. |
 | The viewer says the address belongs to no network you have added | Import the network file (section 4). |
 | A page says the network has no valid pass | Import the pass (section 4, steps 3 to 5). |
@@ -163,4 +175,4 @@ other suites are listed in `viewer/README.md`.
 | The viewer cannot listen | Another program uses port 24481. Change the port in Settings. The reason is in Console: process `TempusViewer`, lines starting `viewer: node:`. |
 | The build fails with "plugin for module 'SwiftUIMacros' not found" | The Command Line Tools have no macOS 26 SDK. Install Xcode, or set `SDKROOT` to a macOS 26 SDK. |
 | `viewer/build.sh` stops at the OpenSSL check | Install OpenSSL 4.1 or later, or set `OPENSSL_PREFIX`. |
-| The first build cannot download the compiler | It needs the internet and GitHub. Later builds reuse the download in `.deps/`. |
+| A build cannot reach GitHub | The builds look up the latest releases. Set `TOOLCHAIN_OFFLINE=1` to use what an earlier build fetched. |

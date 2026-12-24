@@ -1,13 +1,13 @@
 // swift-tools-version:6.0
 // TEST ONLY: the test network's messenger (requirement 18.9.4), an edge built on BEES's Swift library (TempusNode).
-// BEES_ROOT is the project-bees checkout or snapshot to build against (default: testnet/.deps/project-bees); it needs
-// BEES main 2d2b81a or later (ServedRequest.peerId and peerType).
+// BEES_ROOT is the project-bees clone to build against (default: tempus-viewer/.deps/project-bees, the latest release:
+// tools/toolchain.sh); it needs tempus/2 (BEES v0.1.18 or later).
 import PackageDescription
 import Foundation
 
 let env = ProcessInfo.processInfo.environment
 let here = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-let beesRoot = env["BEES_ROOT"] ?? here.appendingPathComponent("../../.deps/project-bees").standardized.path
+let beesRoot = env["BEES_ROOT"] ?? here.appendingPathComponent("../../../.deps/project-bees").standardized.path
 
 let package = Package(
     name: "messenger",

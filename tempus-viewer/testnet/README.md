@@ -62,27 +62,46 @@ release compiler was not on the machine.
 3. **Silica writes map keys in alphabetical order.** The generator does the same, so its bytes equal Silica's. A
    reader must not depend on key order.
 4. **The release compiler does not carry the standard library units** (`wire_etf`, `Supervisor`, `Carrier`, ...). Their
-   sources come from the Silica repository at the release tag's commit, as BEES does by symbolic link (OI-18, accepted).
+   sources come with the same release, through the silica command line (`~/.silica/stdlib`), as BEES itself takes them
+   (OI-18; until 2026-12-24 from a clone of the Silica repository at the release's commit).
+
+## Since 2026-12-24: the latest releases, tempus/2
+
+Every build uses the latest published release of the Silica compiler, of Project BEES and of PQC_encrypt
+(`../tools/toolchain.sh`; first built with Silica v0.1.10, BEES v0.1.20 and PQC_encrypt v0.4.0). That BEES speaks
+`tempus/2` and `trust/2`: a connection is a PQNoise session (ML-KEM-1024, AES-256-GCM, SHA-512) through PQC_encrypt,
+with no TLS and no certificate. What changed here with it:
+
+- **A node's identity is made by a run of its own program** (`new`), kept by PQC_encrypt in a key store in the directory
+  the node runs in (and, on macOS, in the Keychain), and **its values are arguments**: its key's handle, the keys of the
+  peers it accepts, its token. `nodes/provision.py` makes the identities after every build (a program built afresh
+  cannot open the store an earlier build made), signs the tokens and writes `keys/keys.json` (what is public),
+  `keys/args/NAME` (each node's arguments, which `network.sh` passes) and the network file. BEES's test certificates,
+  `bees.config`, the whitelist and pin files and `nodes/tempus_ids.py` are gone.
+- **A connection is dialed to a key.** The checks read each node's public key from `keys/keys.json`. The network file
+  (format 2, `../network-file/v2.md`) carries the bridge's and the sentinel's public keys in place of certificates.
+- **The producer** is still BEES's fixed test producer (the Python client's `fixture_key(0)`), now an ML-DSA-87 key. It is
+  written to `keys/producer.pem` so that `../tools/test-pass/test_pass.py` can sign a person's test pass.
+- **Ordinary actor ends are not logged.** Each node's failure reporter drops the reports of actors that ended with
+  reason `:normal`; the runtime's own one-line `root actor exited (no supervisor)` stays.
+- The sections below are dated records. Where one speaks of TLS, certificates, `BEES_SOURCE` or `SILICA_ROOT`, it
+  describes the network before this date.
 
 ## The first slice
 
-    BEES_SOURCE=../../project-bees BEES_BRANCH=main testnet/build.sh
+    testnet/build.sh
     testnet/run_slice.sh
 
-`build.sh` copies project-bees from the checkout of branch `BEES_BRANCH` among the worktrees of `BEES_SOURCE` (the
-repository beside `silica-examples`; its `main` holds all the BEES work the viewer needs: `bees_gen`,
-`swift-extension-fixes` and T9 since 2026-12-02, the served peer id, `dial`'s `expect` and config-passed-in since
-2026-12-04 (0ded3df)), without `.git`, into `testnet/.deps/project-bees` at the start of every build, and clones Silica into
-`testnet/.deps/silica`. Without `BEES_SOURCE` it clones project-bees there too. It puts them in `testnet/.deps/` (or where `BEES_ROOT` and `SILICA_ROOT` say; never
-under a temporary directory, because the built nodes name the certificates in the BEES clone by absolute path, and a
-cleared scratch directory left a network whose nodes could not load them, found 2026-11-30), looks up the latest Silica release on GitHub (or takes `SILICA_RELEASE`, a tag `compiler-<commit>`), downloads that
-release's compiler for this machine into `testnet/.deps/compiler/<commit>/` unless `SILICA_COMPILER` is given, checks
-Silica out at the release's commit and aborts if it is anywhere else (requirement 2.9: the latest release, no version pinned), builds the natives, the content node
-(`nodes/content`, TRUST), the bridge (`nodes/bridge`, TEMPUS + TRUST client), and `nodes/replycheck`, which runs the
-content node's own entry without a network and compares its bytes with the reference. `run_slice.sh` starts the two
-nodes, calls `viewer:home/0` with `nodes/client/call_home.py` and stops them. The compiler must be passed on the make
-command line, because BEES's `silica.mk` ignores the environment variable. With the standard library taken from a local
-branch instead of the release commit, TLS never completed (OI-18). Ports: content TRUST 24400, bridge TEMPUS 24401.
+`build.sh` runs `../tools/toolchain.sh`: `silica update` (the latest compiler and its standard library sources, in
+`~/.silica`), a clone of project-bees at the tag of its latest release in `tempus-viewer/.deps/project-bees`, and BEES's
+`make ext` there for the latest PQC_encrypt (requirement 2.9: the latest release, no version pinned; `BEES_RELEASE`,
+`BEES_ROOT`, `SILICA_COMPILER` and `TOOLCHAIN_OFFLINE` choose otherwise). It then builds the content node
+(`nodes/content`, TRUST), the data and authority nodes, the bridge (`nodes/bridge`, TEMPUS + TRUST client), the TEMPUS
+nodes, `nodes/replycheck`, which runs the content node's own entry without a network and compares its bytes with the
+reference, and the messenger, and makes the identities. `testnet/build.sh NODE...` builds only those leaves. A leaf
+takes 2 to 9 minutes: PQC_encrypt's package is compiled into every node. `run_slice.sh` starts the content node and the
+bridge, calls `viewer:home/0` with `nodes/client/call_home.py` and stops them. The compiler must be passed on the make
+command line, because BEES's `silica.mk` ignores the environment variable. Ports: content TRUST 24400, bridge TEMPUS 24401.
 
 Found on the way: a TRUST frame is refused (`unknown_atom`) if it carries an atom missing from the program's atom table,
 so `true` and `false` must be in it (the generator adds them); and BEES's Python client cannot decode the tuples of a
@@ -136,7 +155,7 @@ Steps, each with a trial and a golden as BEES does (steps 1 to 4 are done, and s
    reference.
 3. Add `content`, `data` and `authority`, the routing in the bridge, and the mark query (requirement 5.11).
 4. Add the TEMPUS nodes. Done (Stage 3).
-5. A script that starts the whole network and stops it (done: `network.sh`), and the command-line timing trial (done: `nodes/client/timing_trial.py`, see Timing trial).
+5. A script that starts the whole network and stops it (done: `network.sh`).
 
 ## Stage 3: the TEMPUS nodes, and one script for the whole network
 
@@ -145,38 +164,37 @@ Steps, each with a trial and a golden as BEES does (steps 1 to 4 are done, and s
     testnet/run_all.sh               (starts the network, runs both check scripts, stops it; --keep leaves it running)
     TESTNET_MESSENGER=0 testnet/network.sh start   (the network without the messenger, as run_all.sh starts it)
 
-| Node | Port | Role | Identity (BEES's TEST-ONLY) | Joins through |
+| Node | Port | Role | Identity (TEST ONLY) | Joins through |
 |---|---|---|---|---|
 | `authority` | TRUST 24420 | marks, `restart_node` | | |
 | `content` | TRUST 24400 | home, status, docs, gallery | | |
 | `data` | TRUST 24410 | tables, events, samples, search, live, clock | | |
-| `sentinel` | TEMPUS 24430 | sentinel (token type `tempus_sentinel`) | 2, certificate `sentinel` | none: the first sentinel |
-| `edge1`, `edge2`, `edge3` | TEMPUS 24431, 24432, 24433 | edge (token type `tempus_edge`) | 0 `node`, 5 `x2`, 6 `x3` | the sentinel |
-| `bridge` | TEMPUS 24401 (TRUST client side 24406, nothing listens) | bridge, as before | 3 `bridge` | the sentinel (new) |
-| `messenger` | TEMPUS 24440 | edge on BEES's Swift library (`nodes/messenger`): receives `viewer_message:deliver/2`, greets each new edge | seed 32 × `0x4d`, pass signed with the test producer | the sentinel |
+| `sentinel` | TEMPUS 24430 | sentinel (token type `tempus_sentinel`) | made at build, in `nodes/tempus/nodes/sentinel` | none: the first sentinel |
+| `edge1`, `edge2`, `edge3` | TEMPUS 24431, 24432, 24433 | edge (token type `tempus_edge`) | made at build, in `nodes/tempus/nodes/NAME` | the sentinel |
+| `bridge` | TEMPUS 24401 (TRUST client side 24406, nothing listens) | bridge, as before | two, made at build (TRUST and TEMPUS), in `nodes/bridge` | the sentinel |
+| `messenger` | TEMPUS 24440 | edge on BEES's Swift library (`nodes/messenger`): receives `viewer_message:deliver/2`, greets each new edge | the key file `keys/messenger.pem`, pass signed with the test producer | the sentinel |
 
 `nodes/messenger` (added 2026-12-04, requirement 18.9.4, OI-25) is the test network's message node. It reads the
 network file `build.sh` writes beside it, joins gossip as an edge and listens on 127.0.0.1:24440. Every message it
 receives is answered "received" and written to `run/messenger.log` as `received FROM-HEX TYPE TOPIC-HEX BODY-HEX`.
 Every 2 s it samples the sentinel's edge store; an edge it has not greeted (not edge1..3) gets one message, topic
 `hello`, written as `greeted ID-HEX ADDR OUTCOME` (tried again after 10 s, at most 6 times, until it is answered). So a
-viewer with receiving on is greeted within seconds of joining. It is built with `swift build` against `BEES_ROOT`,
-which needs BEES `main` 2d2b81a or later (`ServedRequest.peerId`). Its own gossip shuffles run once an hour: the other
+viewer with receiving on is greeted within seconds of joining. It is built with `swift build` against the BEES clone. Its own gossip shuffles run once an hour: the other
 nodes shuffle only when a check ticks them, so the messenger finds new edges by sampling instead. `run_all.sh` starts
 the network without it (`TESTNET_MESSENGER=0`): its checks are about the Silica nodes, and a fourth edge changes what the
 sentinel's samples show.
 
-Since BEES config-passed-in (main 0ded3df; followed here since 2026-12-07) a TRUST node no longer reads `bees.config` itself: the
-application reads it (`lib/bees_trust_conf`, written by `tools/bees_config_trust.py`) and passes it to `trust_boot` and
-`trust_start`, as `trust_node.role` and `bridge.role.in` now do, following BEES's `trials/c3_tempus_bridge`. The
-decode depth of a call's arguments is the program's (a manifest line; 32 when none), so `term_depth_max` left the
-nodes' `bees.config.in`.
+A TRUST node does not read a configuration file: the application builds the record and passes it to `trust_boot` and
+`trust_start`, as `trust_node.role` and `bridge.role.in` do, following BEES's `trials/c3_tempus_bridge`. Since tempus/2
+the record's identity and the peers' keys come from the program's arguments (BEES's `trials/n6_trust_pq/roles/keys.role`),
+and what differs between the three TRUST nodes (name, port, the functions the bridge may call) is the generated
+`node.role`. The decode depth of a call's arguments is the program's (a manifest line; 32 when none).
 
 `nodes/tempus` builds the four new programs from one leaf, as BEES's `trials/t3_tempus_nodes` does: the generator
-`tools/bees_tempus_gen.py edge` makes each root unit from the node part, the link edge, the carrier edge, the shared application
-`node.role` and one role file per node (`sentinel.role`, `edge1.role` ...: identity number, token type, port, sentinels). They are
-TEMPUS nodes only, with no TRUST side. The bridge now also joins through the sentinel (`sents` in `bridge.role.in`, port 24430) and its
-whitelist lists the sentinel's certificate; the bridge's checks and `viewer:` routing are unchanged.
+`tools/bees_tempus_gen.py edge` makes each root unit from the node part, the TEMPUS link part, BEES's `tempus_args.role`, the shared application
+`node.role` and one role file per node (`sentinel.role`, `edge1.role` ...: token type and port). They are
+TEMPUS nodes only, with no TRUST side. The bridge also joins through the sentinel (an argument, port 24430) and its
+whitelist lists the sentinel's peer id; the bridge's checks and `viewer:` routing are unchanged.
 
 `network.sh start` starts the nodes in this order: authority, content, data, sentinel, edge1, edge2, edge3, bridge (a node that dials
 another comes after it), waits for each to be ready (a TRUST node prints `listening`, a TEMPUS node that joins prints `join: done`),
@@ -192,8 +210,8 @@ learned can be seen on the wire:
 
 | Group | What it proves |
 |---|---|
-| up | each of the five nodes admits a client (TLS 1.3, token, proof of possession) and its descriptor names its own peer id and token type |
-| admission | an expired token and a token another producer signed are refused by all five; an edge token on a whitelisted certificate and a bridge token on a certificate that is not listed are refused; a bridge-typed client with a whitelisted certificate is admitted by the sentinel |
+| up | each of the five nodes admits a client (a PQNoise session dialed to the node's key, and a token) and its descriptor names its own peer id and token type |
+| admission | an expired token and a token another producer signed are refused by all five; an edge token on a whitelisted key and a bridge token on a key that is not listed are refused; a bridge-typed client with a whitelisted certificate is admitted by the sentinel |
 | join | after the start the sentinel holds the three edges and the bridge; the bridge learned the three edges; every node holds the sentinel; edge2 holds edge1, edge3 holds both, edge1 (the first) holds none |
 | gossip | a tick of edge1's edge store makes it learn edges from the sentinel; a tick of each edge's bridge store makes it learn the bridge; a tick of edge3's edge store and of the bridge's edge store each makes the node shuffle with an edge, which admits it (read from that edge's log: no frame shows who dialed whom) |
 | groups | no store of any of the five nodes holds a peer of another type (15 stores) |
@@ -208,98 +226,23 @@ stopped, no process and no port left.
 - **Externally driven, with BEES's test unit.** The nodes are built like the bridge and like the nodes of BEES's TEMPUS trials: the
   test unit (`src/tempus_test`) is their clock, fixed, and no node ticks its stores on a timer, so **there is no continuous gossip**:
   the join at the start happens by itself; every later shuffle happens when a tick frame arrives (the checks send them).
-- **Tokens valid 2026 to 2046** (owner, 2026-12-01). `lib/tempus_ids.silica` is written by `nodes/tempus_ids.py`, which is BEES's
-  `tools/bees_tempus_ids.py` (imported, not changed) with real times: every token that BEES makes valid 1000..2000 or 1000..3000 is
-  valid from 2026-01-01 to 2047-01-01 (through the end of 2046), and the fixed test clock is 2026-12-01 instead of 1500. The
-  fixtures that test time keep their place relative to the clock (5 expired 100 s before it, 7 valid from 300 s after it). The
-  clients of the checks take the same times from `nodes/testnet_time.py`. So a program that reads the real clock, as the viewer's
-  `TempusNode` does, judges the nodes' tokens valid until the end of 2046 (OI-20), and the nodes judge a token valid 2026..2046 at
-  their clock. Until 2026-12-01 the tokens were BEES's own, valid 1000..2000 or 3000 at a clock of 1500 and at no real time. To make
-  a node gossip on its own, the next step is still a `driven: false` build; with these tokens it needs no new fixtures.
-  Not rebuilt or run yet with the new tokens (2026-12-01): the release compiler was not on the machine.
+- **Tokens valid 2026 to 2046** (owner, 2026-12-01). `nodes/provision.py` signs every node's token valid from 2026-01-01
+  to 2047-01-01 (through the end of 2046), and gives every node the fixed test clock 2026-12-01 as its last argument
+  (`nodes/testnet_time.py`; the clients of the checks take the same times from it). So a program that reads the real
+  clock, as the viewer's `TempusNode` does, judges the nodes' tokens valid until the end of 2046 (OI-20), and the nodes
+  judge a token valid 2026..2046 at their clock. To make a node gossip on its own, the next step is still a
+  `driven: false` build.
 - **Edges serve no calls.** In BEES's design only the bridge turns an admitted request into a TRUST call. An edge is a client role
   that also listens for shuffles; "an edge answering a call" does not exist, and `run_tempus.py` checks that it is refused.
 - **The bridge learns edges through the sentinel only** (its join) and by its own ticks; edges learn the bridge when their bridge
   store ticks.
-- **The whitelist rule** (found by trying): a certificate on a node's whitelist must come with a bridge or sentinel token, and an edge's
-  certificate must not be listed. So the whitelist of the new nodes holds only certificates 2 (sentinel), 3 (bridge) and 7 (`x4`, the
-  checks' bridge-typed client); the three edges use certificates that no whitelist holds. The bridge's list is 2, 3, 4 and 7.
-- **Noise in the logs.** Each node's log holds many `root actor exited (no supervisor)` reports and `Silica Actor Failure ... reason
-  :normal` blocks: they are the runtime's reports of actors that ended normally (BEES filters them with `tools/bees_tempus_reports.py`).
+- **The whitelist rule** (found by trying): a peer on a node's whitelist must come with a bridge or sentinel token, and an edge
+  must not be listed. So every node's whitelist holds only the peer ids of the sentinel, the bridge and `x4` (the checks'
+  bridge-typed client, the Python client's fixed seed 224); the three edges and the messenger are on no whitelist.
+- **Noise in the logs.** Each node's log holds many `root actor exited (no supervisor)` lines: the runtime's own line for
+  an actor that ended. The `Silica Actor Failure ... reason :normal` blocks that came with them are dropped by each
+  node's reporter since 2026-12-24.
 - **A sample asks for 1 to the store's shuffle length** (3 for the edge store, 2 for the others); a larger number closes the connection
   (`protocol_error`).
 - **A sentinel puts every peer that asks it for a sample into its store of that peer's type.** The checks therefore ask it as a
   bridge-typed client (`x4`), so its edge store holds exactly the three edges.
-
-## Timing trial
-
-    testnet/nodes/client/timing_trial.py        (BEES_ROOT from testnet/.bees_root; starts the network, measures, stops it)
-
-It writes `testnet/results/timing-YYYYMMDD.md` (machine, commit ids of this repository, the BEES clone and the Silica clone, every table
-and what the viewer would show for each reply). It uses BEES's Python client unchanged for the credentials and the frames, and a thin
-copy of BEES's `dial()` and `_admit()` with a clock between the steps, because BEES's client exposes no phases (BEES is not edited;
-`dial()` itself is also timed to show the copy costs the same). Measurable: TCP connect, TLS handshake, admission (three frame
-exchanges), request to reply, and the client's close. Not measurable from outside: the bridge's own time inside "request to reply"
-(it includes the bridge's onward TRUST call and the TRUST node's work), and the key exchange group (Python's `ssl` does not report it).
-Every reply was also checked as the viewer would (ETF decode, tagged tuple of one map, known tag, section 11 limits) and equals its
-reference bytes: no problem found. Numbers of the run of 2026-11-24 (Apple M1 Max, loopback, 30 requests per row, milliseconds, medians):
-
-| Request (new connection each) | frame bytes | full | p95 | of which tcp + tls + admission | request to reply |
-|---|---|---|---|---|---|
-| `home` | 1210 | 11.4 | 12.8 | 4.3 (0.2 + 2.2 + 2.0) | 6.9 |
-| `nodes_table` (medium) | 2990 | 12.1 | 32.0 | 4.4 | 7.5 |
-| `samples` page 1, 100 rows | 6017 | 11.9 | 32.2 | 4.3 | 7.5 |
-| image part 16384 B | 16437 | 13.4 | 14.9 | 4.5 | 9.0 |
-| image part 65536 B | 65589 | 18.2 | 29.4 | 4.4 | 13.8 |
-| image part 131000 B | 131053 | 25.7 | 45.5 | 4.5 | 21.1 |
-| the 234 KB image, 2 parts in sequence | 234174 | 48.9 | 69.4 | 9.2 | 39.0 |
-| `viewer:tempus_mark` | | 11.6 | 12.5 | | 7.0 |
-
-Screens (sequential / parallel with 4 at once, median): home frame + status 25.8 / 25.7; nodes frame + 2 regions + one node 64.2 / 54.9;
-gallery frame + 4 image parts 87.0 / 80.1. The p95 values of 22 to 33 ms in some rows are single stalls of about 20 ms (a delayed
-acknowledgement or a scheduling stall; not explained).
-
-**What was learned.**
-
-1. **Fixed cost per request is about 11 ms and the bytes add about 0.1 ms per KB.** A reply of 166 bytes and one of 6017 bytes cost the
-   same; a 131 KB part costs 14 ms more than a small one (about 9 MB/s through the bridge, much slower than loopback could carry). The
-   size of the reply, up to a few KB, is not what the viewer waits for.
-2. **Concurrency does not buy throughput here.** One connection at a time gives 72 requests a second, 2 at once 73, 3 at once 84, 4 at
-   once 80, with the bridge as it is configured. Parallel screens gain 0 to 15 percent.
-3. **The bridge refuses at 3 or more connections at once.** With 2 at once nothing is refused (48 of 48). With 3 at once 7 of 48 got
-   no reply (closed after admission), with 4 5 of 48, with 6 and 8 most connections were closed at the start of admission (35 and
-   40 of 48). So the viewer's "4 parts at once per tab" (section 11) would hit the limits of this bridge (`pin 2`, `tin 4`, `max 4` in
-   `nodes/bridge/bridge.role.in`; which one acts where is not shown by the refusals, which look the same). Requests one after another,
-   back to back, were never refused (the 0.12 s pause in `run_all.py` is not needed for that).
-
-**OI-5, connection reuse.** The bridge answers one `call` per connection, so every request pays tcp + TLS + admission. On loopback
-that is 4.3 ms of 11.4 ms (38 percent, 18 percent for a large image part): the cost is CPU (key exchange with X25519MLKEM768, two
-signatures, the token and the proof of possession), and it is small. What loopback hides is round trips. Before the first request byte
-the client needs 1 round trip for TCP, 1 for the TLS 1.3 handshake, and the admission is three exchanges the client waits for one after
-the other (advert, challenge, response), so 5 round trips, plus 1 for the call: 6 round trips per request, against 1 on a connection
-that is already admitted. Counting round trips (the CPU part, 4 to 5 ms, is added to each): at 20 ms RTT, 120 ms per request against 20; at
-50 ms, 300 ms against 50; at 100 ms, 600 ms against 100. A screen of a frame and 3 regions fetched one after the other is then 2.4 s
-at 100 ms RTT without reuse and 0.4 s with it (before any CPU). The larger ClientHello of the post-quantum group (about 1.2 KB of key
-share each way) adds bytes, not round trips, on ordinary paths. **Recommendation (the owner rules): yes, allow reuse** of an admitted
-connection for several calls in series, with the bridge free to close it after an idle time and a number of calls, and the viewer
-keeping one connection per network (a second only when the bridge allows it). On a short path (under about 5 ms RTT) the gain is small
-and one call per connection would be tolerable; for the networks a person reaches over the internet it is the largest single
-saving available. It needs a change on the BEES side (a bridge that reads a next call from an admitted connection) and the viewer's
-retry of a call after a connection the bridge closed. Pipelining several calls on one connection was not measured and is not assumed.
-If reuse is refused, the viewer should ask for fewer, larger replies (one frame carrying what several regions would), because
-each extra request costs 6 round trips.
-
-**OI-9, size of one part.** With a fixed cost of about 11 ms per request and 0.1 ms per KB, a 234 KB image takes 49 ms in 2 parts of up
-to 131000 bytes, and would take about 15 parts at 16 KB, each 13.4 ms, about 200 ms in series (loopback; the multiple of round trips
-described above is added per part when each part has its own connection, and per part when connections are reused and the parts are
-fetched in series). Larger is better until memory, progress display and the refusal at 3 or more connections matter: **recommendation
-(the owner rules): keep the part size at the largest that fits a frame, 131000 bytes, as the configurable default**, and let the viewer
-fetch the next part as soon as one arrives, one or two at a time, not four, until the bridge's in-flight limit is known. The viewer
-should not hold a smaller part size for the sake of speed; a smaller one only gives earlier first pixels, which the 5 MB cap and the
-described timing do not need.
-
-**Caveats.** One machine, loopback (RTT about 0.05 ms), client and nodes share cores (load average 3 at the start); the client is
-Python with OpenSSL 3.6.2, the nodes are Silica programs with OpenSSL 4.x, a Swift client will differ. The nodes run with BEES's test
-unit and the limits in `bridge.role.in` (`rate 100000` an hour, not a real setting), so section 3's refusals describe this bridge, not
-a production one. Debug and release builds of the nodes were not compared (the build is the release compiler's). X25519MLKEM768 is
-expected, not observed. The bridge's own latency cannot be split from the onward TRUST call.

@@ -1,23 +1,33 @@
 #!/usr/bin/env python3
-"""Tests of the networks actor through the C layer (network-file/v1.md, host-interface 7.4), with no window. The host's
-answers are scripted: the core numbers its refs 1, 2, 3 ... in the order it asks.
+"""Tests of the networks actor through the C layer (network-file/v2.md, host-interface 7.4), with no window. The host's
+answers are scripted: the core numbers its refs 1, 2, 3 ... in the order it asks. The core does no cryptography (the
+host checks a token's signature), so the keys and the signature here are bytes of the right lengths and nothing more.
 
-    viewer/test/test_networks.py        (after viewer/build.sh core; needs testnet/.deps/project-bees for the test network file)"""
+    viewer/test/test_networks.py        (after viewer/build.sh core)"""
 import os, sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import test_core as t  # noqa: E402
 from test_core import A, enc, dec, ev, run, check  # noqa: E402
 
-TESTNET = os.path.join(HERE, "..", "..", "testnet")
-os.environ.setdefault("BEES_ROOT", os.path.join(TESTNET, ".deps", "project-bees"))
-sys.path.insert(0, os.path.join(TESTNET, "nodes"))
-import network_file as nf  # noqa: E402
-
 NOW = 1796083200
-PUB = bytes(range(32))
-NET = nf.network_file()
-PKEY = nf.fx.PRODUCER_PUB
+# tempus/2 sizes: an ML-KEM-1024 public key, an ML-DSA-87 public key and an ML-DSA-87 signature
+KEY_BYTES, PRODUCER_BYTES, SIG_BYTES = 1568, 2592, 4627
+
+
+def key(n, size=KEY_BYTES):
+    """`size` bytes that differ for every n: a stand-in for a public key"""
+    return bytes((n + i) % 251 for i in range(size))
+
+
+PUB = key(1)
+PKEY = key(2, PRODUCER_BYTES)
+BRIDGE_KEY, SENTINEL_KEY = key(3), key(4)
+# the test network's network file, as testnet/nodes/network_file.py writes it, with stand-in keys
+NET = enc({A("format"): 2, A("kind"): A("tempus_network"), A("id"): b"bees-test", A("label"): b"TEMPUS test network",
+           A("producer"): {A("kid"): b"k1", A("key"): PKEY},
+           A("bridges"): [{A("host"): b"127.0.0.1", A("port"): 24401, A("key"): BRIDGE_KEY}],
+           A("sentinels"): [{A("host"): b"127.0.0.1", A("port"): 24430, A("key"): SENTINEL_KEY}]})
 
 
 def netfile(**changes):
@@ -35,11 +45,11 @@ def payload(kid=b"k1", sub=PUB, typ="tempus_edge", nbf=1767225600, exp=242991360
 
 
 def token(**kw):
-    return b"\x01" * 64 + payload(**kw)
+    return b"\x01" * SIG_BYTES + payload(**kw)
 
 
 def passfile(tok):
-    return enc({A("format"): 1, A("kind"): A("tempus_pass"), A("token"): tok})
+    return enc({A("format"): 2, A("kind"): A("tempus_pass"), A("token"): tok})
 
 
 def fields(kid=b"k1", sub=PUB, typ="tempus_edge", nbf=1767225600, exp=2429913600):
@@ -89,6 +99,7 @@ def main():
         n = nets[0]
         check("with its producer, bridge and sentinel", n["producer"] == {"key": PKEY, "kid": b"k1"}
               and n["bridges"][0]["port"] == 24401 and n["sentinels"][0]["host"] == b"127.0.0.1" and n["token"] == b"")
+        check("and the public keys the host dials them by", n["bridges"][0]["key"] == BRIDGE_KEY and n["sentinels"][0]["key"] == SENTINEL_KEY)
     stores = by(cmds, "store")
     check("the network list is kept", len(stores) == 1 and stores[0]["key"] == b"networks", stores)
     lst = last_list(cmds)
@@ -118,20 +129,26 @@ def main():
 
     # ---- refused files
     bad = [
-        ("a key file", enc({A("format"): 1, A("kind"): A("tempus_key"), A("network"): b"x", A("key"): PUB}), "key file"),
-        ("a newer format", netfile(format=2), "newer viewer"),
+        ("a key file", enc({A("format"): 2, A("kind"): A("tempus_key"), A("network"): b"x", A("key"): PUB}), "key file"),
+        ("a newer format", netfile(format=3), "newer viewer"),
+        ("a tempus/1 file (format 1)", netfile(format=1), "tempus/1"),
         ("no bridges", netfile(bridges=[]), "bridges"),
-        ("a bad port", netfile(bridges=[{A("host"): b"127.0.0.1", A("port"): 0, A("cert"): b"c"}]), "bridge 1: port"),
-        ("a bad host", netfile(bridges=[{A("host"): b"bad host", A("cert"): b"c"}]), "bridge 1: host"),
-        ("a sentinel by name", netfile(sentinels=[{A("host"): b"example.org", A("cert"): b"c"}]), "IPv4"),
-        ("two equal bridges", netfile(bridges=[{A("host"): b"a.org", A("cert"): b"c"}, {A("host"): b"A.ORG", A("port"): 481, A("cert"): b"d"}]), "same host"),
-        ("a short producer key", netfile(producer={A("kid"): b"k1", A("key"): b"short"}), "32 bytes"),
+        ("a bad port", netfile(bridges=[{A("host"): b"127.0.0.1", A("port"): 0, A("key"): BRIDGE_KEY}]), "bridge 1: port"),
+        ("a bad host", netfile(bridges=[{A("host"): b"bad host", A("key"): BRIDGE_KEY}]), "bridge 1: host"),
+        ("a sentinel by name", netfile(sentinels=[{A("host"): b"example.org", A("key"): SENTINEL_KEY}]), "IPv4"),
+        ("two equal bridges", netfile(bridges=[{A("host"): b"a.org", A("key"): BRIDGE_KEY}, {A("host"): b"A.ORG", A("port"): 481, A("key"): key(5)}]), "same host"),
+        ("a short producer key", netfile(producer={A("kid"): b"k1", A("key"): b"short"}), "2592 bytes"),
+        ("a tempus/1 producer key (32 bytes)", netfile(producer={A("kid"): b"k1", A("key"): bytes(32)}), "2592 bytes"),
+        ("a bridge with a certificate in place of a key", netfile(bridges=[{A("host"): b"a.org", A("cert"): BRIDGE_KEY}]), "bridge 1: key"),
+        ("a bridge key of another length", netfile(bridges=[{A("host"): b"a.org", A("key"): BRIDGE_KEY[:-1]}]), "1568 bytes"),
         ("a bad id", netfile(id=b"Bad Id"), "id is"),
-        ("a float", enc({A("format"): 1, A("kind"): A("tempus_network")})[:-0] + b"", None),
+        ("a float", enc({A("format"): 2, A("kind"): A("tempus_network")})[:-0] + b"", None),
         ("not ETF", b"hello", "not a TEMPUS"),
-        ("a tuple inside", enc({A("format"): 1, A("kind"): A("tempus_network"), A("x"): (1, 2)}), "other than maps"),
-        ("a pass for an unknown key", passfile(token(sub=bytes(32))), "does not hold"),
-        ("a short token", passfile(b"x" * 10), "65 to 1024"),
+        ("a tuple inside", enc({A("format"): 2, A("kind"): A("tempus_network"), A("x"): (1, 2)}), "other than maps"),
+        ("a pass for an unknown key", passfile(token(sub=key(9))), "does not hold"),
+        ("a short token", passfile(b"x" * 10), "4628 to 6675"),
+        ("a tempus/1 token (64 signature bytes)", passfile(b"\x01" * 64 + payload()), "4628 to 6675"),
+        ("a token for a key of another length", passfile(token(sub=bytes(32))), "names no key"),
     ]
     script = list(START)
     expect = []
@@ -165,12 +182,12 @@ def main():
     cmds, code, err = run(START + ADD + [file_ev(other)] + END)
     check("a second network is refused, naming the one held (4.10)", any("one network at a time" in n and "TEMPUS test network" in n for n in notices(cmds))
           and not by(cmds, "ask")[1:], notices(cmds)[-1:])
-    other2 = netfile(id=b"other-net", bridges=[{A("host"): b"other.example", A("cert"): b"c"}])
+    other2 = netfile(id=b"other-net", bridges=[{A("host"): b"other.example", A("key"): key(6)}])
     cmds, code, err = run(START + [file_ev(NET), ("wait", 100), file_ev(other2), ("wait", 100), ev("confirm", ref=1, yes=True), ("wait", 100),
                                    ev("key_made", ref=1, network=b"bees-test", pub=PUB), ("wait", 100), ev("confirm", ref=2, yes=True)] + END)
     check("of two files asked about at once, the second confirmed is refused and makes no key",
           [m["network"] for m in by(cmds, "make_key")] == [b"bees-test"] and any("one network at a time" in n for n in notices(cmds)), (by(cmds, "make_key"), notices(cmds)[-1:]))
-    rotated = netfile(producer={A("kid"): b"k2", A("key"): bytes(32)})
+    rotated = netfile(producer={A("kid"): b"k2", A("key"): key(7, PRODUCER_BYTES)})
     cmds, code, err = run(START + ADD + PASS + [file_ev(rotated), ("wait", 100), ev("confirm", ref=3, yes=True)] + END)
     asks = by(cmds, "ask")
     check("an update says the producer key changed", asks and "producer key has changed" in asks[-1]["text"].decode(), asks[-1:])
@@ -188,7 +205,7 @@ def main():
     check("export writes the key file", len(wf) == 1 and wf[0]["suggested"] == b"bees-test.tempuskey", wf)
     if wf:
         check("the key file is the format of network-file 5.4",
-              dec(wf[0]["data"]) == {"format": 1, "key": PUB, "kind": "tempus_key", "network": b"bees-test"}, dec(wf[0]["data"]))
+              dec(wf[0]["data"]) == {"format": 2, "key": PUB, "kind": "tempus_key", "network": b"bees-test"}, dec(wf[0]["data"]))
     check("remove forgets the network in the host", by(cmds, "forget_network") == [{"network": b"bees-test"}])
     check("and empties the list", lists and lists[-1]["list"] == [])
     check("all stopped in order", code == "0", code)

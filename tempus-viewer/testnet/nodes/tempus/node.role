@@ -1,19 +1,20 @@
 // The application of every testnet TEMPUS-only node (from BEES's trials/t3_tempus_nodes/node.role): a thin program that
-// passes the TEST-ONLY values of lib/tempus_ids.silica to tempus_node_start (src/tempus/bees_tempus_node.part) and prints what
-// the node tells its application. Its entry's role file gives me() (the identity's number), typ() (1 edge, 3 sentinel),
-// port() and sents(). TEST network only.
-// Externally driven, like the testnet's bridge: the test unit (lib/bees_tempus_test.silica) is the clock (fixed at
-// tempus_ids@now(), 2026-12-01, inside every test token's validity of 2026..2046: testnet/nodes/testnet_time.py) and the stores are ticked by a peer's tick frame. The node
-// listens, joins through its sentinel at start and answers shuffles and samples by itself. Stores: capacity 4, shuffle
-// length 3 (edge) and 2 (bridge, sentinel) as in the bridge. inflight_max 4. The whitelist holds the certificates of the
-// sentinel, the bridge and x4 (the checks' bridge-typed client): a certificate on the whitelist must come with a bridge or sentinel token, so an edge's certificate is not listed (an edge is a peer that is on no list).
+// passes the values it is told when it starts (BEES's src/tempus_test/tempus_args.role, pasted before this file) to
+// tempus_node_start (src/tempus/bees_tempus_node.part) and prints what the node tells its application. Its entry's role
+// file gives typ() (1 edge, 3 sentinel) and port(). TEST network only.
+//   new                a provisioning run: tempus_new_identity makes the node's identity in PQC_encrypt's key store in the
+//                      directory it runs in (testnet/nodes/tempus/nodes/NAME) and prints its handle, public key and peer id
+//   HANDLE PUB ID TOKEN PRODUCER_PUB WHITELIST SENTINELS SENTINEL_KEYS NOW     a node run (testnet/nodes/provision.py
+//                      writes these): its identity, its token, the producer's ML-DSA-87 public key, the tempus whitelist
+//                      (peer ids as hex, one after another, or "-"), the sentinels' addresses and public keys (or "-"),
+//                      and the node's clock reading
+// Externally driven, like the testnet's bridge: the test unit (lib/bees_tempus_test.silica) is the clock (fixed at NOW,
+// 2026-12-01, inside every test token's validity of 2026 to 2046: testnet/nodes/testnet_time.py) and the stores are ticked
+// by a peer's tick frame. The node listens, joins through its sentinel at start and answers shuffles and samples by
+// itself. Stores: capacity 4, shuffle length 3 (edge) and 2 (bridge, sentinel) as in the bridge. inflight_max 4. The
+// whitelist holds the peer ids of the sentinel, the bridge and x4 (the checks' bridge-typed client): a peer on the
+// whitelist must come with a bridge or sentinel token, so an edge is not listed (an edge is a peer that is on no list).
 fn region_dump_limit() -> int64 { 0 }
-fn say(s: string) -> atom {
-    sequence proc[device_io]
-        _: atom <- println(s)
-    produces pure :ok end
-}
-fn hx(s: string) -> string { tempus_ids@unhex(s) }
 fn app_line(op: int64, s1: string) -> atom {
     case op of {
         80 -> say(concat("application: told that the node's own token is not valid any more: ", s1));
@@ -24,7 +25,7 @@ fn app_line(op: int64, s1: string) -> atom {
 fn app(msg: $NM$, st: int64) -> (:no_reply, int64) {
     sequence
         _: atom <- case msg of {
-            (:accepted, _l: dangerous_actor_ref, _i: string) -> :ok;
+            (:accepted, _l: actor_ref, _i: string) -> :ok;
             (:link_up, _info: string) -> :ok;
             (:rx, _s: string) -> :ok;
             (:tx_credit, _n: int64) -> :ok;
@@ -34,17 +35,37 @@ fn app(msg: $NM$, st: int64) -> (:no_reply, int64) {
         }
     produces pure (:no_reply, st + 1) end
 }
-fn wl() -> string { concat(concat(tempus_ids@fp_hex(2), tempus_ids@fp_hex(3)), tempus_ids@fp_hex(7)) }
+// the program's failure reporter: every report that is not an ordinary end goes to standard error. Not bees_reporter (which
+// the generated root unit names in a `use`, so it is linked), which writes every report: each connection ends several actors with reason :normal, and a network left running would fill
+// its logs with them (BEES's trials drop those reports in their runner, tools/bees_tempus_reports.py)
+fn normal_end(report: string) -> boolean { contains(report, "reason:          :normal") }
+fn reporter(report: string, st: int64) -> (:no_reply, int64) {
+    sequence proc[device_io]
+        _: atom <- case normal_end(report) of { true -> :ok; false -> println_stderr(report) }
+    produces pure (:no_reply, st) end
+}
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        r: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        ok: atom <- register_failure_reporter(r)
+    produces pure ok end
+}
+fn node_main(args: List[string, mem(normal)]) -> atom {
+    sequence proc[concurrency]
+        a: actor_ref <- spawn(0, app, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        idn: $NI$ <- { id: hx(arg(args, 2)), pub: hx(arg(args, 1)), hid: arg_num(arg(args, 0), 0, 0), addr: concat("127.0.0.1:", port()), token: hx(arg(args, 3)), typ: typ() };
+        net: $NN$ <- { listen: concat("listen:", port()), skeys: hx(opt(arg(args, 7))), sents: opt(arg(args, 6)), wl: opt(arg(args, 5)), kid: "k1", ppub: hx(arg(args, 4)), ms: 3000, mst: "3000", max: 4, skew: 10, j0: 200, j1: 800, back: 1, blim: 0, fail: 2, every: 1000, depth: 6 };
+        sz: $NZ$ <- { k1: 4, c1: 3, t1: 1000, k2: 4, c2: 2, t2: 1000, k3: 4, c3: 2, t3: 1000 };
+        x: actor_ref <- bees_tempus_test@start(arg_num(arg(args, 8), 0, 0));
+        drv: $NT$ <- { driven: true, ext: x, draws: "0,1,2,3" };
+        n: actor_ref <- tempus_node_start(a, idn, net, sz, drv)
+    produces pure :ok end
+}
 fn main() -> int64 {
     sequence proc[concurrency, device_io]
-        _: atom <- bees_reporter@start();
-        a: actor_ref <- spawn(0, app, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
-        idn: $NI$ <- { id: hx(tempus_ids@id_hex(me())), pub: hx(tempus_ids@pub_hex(me())), seed: hx(tempus_ids@seed_hex(me())), addr: concat("127.0.0.1:", port()), token: hx(tempus_ids@tok_hex(me(), typ())), typ: typ() };
-        net: $NN$ <- { listen: concat("listen:", port()), spec: tempus_spec(tempus_ids@certfile(me()), tempus_ids@keyfile(me())), sents: sents(), wl: wl(), kid: tempus_ids@kid(), ppub: hx(tempus_ids@producer_pub_hex()), ms: 3000, mst: "3000", max: 4, skew: tempus_ids@skew(), j0: 200, j1: 800, back: 1, blim: 0, fail: 2, every: 1000, depth: 6 };
-        sz: $NZ$ <- { k1: 4, c1: 3, t1: 1000, k2: 4, c2: 2, t2: 1000, k3: 4, c3: 2, t3: 1000 };
-        x: actor_ref <- bees_tempus_test@start(tempus_ids@now());
-        drv: $NT$ <- { driven: true, ext: x, draws: "0,1,2,3" };
-        n: actor_ref <- tempus_node_start(a, idn, net, sz, drv);
+        args: List[string, mem(normal)] <- program_args();
+        _: atom <- start_reporter();
+        _: atom <- case is_new(args) of { true -> tempus_new_identity(); false -> node_main(args) };
         _: int64 <- wait_for_exit()
     produces pure 0 end
 }

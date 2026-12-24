@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Checks that each TEMPUS node of the test network is up and doing its role. The network must be running (testnet/network.sh start).
 
-    BEES_ROOT=... python3 run_tempus.py
+    [BEES_ROOT=...] python3 run_tempus.py
 
 Nodes: the sentinel (127.0.0.1:24430), edges 1 to 3 (24431 to 24433) and the bridge (24401). Everything is read the way a TEMPUS
-client reads it, over TLS 1.3 with a token and proof of possession, with BEES's own Python example client (unchanged, from
+client reads it, over a PQNoise session (tempus/2) dialed to the node's public key, with a token, with BEES's own Python example client (unchanged, from
 BEES_ROOT): a `sample` request returns entries of one of the node's three stores (edge, bridge, sentinel), so what each node has
 learned of the others can be seen from outside. The test unit that BEES's trials use (the nodes here are externally driven, as the
 bridge is) accepts a `tick` frame, which makes the node run one step of a store: that is how the checks make an edge or the bridge
@@ -12,8 +12,8 @@ shuffle with a partner. A node's own log (testnet/run/NAME.log) is read for one 
 (the line `admitted peer=...`), because no frame shows who dialed whom.
 The checks:
   up         every node admits a client and answers with its own descriptor: its peer id and token type are the node's
-  admission  a token that is expired, a token another producer signed, a bridge token on an edge's certificate and an edge
-             token on a whitelisted certificate are each refused by every node that applies the rule (closed, no reply)
+  admission  a token that is expired, a token another producer signed, a bridge token on a key that is not listed and an edge
+             token on a whitelisted key are each refused by every node that applies the rule (closed, no reply)
   join       after the start: the sentinel holds the three edges and the bridge; the bridge holds the three edges; every edge
              holds the sentinel, and every edge but the first holds the edge(s) that joined before it
   gossip     a tick of an edge's edge store has the edge learn the others (edge 1 learned nothing at its own join, it was
@@ -29,31 +29,26 @@ import os, re, sys, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 TESTNET = os.path.abspath(os.path.join(HERE, "..", ".."))
 RUN = os.path.join(TESTNET, "run")
-CERTS = None
 sys.path.insert(0, HERE)
 import call_home  # noqa: E402
 sys.path.insert(0, os.path.join(TESTNET, "data"))
 import etf  # noqa: E402
 
 c = call_home.client_lib()
-CERTS = os.path.join(os.environ["BEES_ROOT"], "trials", "t5_tempus_tls", "certs")
 A = c.Atom
 CLOCK, SKEW = call_home.tt.CLOCK, call_home.tt.SKEW
 FROM, UNTIL = call_home.tt.VALID_FROM, call_home.tt.VALID_UNTIL
 STORES = ("tempus_edge", "tempus_bridge", "tempus_sentinel")
 SHUFFLE = {"tempus_edge": 3, "tempus_bridge": 2, "tempus_sentinel": 2}   # a sample asks for 1 to the store's shuffle length
-# name -> (port, seed of its TEST-ONLY identity, type in its token)
-NODES = {"sentinel": (24430, 128, "tempus_sentinel"), "edge1": (24431, 32, "tempus_edge"), "edge2": (24432, 192, "tempus_edge"),
-         "edge3": (24433, 208, "tempus_edge"), "bridge": (24401, 160, "tempus_bridge")}
+# name -> (port, type in its token); a node's identity is made when the network is built (keys/keys.json: its key and id)
+NODES = {"sentinel": (24430, "tempus_sentinel"), "edge1": (24431, "tempus_edge"), "edge2": (24432, "tempus_edge"),
+         "edge3": (24433, "tempus_edge"), "bridge": (24401, "tempus_bridge")}
+KEYS = call_home.keys()
 EDGES = ("edge1", "edge2", "edge3")
 rows = []
 FRESH = True
 DONE = os.path.join(RUN, "tempus_checks.done")    # written when the checks have run; network.sh start removes it
-VERIFIER = c.Verifier(c._raw_public(c.fixture_key(0)), "k1", lambda: CLOCK, SKEW)
-
-
-def cert(name):
-    return open(os.path.join(CERTS, name + ".pem"), "rb").read()
+VERIFIER = call_home.verifier()
 
 
 def token(seed, typ, exp=UNTIL, signer=None):
@@ -61,10 +56,11 @@ def token(seed, typ, exp=UNTIL, signer=None):
     return c.make_token(signer if signer is not None else c.fixture_key(0), "k1", pub, typ, FROM, exp)
 
 
-# the client of the checks: an edge made from seed 112, no certificate of the whitelist; and the bridge-typed one (cert x4, seed 224)
+# the clients of the checks: an edge made from seed 112, whose key is on no whitelist; and the bridge-typed one (x4, seed
+# 224), whose peer id every node's tempus whitelist holds (nodes/provision.py)
 ME = c.fixture_identity(112, "tempus_edge", FROM, UNTIL, addr="127.0.0.1:24439")
-ME_BRIDGE = c.Identity(bytes(range(224, 256)), token(224, "tempus_bridge"), "127.0.0.1:24439", cert_pem=cert("x4"))
-IDS = {n: c.fixture_identity(s, "tempus_edge", FROM, UNTIL).peer_id for n, (_p, s, _t) in NODES.items()}
+ME_BRIDGE = c.fixture_identity(224, "tempus_bridge", FROM, UNTIL, addr="127.0.0.1:24439")
+IDS = {n: bytes.fromhex(KEYS[n]["id"]) for n in NODES}
 SHORT = {n: i[:4].hex() for n, i in IDS.items()}
 NAME_OF = {v: k for k, v in SHORT.items()}
 
@@ -78,7 +74,7 @@ def addr(n):
 
 
 def ask(n, who, body, timeout=8.0):
-    out = c.dial(addr(n), who, VERIFIER, body, timeout=timeout)
+    out = c.dial(addr(n), bytes.fromhex(KEYS[n]["key"]), who, VERIFIER, body, timeout=timeout)
     time.sleep(0.15)
     return out
 
@@ -121,7 +117,7 @@ def main():
     if not FRESH:
         print("note: these checks already ran against this network; the join checks that need a fresh start are weaker")
     # ---- up: every node admits a client and says who it is
-    for n, (port, seed, typ) in NODES.items():
+    for n, (port, typ) in NODES.items():
         out = ask(n, client_for(n), c.sample("tempus_sentinel", 1))
         peer = out.advert[A("id")][:4].hex() if out.advert else None
         record("up", "%s (port %d) answers a sample request" % (n, port), out.what == "reply" and out.kind == "sample_reply", out.line()[:100])
@@ -134,16 +130,16 @@ def main():
         for what, who in bad.items():
             out = ask(n, who, c.sample("tempus_sentinel", 1))
             record("admission", "%s refuses %s" % (n, what), out.what == "closed", out.line()[:100])
-    # a certificate on the whitelist (x4) with an edge token, and a bridge token on a certificate that is not listed
-    wl_edge = c.Identity(bytes(range(224, 256)), token(224, "tempus_edge"), "127.0.0.1:24439", cert_pem=cert("x4"))
+    # a key on the whitelist (x4) with an edge token, and a bridge token on a key that is not listed
+    wl_edge = c.fixture_identity(224, "tempus_edge", FROM, UNTIL, addr="127.0.0.1:24439")
     not_wl_bridge = c.fixture_identity(112, "tempus_bridge", FROM, UNTIL, addr="127.0.0.1:24439")
     for n in ("sentinel", "edge1", "bridge"):
         out = ask(n, wl_edge, c.sample("tempus_sentinel", 1))
-        record("admission", "%s refuses an edge token on a whitelisted certificate" % n, out.what == "closed", out.line()[:100])
+        record("admission", "%s refuses an edge token on a whitelisted key" % n, out.what == "closed", out.line()[:100])
         out = ask(n, not_wl_bridge, c.sample("tempus_sentinel", 1))
-        record("admission", "%s refuses a bridge token on a certificate that is not listed" % n, out.what == "closed", out.line()[:100])
+        record("admission", "%s refuses a bridge token on a key that is not listed" % n, out.what == "closed", out.line()[:100])
     out = ask("sentinel", ME_BRIDGE, c.sample("tempus_sentinel", 1))
-    record("admission", "sentinel admits a bridge-typed client with a whitelisted certificate", out.what == "reply" and out.kind == "sample_reply", out.line()[:100])
+    record("admission", "sentinel admits a bridge-typed client with a whitelisted key", out.what == "reply" and out.kind == "sample_reply", out.line()[:100])
 
     # ---- join: what each node learned at the start (the sentinel is asked as a bridge, see client_for)
     s_edges = sample("sentinel", "tempus_edge")

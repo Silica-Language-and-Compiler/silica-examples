@@ -6,17 +6,16 @@
 #   viewer/build.sh core       the core and the C layer only: build/libviewer_core.a
 #   viewer/build.sh app        the host and bundle, keeping the core of the last build (when there is one)
 #
-#   SILICA_RELEASE, SILICA_COMPILER, SILICA_ROOT   see tools/silica_release.sh (default: the latest release, downloaded
-#                     into viewer/.deps/)
-#   BEES_ROOT         the project-bees checkout whose example_tempus_clients/swift the host uses (requirement 2.7).
-#                     Default: project-bees beside the silica-examples repository (../../project-bees from tempus-viewer).
+#   BEES_RELEASE, BEES_ROOT, SILICA_COMPILER, TOOLCHAIN_OFFLINE   see tools/toolchain.sh. Default: the latest release
+#                     of Silica (through the silica command line), and the latest release of project-bees, cloned into
+#                     tempus-viewer/.deps/, whose example_tempus_clients/swift the host uses (requirement 2.7).
 #   SDKROOT           the macOS SDK (default with the Command Line Tools: their newest macOS 26 SDK; see below)
-#   OPENSSL_PREFIX    OpenSSL 4.1 or later (default: /opt/homebrew/opt/openssl, as BEES finds it)
+#   OPENSSL_PREFIX    OpenSSL 4.1 or later (default: /opt/homebrew/opt/openssl, as BEES finds it): its libcrypto does all
+#                     of the Swift library's cryptography (ML-KEM-1024, ML-DSA-87, AES-256-GCM, SHA-512). No TLS is used.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 what=${1:-all}
-SILICA_DEPS="$here/.deps"
-. "$here/../tools/silica_release.sh"
+. "$here/../tools/toolchain.sh"
 
 # ---- the core (skipped by `build.sh app` when it is already built)
 core="$here/build/core"
@@ -24,7 +23,7 @@ if [ "$what" = "app" ] && [ -f "$here/build/libviewer_core.a" ]; then echo "core
 rm -rf "$core"
 mkdir -p "$core/dangerous_exposure_source/lib" "$core/dangerous_exposure_source/host"
 python3 "$here/core/gen.py" "$core"
-for u in Supervisor wire_etf; do cp "$SILICA_ROOT/compiler/stdlib/$u.silica" "$core/"; done
+for u in Supervisor wire_etf; do cp "$SILICA_STDLIB/$u.silica" "$core/"; done
 cp "$here/core/host/viewer_host_wrapper.meta" "$core/dangerous_exposure_source/host/"
 clang -O2 -Wall -Wextra -mmacosx-version-min=26.0 -I"$here/host/include" -c "$here/host/viewer_host.c" -o "$core/viewer_host.o"
 ar rcs "$core/dangerous_exposure_source/lib/libviewer_host.a" "$core/viewer_host.o"
@@ -51,11 +50,10 @@ fi
 [ "$what" = core ] && exit 0
 
 # ---- the host and the bundle
-: "${BEES_ROOT:=$(cd "$here/../../.." && pwd)/project-bees}"
 : "${OPENSSL_PREFIX:=/opt/homebrew/opt/openssl}"
 [ -d "$BEES_ROOT/example_tempus_clients/swift" ] || { echo "no BEES Swift library under $BEES_ROOT (set BEES_ROOT)"; exit 2; }
-[ -f "$OPENSSL_PREFIX/include/openssl/ssl.h" ] || { echo "no OpenSSL at $OPENSSL_PREFIX (set OPENSSL_PREFIX)"; exit 2; }
-# OpenSSL 4.1 or later, as BEES requires (CBOM: lib/openssl)
+[ -f "$OPENSSL_PREFIX/include/openssl/evp.h" ] || { echo "no OpenSSL at $OPENSSL_PREFIX (set OPENSSL_PREFIX)"; exit 2; }
+# OpenSSL 4.1 or later (CBOM: lib/openssl): the Swift library needs its ML-KEM-1024 and ML-DSA-87
 ossl_v=$(awk '/define OPENSSL_VERSION_MAJOR/ {M=$4} /define OPENSSL_VERSION_MINOR/ {m=$4} END {print M+0, m+0}' "$OPENSSL_PREFIX/include/openssl/opensslv.h")
 set -- $ossl_v
 [ "$1" -gt 4 ] || { [ "$1" -eq 4 ] && [ "$2" -ge 1 ]; } || { echo "OpenSSL at $OPENSSL_PREFIX is $1.$2; 4.1 or later is needed"; exit 2; }

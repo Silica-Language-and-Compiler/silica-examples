@@ -16,6 +16,8 @@
 #   messenger  TEMPUS  24440   an edge on BEES's Swift library: receives viewer_message:deliver/2 and greets each new edge
 # Each node's own output goes to testnet/run/NAME.log, its process number to run/NAME.pid, and run/NAME.in is the named pipe
 # that is its standard input. Needs the builds of build.sh and nothing else (no BEES_ROOT: every program is already linked).
+# A node is told its values when it starts: its arguments are the lines of testnet/keys/args/NAME, which build.sh writes
+# (nodes/provision.py) when it makes the node's identity. A node runs in the directory that holds its key store.
 # With TESTNET_MESSENGER=0 the messenger is left out (start, status and stop).
 # Exit status: start 0 when every node became ready (else everything started is stopped again and the status is 1);
 # status 0 when every node runs and listens; stop 0 when no node process is left.
@@ -23,16 +25,16 @@ set -u
 here=$(cd "$(dirname "$0")" && pwd)
 run="$here/run"
 
-# name:directory:program:port:line the node prints when it is ready
-NODES="authority:authority:dangerous_authority:24420:listening on 127\\.0\\.0\\.1:24420
-content:content:dangerous_content:24400:listening on 127\\.0\\.0\\.1:24400
-data:data:dangerous_data:24410:listening on 127\\.0\\.0\\.1:24410
-sentinel:tempus:dangerous_sentinel:24430:listening on 127\\.0\\.0\\.1:24430
-edge1:tempus:dangerous_edge1:24431:^join: done\$
-edge2:tempus:dangerous_edge2:24432:^join: done\$
-edge3:tempus:dangerous_edge3:24433:^join: done\$
-bridge:bridge:dangerous_bridge:24401:^join: done\$
-messenger:messenger:messenger:24440:^messenger: joined gossip"
+# name:directory it runs in (under nodes/):program (from there):port:line the node prints when it is ready
+NODES="authority:authority:./dangerous_authority:24420:listening on 127\\.0\\.0\\.1:24420
+content:content:./dangerous_content:24400:listening on 127\\.0\\.0\\.1:24400
+data:data:./dangerous_data:24410:listening on 127\\.0\\.0\\.1:24410
+sentinel:tempus/nodes/sentinel:../../dangerous_sentinel:24430:listening on 127\\.0\\.0\\.1:24430
+edge1:tempus/nodes/edge1:../../dangerous_edge1:24431:^join: done\$
+edge2:tempus/nodes/edge2:../../dangerous_edge2:24432:^join: done\$
+edge3:tempus/nodes/edge3:../../dangerous_edge3:24433:^join: done\$
+bridge:bridge:./dangerous_bridge:24401:^join: done\$
+messenger:messenger:./messenger:24440:^messenger: joined gossip"
 # TESTNET_MESSENGER=0: the network without the messenger (run_all.sh: its checks are about the Silica nodes alone, and a
 # fourth edge changes what the sentinel's samples show)
 if [ "${TESTNET_MESSENGER:-1}" = 0 ]; then NODES=$(echo "$NODES" | grep -v '^messenger:'); fi
@@ -95,12 +97,7 @@ do_status() {
 
 do_start() {
     mkdir -p "$run"
-    # the nodes name their certificates inside the BEES clone they were built from, by absolute path
-    root=$(cat "$here/.bees_root" 2>/dev/null || true)
-    if [ -z "$root" ] || [ ! -d "$root/trials/t5_tempus_tls/certs" ] || [ ! -d "$root/trials/n4_trust_tls/certs" ]; then
-        echo "start: the BEES clone the nodes were built from (${root:-unknown}) or its certificates are gone; run build.sh again"
-        return 1
-    fi
+    if [ ! -f "$here/keys/keys.json" ]; then echo "start: the nodes have no identities yet (testnet/keys); run testnet/build.sh"; return 1; fi
     for spec in $(echo "$NODES" | cut -d: -f1); do
         if alive "$spec"; then echo "start: $spec is already running (network.sh stop first)"; return 1; fi
     done
@@ -111,10 +108,13 @@ do_start() {
     echo "$NODES" | while IFS= read -r spec; do
         n=$(field "$spec" 1); dir=$(field "$spec" 2); exe=$(field "$spec" 3); port=$(field "$spec" 4); pat=$(echo "$spec" | cut -d: -f5-)
         [ -x "$here/nodes/$dir/$exe" ] || { echo "start: $here/nodes/$dir/$exe is not built (testnet/build.sh)"; exit 1; }
+        # the node's arguments, one on each line (a line holds no space: hex, numbers and addresses); the messenger has none
+        args=""; [ "$n" = messenger ] || args=$(cat "$here/keys/args/$n" 2>/dev/null) || { echo "start: no arguments for $n in $here/keys/args (testnet/build.sh)"; exit 1; }
         rm -f "$run/$n.in" "$run/$n.pid" "$run/tempus_checks.done"
         mkfifo "$run/$n.in" || exit 1
         # <> opens the pipe for reading and writing: the node never sees an end of file, and `exit` is written by stop
-        (cd "$here/nodes/$dir" && nohup "./$exe" <> "$run/$n.in" > "$run/$n.log" 2>&1 & echo $! > "$run/$n.pid")
+        # shellcheck disable=SC2086
+        (cd "$here/nodes/$dir" && nohup "$exe" $args <> "$run/$n.in" > "$run/$n.log" 2>&1 & echo $! > "$run/$n.pid")
         if wait_ready "$n" "$pat" 60; then echo "up: $n (pid $(cat "$run/$n.pid"), port $port)"; else echo "start: $n did not become ready; see $run/$n.log"; exit 1; fi
     done
     rc=$?

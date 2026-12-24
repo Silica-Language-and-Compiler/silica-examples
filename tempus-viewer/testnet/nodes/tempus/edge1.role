@@ -1,6 +1,4 @@
-// Testnet edge 1: TEMPUS identity 0 (BEES's TEST-ONLY certificate "node"), an edge token (type 1); it joins through the
-// sentinel at 127.0.0.1:24430. TEMPUS port 24431.
-fn me() -> int64 { 0 }
+// Testnet edge1: an edge; it joins through the sentinel at 127.0.0.1:24430. Its identity, its token and the sentinel are values it is told when it
+// starts (node.role). TEMPUS port 24431.
 fn typ() -> int64 { 1 }
 fn port() -> string { "24431" }
-fn sents() -> string { "127.0.0.1:24430" }

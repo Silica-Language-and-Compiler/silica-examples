@@ -1,45 +1,36 @@
 #!/usr/bin/env python3
-"""Writes the test network's network file (network-file/v1.md section 4): TEST ONLY.
+"""Writes the test network's network file (network-file/v2.md section 4): TEST ONLY.
 
-    BEES_ROOT=... network_file.py OUT.tempusnet
+    network_file.py OUT.tempusnet        (from testnet/keys/keys.json, which provision.py writes; it writes this file too)
 
-The producer key and kid are BEES's fixed test producer (tools/bees_tempus_fixtures.py); the bridge (127.0.0.1:24401)
-and the sentinel (127.0.0.1:24430) are the test network's, with the certificates its nodes present
-(trials/t5_tempus_tls/certs/bridge.pem and sentinel.pem in the BEES clone). Anyone can make this file and its keys: it is
-for the test network only and must never be published as a real network's."""
-import base64, os, sys
+The producer key and kid are BEES's fixed test producer (the Python client's fixture_key(0)); the bridge (127.0.0.1:24401)
+and the sentinel (127.0.0.1:24430) are the test network's, each with the ML-KEM-1024 public key its node made when the
+network was built. Anyone can make this file and the producer's key: it is for the test network only and must never be
+published as a real network's."""
+import json, os, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "data"))
 from etf import Atom as A, enc  # noqa: E402
 
-ROOT = os.environ.get("BEES_ROOT") or sys.exit("set BEES_ROOT to the project-bees clone (testnet/.deps/project-bees)")
-sys.path.insert(0, os.path.join(ROOT, "tools"))
-import bees_tempus_fixtures as fx  # noqa: E402
 
-CERTS = os.path.join(ROOT, "trials", "t5_tempus_tls", "certs")
-
-
-def der(name):
-    text = open(os.path.join(CERTS, name)).read()
-    body = text.split("-----BEGIN CERTIFICATE-----")[1].split("-----END CERTIFICATE-----")[0]
-    return base64.b64decode("".join(body.split()))
-
-
-def network_file():
+def network_file(keys):
+    def peer(name, port):
+        return {A("host"): b"127.0.0.1", A("port"): port, A("key"): bytes.fromhex(keys[name]["key"])}
     return enc({
-        A("format"): 1,
+        A("format"): 2,
         A("kind"): A("tempus_network"),
         A("id"): b"bees-test",
         A("label"): "TEMPUS test network".encode(),
-        A("producer"): {A("kid"): fx.KID.encode(), A("key"): fx.PRODUCER_PUB},
-        A("bridges"): [{A("host"): b"127.0.0.1", A("port"): 24401, A("cert"): der("bridge.pem")}],
-        A("sentinels"): [{A("host"): b"127.0.0.1", A("port"): 24430, A("cert"): der("sentinel.pem")}],
+        A("producer"): {A("kid"): keys["producer"]["kid"].encode(), A("key"): bytes.fromhex(keys["producer"]["key"])},
+        A("bridges"): [peer("bridge", 24401)],
+        A("sentinels"): [peer("sentinel", 24430)],
     })
 
 
 if __name__ == "__main__":
     if len(sys.argv) != 2:
         sys.exit(__doc__)
-    open(sys.argv[1], "wb").write(network_file())
+    keys = json.load(open(os.path.join(HERE, "..", "keys", "keys.json")))
+    open(sys.argv[1], "wb").write(network_file(keys))
     print("wrote", sys.argv[1])

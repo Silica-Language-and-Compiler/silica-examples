@@ -2,8 +2,8 @@
 // compose form, and the message settings. The rules live in the core (core/vw_messages); the host shows what the core
 // says (`messages`, `message_settings`, `send_result`) and passes the person's acts on.
 //
-// Wire state (2026-12-04): receiving is wired (Gossip.swift), and so is sending (Sending.swift): BEES's dial checks the
-// recipient's id after admission and before sending (18.1.2).
+// Wire state: receiving is wired (Gossip.swift), and so is sending (Sending.swift): a message is dialed to the
+// recipient's public key, so only the holder of that key is sent anything (18.1.2).
 import SwiftUI
 import AppKit
 
@@ -11,6 +11,8 @@ struct MessageRow: Identifiable, Hashable {
     var id: Int64
     var network: String
     var sender: [UInt8]
+    /// the sender's public key (1568 bytes) when gossip has shown it, else empty: a reply is dialed to it
+    var pub: [UInt8]
     var typ: String
     var addr: String
     var topic: [UInt8]
@@ -84,7 +86,7 @@ extension Store {
         case "messages":
             messages = (m["list"]?.items ?? []).compactMap { v in
                 guard let f = v.fields, let id = f["id"]?.intValue else { return nil }
-                return MessageRow(id: id, network: f["network"]?.text ?? "", sender: f["sender"]?.bytes ?? [], typ: f["typ"]?.text ?? "",
+                return MessageRow(id: id, network: f["network"]?.text ?? "", sender: f["sender"]?.bytes ?? [], pub: f["pub"]?.bytes ?? [], typ: f["typ"]?.text ?? "",
                                   addr: f["addr"]?.text ?? "", topic: f["topic"]?.bytes ?? [], body: f["body"]?.bytes ?? [],
                                   at: f["at"]?.intValue ?? 0, read: f["read"]?.boolValue ?? false)
             }
@@ -237,10 +239,11 @@ struct ComposeDraft: Identifiable {
     var body = ""
 
     init() {}
-    /// A reply uses the sender's descriptor, which works only if its address does (18.5.5).
+    /// A reply uses the sender's descriptor (its public key and address) as gossip carried it, which works only if
+    /// its address does (18.5.5). A sender gossip has not shown has neither: the person fills them in.
     init(reply m: MessageRow) {
         network = m.network
-        to = m.sender.map { String(format: "%02x", $0) }.joined()
+        to = m.pub.map { String(format: "%02x", $0) }.joined()
         addr = m.addr
         topic = shown(m.topic)
     }
@@ -263,7 +266,7 @@ struct ComposeForm: View {
                 Picker("Network", selection: $draft.network) {
                     ForEach(ready) { n in Text(n.name).tag(n.id) }
                 }
-                TextField("Recipient's key", text: $draft.to, prompt: Text("128 hexadecimal digits"))
+                TextField("Recipient's key", text: $draft.to, prompt: Text("3136 hexadecimal digits"))
                     .font(.system(.body, design: .monospaced))
                 TextField("Recipient's address", text: $draft.addr, prompt: Text("host:port"))
                 TextField("Topic", text: $draft.topic, prompt: Text("1 to 32 bytes"))

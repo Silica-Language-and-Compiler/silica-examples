@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Starts the content node and the bridge (the programs `testnet/build.sh` built), runs the client, stops both.
 
-    BEES_ROOT=... python3 run_slice.py [--name home]
+    python3 run_slice.py [--name home]
 
-Each program runs in its own directory (it reads its files from there), stdout through a pty as BEES's trial runner does;
+Each program runs in its own directory (its key store is there) with the arguments testnet/keys/args/NAME holds, stdout through a pty as BEES's trial runner does;
 their output goes to testnet/run/content.log and bridge.log. Ports: content TRUST 24400, bridge TEMPUS 24401 (the viewer will
 use 481 later), the bridge's own TRUST port 24406 (configured, nothing listens). Exit status is the client's."""
 import argparse, os, pty, re, subprocess, sys, threading, time
@@ -17,9 +17,11 @@ import call_home  # noqa: E402
 
 class Node:
     def __init__(self, leaf, exe, log):
+        name = os.path.basename(leaf)
+        args = open(os.path.join(TESTNET, "keys", "args", name)).read().split()
         master, slave = pty.openpty()
         self.log, self.chunks, self.cv = log, [], threading.Condition()
-        self.proc = subprocess.Popen([os.path.join(leaf, exe)], cwd=leaf, stdin=subprocess.PIPE, stdout=slave,
+        self.proc = subprocess.Popen([os.path.join(leaf, exe)] + args, cwd=leaf, stdin=subprocess.PIPE, stdout=slave,
                                      stderr=subprocess.PIPE, close_fds=True)
         os.close(slave)
         self.master = master

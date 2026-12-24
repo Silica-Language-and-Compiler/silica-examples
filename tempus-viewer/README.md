@@ -6,7 +6,7 @@ folder (`silica-examples/tempus-viewer`) holds the design, the requirements and 
 macOS.
 
 > - **[Running the viewer](RUNNING.md)**: build it, start the local test network, add the network, browse, and send and receive messages.
-> - **[Cryptography in the TEMPUS viewer](cryptography.md)**: every algorithm, protocol, key, token and certificate the viewer uses, with parameters and source locations.
+> - **[Cryptography in the TEMPUS viewer](cryptography.md)**: every algorithm, protocol, key and token the viewer uses, with parameters and source locations.
 > - **[Cryptographic bill of materials (CBOM)](cbom.cdx.json)**: the same facts in machine-readable form (CycloneDX 1.6).
 > - **[The test network's nodes (PDF)](testnet-nodes.pdf)**: a diagram of the local test network and one page per node, with footnotes on what each node does and is responsible for.
 
@@ -71,8 +71,8 @@ is written to the system log (Console, process `TempusViewer`, lines starting `v
 
 ### Security notes
 
-- **Listening exposes the viewer.** Anyone who can reach the port can connect to it. Only a peer that completes TLS
-  1.3 with mutual authentication and holds a pass signed by the network's producer is admitted. Only an edge may call
+- **Listening exposes the viewer.** Anyone who can reach the port can connect to it. Only a peer that completes the
+  PQNoise handshake to the viewer's key and holds a pass signed by the network's producer is admitted. Only an edge may call
   an edge. Any admitted peer may still try to send, and the viewer's rules decide (accepted sender types, blocked keys,
   rate). Receiving is off by default. Turn it on only for a network whose pass holders you are willing to hear from.
 - **The advertised address is published.** Gossip gives it to the other nodes of the network, so they learn your LAN
@@ -141,9 +141,19 @@ a test of any node or server that builds replies.
 
 ## What is needed to build it
 
-The compiler binaries from the [releases of the Silica repository](https://github.com/Silica-Language-and-Compiler/silica/releases)
-(the latest release), the Swift toolchain,
-and OpenSSL 4.1.0 or later, as [BEES's requirements page](https://github.com/Silica-Language-and-Compiler/project-bees/blob/main/contract/what-is-required-to-use.md) requires.
+Every build uses the **latest published release** of each of these, looked up when the build runs (requirement 2.9; no
+version is pinned; `tools/toolchain.sh`):
+
+- the Silica compiler and its standard library, from the [releases of the Silica repository](https://github.com/Silica-Language-and-Compiler/silica/releases),
+  through the [`silica` command line](https://github.com/Silica-Language-and-Compiler/silica-cli);
+- [Project BEES](https://github.com/Silica-Language-and-Compiler/project-bees/releases), cloned at the release's tag into `.deps/`;
+- [PQC_encrypt](https://github.com/Silica-Language-and-Compiler/PQC_encrypt/releases), which BEES installs for the test network's nodes.
+
+Also the Swift toolchain, and OpenSSL 4.1.0 or later for the Swift host, as
+[BEES's requirements page](https://github.com/Silica-Language-and-Compiler/project-bees/blob/main/contract/what-is-required-to-use.md) requires.
+Since BEES's `tempus/2` (2026-12-22) the networks use no TLS and no certificate: a connection is a PQNoise session with
+ML-KEM-1024, and a pass is signed with ML-DSA-87. This example moved to it on 2026-12-24, with Silica v0.1.10, BEES
+v0.1.20 and PQC_encrypt v0.4.0. [RUNNING.md](RUNNING.md) has the steps.
 
 ## Where it is going
 
@@ -151,6 +161,7 @@ The first steps are two spikes and a measurement:
 
 1. A SwiftUI application that owns the main thread while the Silica runtime runs beside it, with a click arriving as
    a cast to an actor.
-2. A key held in the macOS Keychain that the TLS client certificate can use.
+2. A key held in the macOS Keychain that the TLS client certificate can use. (TEMPUS used TLS until BEES's `tempus/2`
+   of 2026-12-22. The viewer's key is now an ML-KEM-1024 key, kept in the Keychain as its key file's text.)
 3. A command-line program that sends a request to a test bridge, checks the commands and prints what it would show,
    and measures how long requests take.

@@ -8,7 +8,7 @@ C layer and ETF messages of `../host-interface/v1.md`.
 | `core/` | The Silica core. `*.silica.in` files have `$NAME$` types substituted from `types.def` by `gen.py` (Silica has no type aliases). |
 | `host/` | The C layer (host-interface section 2): the event queue and the command hand-off. |
 | `app/` | The SwiftUI host, a Swift package that depends on BEES's Swift library in place (requirement 2.7). |
-| `test/` | `test_core.py`, `test_networks.py`, `test_render.py`, `test_act.py`: the core driven through the C layer with no window (`core_drive.c`, which reads its events from a file). `test_check.py`: the reply checker against the conformance set and every reference reply, through a TEST ONLY program (`dangerous_check_test.silica.in`). `test_pacer.py`: the host's pace of requests (`pacer/main.swift` compiled with `Pacer.swift`). `test_flows.py`: the built app against the live test network, driven by `VIEWER_STEPS` and checked through `dump`. `test_messages.py`: the messages actor's rules, settings and sending. `sender/`: TEST ONLY, an edge that sends the viewer one message, for `test_flows.py`. |
+| `test/` | `test_core.py`, `test_networks.py`, `test_render.py`, `test_act.py`: the core driven through the C layer with no window (`core_drive.c`, which reads its events from a file). `test_check.py`: the reply checker against the conformance set and every reference reply, through a TEST ONLY program (`dangerous_check_test.silica.in`). `test_pacer.py`: the host's pace of requests (`pacer/main.swift` compiled with `Pacer.swift`). `test_flows.py`: the built app against the live test network, driven by `VIEWER_STEPS` and checked through `dump`. `test_messages.py`: the messages actor's rules, settings and sending. `sender/`: TEST ONLY, an edge that sends the viewer one message, for `test_flows.py` (its key is a file, its pass is signed by `../tools/test-pass/test_pass.py`). |
 
 ## Building and running
 
@@ -30,21 +30,23 @@ Against the live test network (`testnet/network.sh start`), in a state kept apar
     export VIEWER_STATE_DIR=/some/dir/state VIEWER_TEST_KEYS=/some/dir/keys
     APP="viewer/build/TEMPUS Viewer.app/Contents/MacOS/TempusViewer"
     VIEWER_IMPORT=bees-test.tempusnet VIEWER_YES=1 VIEWER_SAVE_DIR=/some/dir VIEWER_EXPORT=bees-test VIEWER_QUIT_AFTER=4 "$APP"
-    tools/test-pass/.build/release/test-pass /some/dir/bees-test.tempuskey
+    tools/test-pass/test_pass.py /some/dir/bees-test.tempuskey
     VIEWER_IMPORT=/some/dir/bees-test.tempuspass VIEWER_QUIT_AFTER=3 "$APP"
     VIEWER_GOTO=tempus://127.0.0.1:24401/home "$APP"
     VIEWER_STEPS="1:go=tempus://127.0.0.1:24401/directory;4:follow=4;8:back;11:snapshot=/some/dir/back.png" "$APP"
 
-A test network file: `BEES_ROOT=testnet/.deps/project-bees python3 testnet/nodes/network_file.py bees-test.tempusnet`.
-A test pass for a key file the viewer exported: `tools/test-pass/build.sh`, then
-`tools/test-pass/.build/release/test-pass bees-test.tempuskey` (TEST ONLY, requirement 4.9).
+The test network's file is `testnet/nodes/messenger/bees-test.tempusnet`, written by `testnet/build.sh`.
+A test pass for a key file the viewer exported: `tools/test-pass/test_pass.py bees-test.tempuskey` (TEST ONLY,
+requirement 4.9). It signs with the test network's producer key, `testnet/keys/producer.pem`, which `testnet/build.sh`
+makes, through the OpenSSL command line.
     open "viewer/build/TEMPUS Viewer.app"
 
-The Silica compiler is the latest release, downloaded into `.deps/` (`../tools/silica_release.sh`, requirement 2.9).
-`BEES_ROOT` (default `../../project-bees`, beside `silica-examples`) and `OPENSSL_PREFIX` (default `/opt/homebrew/opt/openssl`) are taken from the
+The Silica compiler, BEES and PQC_encrypt are each the latest release (`../tools/toolchain.sh`, requirement 2.9): the
+compiler through the silica command line, BEES as a clone at its latest release's tag in `../.deps/project-bees`.
+`BEES_ROOT` (another checkout of project-bees, used as it stands) and `OPENSSL_PREFIX` (default `/opt/homebrew/opt/openssl`) are taken from the
 environment. Development hooks (`app/Sources/TempusViewer/DevHooks.swift`): `VIEWER_GOTO`, `VIEWER_SNAPSHOT`,
 `VIEWER_QUIT_AFTER`, `VIEWER_TRACE`, `VIEWER_IMPORT`, `VIEWER_YES`, `VIEWER_SAVE_DIR`, `VIEWER_EXPORT`, `VIEWER_NETWORKS`,
-`VIEWER_STATE_DIR`, `VIEWER_TEST_KEYS` (TEST: seeds in files, never for real keys).
+`VIEWER_STATE_DIR`, `VIEWER_TEST_KEYS` (TEST: keys in files, `<network>.pem`, never for real keys).
 
 ## Phase 1: browsing (no messages)
 
@@ -61,8 +63,8 @@ environment. Development hooks (`app/Sources/TempusViewer/DevHooks.swift`): `VIE
 | Milestone | What | State |
 | --- | --- | --- |
 | 6 | Spike (OI-23, OI-21): the Swift library's `TempusNode` inside the app (`app/Sources/TempusViewer/Gossip.swift`) | done 2026-12-03: it listens, serves `tempus_message:deliver/2` (renamed `viewer_message` on 2026-12-04), joins the test network's gossip through its sentinel (admitted as an edge, its stores filled), and stops with the app. The firewall prompt is untried: the firewall is off on this Mac |
-| 7 | Sending: the compose form and its checks | wired 2026-12-04 (BEES main 0ded3df: `dial`'s `expect`): one `dial` per message (`app/Sources/TempusViewer/Sending.swift`), refused after admission and before sending when another peer answers (18.1.2). Checked live against the messenger in `test/test_flows.py` |
-| 8 | Receiving: the rules of 18.2, the messages kept, the messages view and badge | wired 2026-12-04 (BEES main 2d2b81a gives `ServedRequest.peerId` and `peerType`): the core says when to listen and which gossip to join; each message within the bounds of 18.2.6 is offered to the core, whose verdict answers it with the empty binary or closes. Checked live in `test/test_flows.py` with `test/sender` |
+| 7 | Sending: the compose form and its checks | wired 2026-12-04; since 2026-12-24 over `tempus/2` (BEES v0.1.20): one `dial` per message (`app/Sources/TempusViewer/Sending.swift`), to the recipient's public key, so another peer at the address fails the handshake and is sent nothing (18.1.2). Checked live against the messenger in `test/test_flows.py` |
+| 8 | Receiving: the rules of 18.2, the messages kept, the messages view and badge | wired 2026-12-04 (BEES gives `ServedRequest.peerId` and `peerType`): the core says when to listen and which gossip to join; each message within the bounds of 18.2.6 is offered to the core, whose verdict answers it with the empty binary or closes. Checked live in `test/test_flows.py` with `test/sender` |
 | 9 | Settings, the advertised address, the test network's sender and receiver (OI-25), flow tests | built: settings, the advertised address, a test sender (`test/sender`, TEST ONLY) and the test network's `messenger`, which greets the viewer through gossip (checked in `test_flows.py`) and receives the viewer's messages (both directions checked in `test_flows.py`) |
 
 **One network** (owner, 2026-12-07; requirement 4.10): the viewer holds one network at a time. A second network file is
@@ -73,12 +75,34 @@ So at most one message node runs.
 to any module whose name starts with `tempus_` (`forbidden` in `TempusNode/Admission.swift`), so the first name,
 `tempus_message`, could not be served.
 
-The core's message rules are checked by `test/test_messages.py` (28 checks), and the wire by `test/test_flows.py`.
+The core's message rules are checked by `test/test_messages.py` (29 checks), and the wire by `test/test_flows.py`.
 
-Building against BEES: the host needs BEES `main` at 0ded3df or later (`ServedRequest.peerId`, `dial`'s `expect`).
-`../../project-bees` (beside `silica-examples`) is used by default; set `BEES_ROOT` to another checkout when it is on another branch. `test/sender` is built
-the same way: `BEES_ROOT=... swift build -c release --package-path viewer/test/sender` with the OpenSSL flags of
-`tools/test-pass/build.sh`.
+Building against BEES: the host is written for `tempus/2`, the protocol of BEES v0.1.20 and later, and `build.sh`
+builds against the latest release (`../.deps/project-bees`; set `BEES_ROOT` to use another checkout as it stands).
+`test/sender` is built against the same clone, after `build.sh` has made it:
+
+    swift build -c release --package-path viewer/test/sender --disable-sandbox \
+        -Xcc -I/opt/homebrew/opt/openssl/include -Xlinker -L/opt/homebrew/opt/openssl/lib
+
+**`tempus/2` (2026-12-24).** BEES v0.1.20 took TLS, certificates and Ed25519 out of TEMPUS: a connection is a PQNoise
+session dialed to the peer's ML-KEM-1024 public key, and a token is signed with ML-DSA-87. What that changed here:
+
+- The files are format 2 (`../network-file/v2.md`): bridges and sentinels carry public keys (1568 bytes) in place of
+  certificates, the producer key is 2592 bytes, the viewer's key 1568 bytes, a token 4628 to 6675 bytes. A format-1
+  file is refused and named as made for tempus/1 (`core/vw_files`).
+- The viewer's key for a network is an ML-KEM-1024 key pair, kept in the Keychain and never written to disk. The
+  library reads and writes a key only as a key file (PEM, PKCS#8, not encrypted), so the Keychain item holds that
+  file's text, and the text passes between the viewer and the library through a named pipe given in place of a file.
+  The key object is kept in memory for the run (`Keys` in `app/Sources/TempusViewer/Requests.swift`). A
+  network added with an earlier build is of no use to `tempus/2` (its key was an Ed25519 seed, its file format 1), and
+  its kept record is not read by this build: add the network again from a format-2 file and get a new pass.
+- A request is dialed to the key of the bridge the address names, a message to the recipient's public key (3136
+  hexadecimal digits in the compose form, where a peer id of 128 was typed before).
+- The library tells the host who sent a message by peer id only. The sender's public key, which Reply needs, is taken
+  from the descriptor gossip carried for that id, when the node's stores hold one; otherwise Reply leaves the key for
+  the person to fill in (`Gossip.swift`, host-interface section 12).
+- The test pass tool is a script, `../tools/test-pass/test_pass.py`: the library can check an ML-DSA-87 signature and
+  cannot make one, so the OpenSSL command line signs, as BEES's own trial tool does.
 
 The listening port (24481, Settings) and the node-wide bounds the viewer passes when serving (`messageServeLimits`) were
 accepted by the owner on 2026-12-07 and are meant to be changed: see "Message listening port and limits" in

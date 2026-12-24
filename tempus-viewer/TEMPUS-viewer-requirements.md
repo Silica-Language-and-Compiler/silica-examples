@@ -30,7 +30,7 @@ The exact vocabulary is now `vocabulary/v1.md`. The change is in sections 3.4, 5
 Revision 2026-12-01 (network files): the owner accepted that the bridge pass and the edge token are one BEES
 `tempus_edge` token, that the network file pins the bridges' and sentinels' certificates and names the producer key's
 `kid`, and that adding a network takes two imports (a network file, then a pass). The layouts were written from
-reasonable assumptions on the owner's instruction (NF-1 to NF-10 of `network-file/v1.md`, each open to change). The
+reasonable assumptions on the owner's instruction (NF-1 to NF-10 of `network-file/v2.md`, each open to change). The
 change is in sections 2.7, 2.11, 4, 13, 14.6, 16 and 18.3, and in OI-6, OI-20 and OI-22.
 
 Revision 2026-12-01 (host interface): the owner ruled that the Swift host and the Silica core exchange ETF messages. The
@@ -79,9 +79,32 @@ peer it means (`dial`'s `expect`), closing after admission and before the reques
 sending is wired (18.1.2). The change is in sections 18, OI-23 and OI-25.
 
 Revision 2026-12-07 (one network): the owner ruled that the viewer holds one network at a time (4.10); a second
-network file is refused (`network-file/v1.md` 5.1). The test network is built from BEES `main` 0ded3df, whose TRUST
+network file is refused (`network-file/v2.md` 5.1). The test network is built from BEES `main` 0ded3df, whose TRUST
 nodes take their configuration from the application at run time (BEES config-passed-in). The owner accepted 24481 as the listening port and the
 node-wide bounds on incoming calls (section 11); both are meant to be changed, as the top-level README says.
+
+Revision 2026-12-24 (latest releases, `tempus/2`): on the owner's instruction the example builds with the latest published
+releases of the Silica compiler, of Project BEES and of PQC_encrypt (first: Silica v0.1.10, BEES v0.1.20, PQC_encrypt
+v0.4.0; `tools/toolchain.sh`). BEES had replaced TLS in TEMPUS with a PQNoise session (`tempus/2`, BEES roadmap D60), so
+the cryptography named in this document changed with it, and the text below was not rewritten: read it with this list.
+These are consequences of the release, not new rulings, and each is open to the owner's ruling.
+
+- Where the text says TLS 1.3, X25519MLKEM768, a certificate or a certificate pin (2.7, 4.2, 18, OI-12): a connection is
+  a PQNoise pqIK session with ML-KEM-1024, AES-256-GCM and SHA-512. There is no certificate. The network file carries the
+  public keys of the bridges and sentinels, and a connection is dialed to a key.
+- Where the text says an Ed25519 key or a 32-byte seed (4.3, 4.7, 18): the viewer's key for a network is an ML-KEM-1024
+  key (public key 1568 bytes). It is still kept in the Keychain (4.7), as its key file's text, and is never written to
+  disk: the library reads a key only from a file, so it is given a named pipe in place of one (`cryptography.md`
+  section 4).
+- Where the text says a pass is signed with BEES's fixed test producer seed through `tokenPayload` and `SigningKey.sign`
+  (4.9, 18.9): a pass is an ML-DSA-87 signature. The test tool is `tools/test-pass/test_pass.py`, which signs with the
+  test network's producer key through the `openssl` command; it is still outside the viewer's build.
+- Where the text says a message names its recipient by peer id and the viewer checks the admitted peer (18.1.2, `dial`'s
+  `expect`): a message is sent to the recipient's public key (1568 bytes, 3136 hexadecimal digits), and only the holder
+  of that key can complete the connection. A reply takes the key from the sender's gossiped descriptor.
+- The files are format 2 (`network-file/v2.md`); a format 1 file is refused.
+- Requirement 2.9 (the latest release, no version pinned) now covers BEES and PQC_encrypt as well as the compiler; BEES
+  is no longer taken from a checkout beside the repository.
 
 Wording: "must" is a requirement. "Should" is a strong preference that may be dropped with a reason. "The viewer" is
 the new native application, not a web browser.
@@ -200,7 +223,7 @@ the new native application, not a web browser.
    encodes everything, and never holds a private key. It holds the network's stable id, a label, the producer key and
    its `kid`, one or more bridges, and optionally sentinels; each bridge and sentinel with its host, port and TEMPUS
    certificate, which the viewer pins (BEES OQ-3). The person gives the network a name. The exact layout, the checks
-   and what an update or a key rotation does are in `network-file/v1.md` (2026-12-01).
+   and what an update or a key rotation does are in `network-file/v2.md` (2026-12-01).
 3. The viewer holds one Ed25519 key per network. Keys are made by the viewer, when the network file is imported. The one
    pass issued for that key serves both roles: bridge requests and, in section 18, gossip and receiving messages.
 4. Admission is by a per-person pass: a BEES `tempus_edge` token whose `sub` is the viewer's key for that network
@@ -221,12 +244,12 @@ the new native application, not a web browser.
 9. Test passes (ruled 2026-11-24, replacing the earlier "fixed test key" mode). The viewer always uses the key it made
    and keeps in the Keychain, in test builds too. A pass for that key is made by a separate test-only tool, which
    signs it with BEES's fixed test producer seed, using the Swift client library's public calls (`tokenPayload` and
-   `SigningKey.sign`), and writes it as a pass file (`network-file/v1.md` section 7). The viewer therefore holds no test key and no test switch. The tool must live outside the
+   `SigningKey.sign`), and writes it as a pass file (`network-file/v2.md` section 7). The viewer therefore holds no test key and no test switch. The tool must live outside the
    viewer's build, and a production build of the viewer must not contain it or the test producer seed. A check (as in
    BEES's `production-check`) must show that.
 10. The viewer holds one network at a time (owner, 2026-12-07). Importing the file of another network while one is
     added is refused with a notice that names the network held; the person removes it first. Updating the held
-    network from its file (`network-file/v1.md` 5.2) is unchanged. Rules here and elsewhere that speak of several
+    network from its file (`network-file/v2.md` 5.2) is unchanged. Rules here and elsewhere that speak of several
     networks (state kept per network, 4.8; per-network message settings, 18.6) stand, and hold for the one network.
 
 ## 5. Requests
@@ -430,7 +453,7 @@ configurable.
 
 1. The window always shows the name the person gave the network and the host.
 2. A details panel shows the fingerprint of the network's producer key (16 bytes of its SHA-512 in hex,
-   `network-file/v1.md` section 6).
+   `network-file/v2.md` section 6).
 3. The viewer does not show which bridge answered, because the host names one bridge.
 4. Pass expiry (section 4) is visible in the network list, with "needs a pass" for a network that has none yet.
 
@@ -500,18 +523,14 @@ These were not ruled and must be decided before or during the build.
   never holds an answer (requirement 5.11).
 - OI-4. RULED 2026-11-24 (changed the same day): no cap on tabs for now. The earlier cap of 8 is removed. All tabs on one
   network still share one allowance at the bridge (requirement 12.4), and with no cap that shared counting and the
-  viewer's own slowing down are the only protection. A cap may be added if the timing trial shows the bridge's
+  viewer's own slowing down are the only protection. A cap may be added if the bridge's
   limits are reached by ordinary use. The bridge's limits were designed for programs, not people clicking.
 - OI-5. RULED 2026-11-30: no, for now. A bridge keeps answering one call per connection (requirement 5.8). The question
-  may be reopened later; the measurements below are kept for that. Was: whether the bridge may keep a connection open for
+  may be reopened later. Was: whether the bridge may keep a connection open for
   several calls from one admitted peer, decided after the trial in section 14.4.
-  Measured 2026-11-24 (testnet/README.md "Timing trial", testnet/results/timing-20261124.md; loopback, not a ruling): a full
-  request is about 11 ms, of which connect + TLS + admission is 4.3 ms (38 percent; it is CPU); the call itself is the rest.
-  The client waits 5 round trips before it can send the call (TCP 1, TLS 1, admission 3) and 1 more for the call, so on a real path
-  one call per connection costs 6 round trips against 1 with reuse (at 100 ms RTT: 600 ms against 100 ms). The measured advice is to
-  allow reuse; the owner decides. The bridge as built also refuses at 3 or more connections at once.
+  The bridge as built also refuses at 3 or more connections at once.
 - OI-6. (Narrowed 2026-11-24: passes are BEES's test-only ones for now, and no issuing tool is built.) RULED 2026-11-24:
-  a file in ETF, with no private key (requirement 4.2). WRITTEN 2026-12-01: `network-file/v1.md`, three files (network,
+  a file in ETF, with no private key (requirement 4.2). WRITTEN 2026-12-01: `network-file/v2.md`, three files (network,
   key, pass) from assumptions NF-1 to NF-10, made on the owner's instruction and open to change. No pasteable code in
   version 1 except the key as hex. Still open: a tool for real network owners to make pass files.
 - OI-16. RULED 2026-11-24: a command is a tagged tuple carrying one map (requirement 6.2). Found by the test network
@@ -585,13 +604,10 @@ These were not ruled and must be decided before or during the build.
   section 10 (2026-12-01). The menus and shortcut keys are written in `shell/menus-v1.md` (2026-12-01). RULED
   2026-12-03: the window layout (requirement 13.1.1) and where settings live (13.1.6).
 - OI-8. SETTLED 2026-11-24: the scheme is `tempus` and is the only link type allowed.
-- OI-9. The total image cap of 5 MB is accepted as a configurable starting value. The size of the part waits for the
-  timing trial. The test network shows that the largest
+- OI-9. The total image cap of 5 MB is accepted as a configurable starting value. The test network shows that the largest
   part that fits one frame is about 131000 bytes, not 131072.
-  Measured 2026-11-24 (testnet/README.md "Timing trial"; loopback, not a ruling): a request costs about 11 ms fixed and about
-  0.1 ms per KB more; a 16 KB part takes 13.4 ms, 65 KB 18.2 ms, 131000 B 25.7 ms; the 234 KB image takes 49 ms in 2 parts. The
-  measured advice is to keep 131000 bytes as the default and to fetch parts one or two at a time, because the bridge as built
-  refuses at 3 or more connections at once. RULED 2026-11-30: the advice is accepted (requirement 8.4).
+  RULED 2026-11-30: 131000 bytes is the default, and parts are fetched one or two at a time, because the bridge as built
+  refuses at 3 or more connections at once (requirement 8.4).
 - OI-10. RULED 2026-11-24: they live in this project (requirement 6.4).
 
 - OI-20. NARROWED 2026-11-30 (it said BEES has no real clock for nodes; it has). A BEES node built without the test unit
@@ -604,7 +620,7 @@ These were not ruled and must be decided before or during the build.
   network must be valid at 1500, and the viewer's `TempusNode`, which reads the real clock, would judge the test nodes'
   tokens expired. One of these is needed: real-clock tokens for the test network (new fixtures for a sentinel and a
   bridge, and a change to the bridge's token 13), or a test-only clock in the viewer that must not appear in a production
-  build. Not tried. Since 2026-12-01 this also blocks importing a test pass: `network-file/v1.md` section 7 refuses a pass
+  build. Not tried. Since 2026-12-01 this also blocks importing a test pass: `network-file/v2.md` section 7 refuses a pass
   whose `exp` is past by the system clock, and a pass valid at 1500 is past.
   RULED 2026-12-01: the test network's tokens are valid for 2026 to 2046 (2026-01-01 to 2047-01-01, real times), written by
   `testnet/nodes/tempus_ids.py` from BEES's own tool, and the nodes' fixed test clock is 2026-12-01
@@ -617,7 +633,7 @@ These were not ruled and must be decided before or during the build.
   entitlement, code signing) that a listening app needs. OM-17 says macOS asks the person to allow incoming connections; none of
   this has been tried. It needs a spike like OI-12 and OI-13, and depends on how the app is signed (OI-12).
 - OI-22. NARROWED 2026-12-01: the edge token is the pass, one `tempus_edge` token and one pass file (requirement 4.4,
-  `network-file/v1.md`). Still OPEN: how the viewer gets an edge token in a real network. For now a test tool signs it (requirement 18.3). A real
+  `network-file/v2.md`). Still OPEN: how the viewer gets an edge token in a real network. For now a test tool signs it (requirement 18.3). A real
   network owner has no tool for it (the same gap as for passes, OI-6), and the form in which the person sends the key and
   receives the token, and the token's lifetime, are not decided.
 - OI-23. NARROWED 2026-12-03 by the spike of phase 2 (`viewer/app/Sources/TempusViewer/Gossip.swift`): the host owns one
@@ -675,7 +691,7 @@ These were not ruled and must be decided before or during the build.
   `:missing_field`, a wrong wire type `:bad_tag`. So the core cannot check replies by decoding them into a vocabulary type:
   the rules for unknown display commands and unknown keys (`vocabulary/v1.md` 2.3 and 4), refusing one command only (3),
   and optional keys from authors not in Silica would all become a refused reply. The same holds for the network files'
-  unknown keys and optional keys (`network-file/v1.md` 3.4, 4). Recommended (not ruled): the core's reply checker and
+  unknown keys and optional keys (`network-file/v2.md` 3.4, 4). Recommended (not ruled): the core's reply checker and
   network-file reader walk the ETF bytes structurally (`byte_at`, `byte_slice`), reading atoms as names, as BEES walks its
   token maps (BEES `development-plan/tempus-design.md` section 4, OQ-7); typed decode stays for the host messages, where an
   unknown tag or key is a build fault (`host-interface/v1.md` 3.4). Open: confirming the behaviour by running it, and
@@ -758,7 +774,7 @@ wire definition: a message is a TRUST `call` to `viewer_message:deliver` (ruled 
    test producer seed, and must not appear in a production build.
 4. The viewer joins gossip only for a network that has a sentinel in its network file and has receiving on (ruled
    2026-11-30). Turning receiving off for a network leaves that network's gossip.
-   Sentinels are listed in the network file as IPv4 literals with ports and pinned certificates (`network-file/v1.md`,
+   Sentinels are listed in the network file as IPv4 literals with ports and pinned certificates (`network-file/v2.md`,
    NF-6, because the library's `Sentinel` takes an IPv4 literal).
 
 ### 18.4 Advertised address

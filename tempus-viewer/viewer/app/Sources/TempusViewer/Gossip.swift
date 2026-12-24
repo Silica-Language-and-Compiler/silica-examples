@@ -2,8 +2,10 @@
 // listening on the fixed port, joining gossip as an edge through the network's sentinels, and serving
 // `viewer_message:deliver/2` (proposals/tempus-node-messages.md section 0).
 //
-// Receiving (2026-12-04): BEES tells a serving application who called (`ServedRequest.peerId`, the id admission
-// established, and `peerType`, its token's type; BEES main 2d2b81a). A message that passes the bounds of 18.2.6 is offered
+// Receiving (2026-12-04): BEES tells a serving application who called (`ServedRequest.peerId`, the SHA-512 of the key
+// the caller proved in the handshake, and `peerType`, its token's type). It does not hand over the caller's public key,
+// which a reply must be dialed to: the host takes it from the descriptor gossip carries for that peer id, when the
+// node's stores hold one (checked: its SHA-512 is the id). A sender gossip has not shown has no key to reply to. A message that passes the bounds of 18.2.6 is offered
 // to the core, which judges it by its rules (receiving, sender types, block list, rate: core/vw_messages); the core's
 // verdict answers it with the empty binary (18.2.7) or refuses it by closing (18.2.2). The core says when to listen and
 // which networks' gossip to join (`listen`, `gossip`); `apply` follows it.
@@ -42,8 +44,9 @@ final class MessageNodes: @unchecked Sendable {
     /// the requests offered to the core, by offer number, until its verdict
     private var offered: [Int64: ServedRequest] = [:]
     private var nextOffer: Int64 = 1
-    /// the addresses peers advertise in gossip, by peer id (a claim, kept for a reply: 18.5.5)
-    private var addresses: [String: [[UInt8]: String]] = [:]
+    /// what peers advertise in gossip, by peer id, kept for a reply (18.5.5): the address (a claim) and the public key
+    /// (its SHA-512 is the id)
+    private var addresses: [String: [[UInt8]: (addr: String, pub: [UInt8])]] = [:]
     /// what the nodes said, newest last (for the spike's dump and the log)
     private(set) var events: [String] = []
 
@@ -110,27 +113,25 @@ final class MessageNodes: @unchecked Sendable {
         let k = nextOffer
         nextOffer += 1
         offered[k] = rq
-        let addr = addresses[network]?[rq.peerId] ?? ""
+        let known = addresses[network]?[rq.peerId]
         lock.unlock()
-        CoreLink.shared.push("offer", ["offer": .int(k), "network": .text(network), "sender": .bin(rq.peerId), "typ": .text(rq.peerType),
-                                       "addr": .text(addr), "topic": .bin(topic), "body": .bin(body)])
+        CoreLink.shared.push("offer", ["offer": .int(k), "network": .text(network), "sender": .bin(rq.peerId), "pub": .bin(known?.pub ?? []),
+                                       "typ": .text(rq.peerType), "addr": .text(known?.addr ?? ""), "topic": .bin(topic), "body": .bin(body)])
     }
 
     /// Starts the node for one network. `listen` is the address to listen on ("0.0.0.0" or loopback), `advertise` the
     /// host:port other nodes dial (18.4).
     func start(network: String, cfg: NetConfig, listen: String, port: Int, advertise: String) {
-        guard let seed = Seeds.seed(network: network), !cfg.token.isEmpty else { note("\(network): no key or pass"); return }
+        guard let key = Keys.key(network: network), !cfg.token.isEmpty else { note("\(network): no key or pass"); return }
         do {
-            let key = try SigningKey(seed: seed)
-            let cert = try selfSignedCertificate(key: key, commonName: "tempus-viewer", serial: 1)
             let edge = StoreConfig(capacity: 4, shuffleLength: 3, tickMs: 30_000)
             let other = StoreConfig(capacity: 4, shuffleLength: 2, tickMs: 30_000)
             let config = TempusConfig(
                 role: .edge, listenAddress: listen, port: port,
-                sentinels: cfg.sentinels.map { Sentinel(host: $0.host, port: $0.port) },
+                sentinels: cfg.sentinels.map { Sentinel(host: $0.host, port: $0.port, key: $0.key) },
                 edge: edge, bridge: other, sentinel: other,
                 producerKid: cfg.producerKid, producerKey: cfg.producerKey,
-                whitelist: (cfg.bridges + cfg.sentinels).map(\.cert),
+                whitelist: (cfg.bridges + cfg.sentinels).map(\.key),
                 shuffleTimeoutMs: 5_000, inflightMax: 4, clockSkewMs: 10_000, clockBack: .hold, clockBackLimitS: nil,
                 clockFail: .continue, clockReadMs: 1_000, joinRetryInitialMs: 1_000, joinRetryMaxMs: 60_000,
                 edgeSpec: .list([ModulePermission(module: messageModule, functions: [FunctionArity("deliver", 2)])]),
@@ -141,7 +142,7 @@ final class MessageNodes: @unchecked Sendable {
                 guard let self else { rq.fail("stopping"); return }
                 self.served(network, rq)
             }
-            let identity = NodeIdentity(seed: seed, certificateDER: cert, token: cfg.token, address: advertise)
+            let identity = NodeIdentity(key: key, token: cfg.token, address: advertise)
             let node = try TempusNode(config: config, identity: identity, serving: serving,
                                       lines: { [weak self] line in if DevHooks.env["VIEWER_TRACE"] != nil { self?.note("\(network): \(line)") } },
                                       events: { [weak self] ev in self?.event(network, ev) })
@@ -165,15 +166,16 @@ final class MessageNodes: @unchecked Sendable {
         case .joined: note("\(network): joined gossip")
         case .view(let store, let entries):
             lock.lock()
-            for e in entries { addresses[network, default: [:]][e.id] = String(decoding: e.d.addr, as: UTF8.self) }
-            if addresses[network]!.count > 256 { addresses[network] = Dictionary(uniqueKeysWithValues: entries.map { ($0.id, String(decoding: $0.d.addr, as: UTF8.self)) }) }
+            let seen = entries.filter { sha512($0.d.pub) == $0.id }.map { ($0.id, (addr: String(decoding: $0.d.addr, as: UTF8.self), pub: $0.d.pub)) }
+            for (id, what) in seen { addresses[network, default: [:]][id] = what }
+            if (addresses[network]?.count ?? 0) > 256 { addresses[network] = Dictionary(seen, uniquingKeysWith: { _, b in b }) }
             lock.unlock()
             note("\(network): \(store.role) store holds \(entries.count)")
         case .ownTokenNotValid(let r): note("\(network): own pass not valid: \(r)")
         case .keyRotated(let kid, _): note("\(network): key rotated, kid \(String(decoding: kid, as: UTF8.self))")
         case .clockNotRead(let t): note("\(network): \(t)")
         case .stopped(let t): note("\(network): stopped: \(t)")
-        case .peerRefused(let e, let id, _): note("\(network): refused a peer (\(e)) \(fingerprint(id))")
+        case .peerRefused(let e, let id, _): note("\(network): refused a peer (\(e)) \(senderFingerprint(id))")
         case .listenFailed(let t): note("\(network): could not listen: \(t)")
         }
     }

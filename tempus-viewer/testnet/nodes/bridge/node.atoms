@@ -1,3 +1,7 @@
 # the bridge's own atoms: the module and function it routes onward (viewer:home/0 to the content node)
 viewer
 home
+# the registered names this application gives BEES's actors: one per pinned server (bridge.role: b_names)
+bees_trust_srv_0
+bees_trust_srv_1
+bees_trust_srv_2

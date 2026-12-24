@@ -25,7 +25,10 @@ def check(what, ok, detail=""):
 
 def build():
     core = os.path.join(VIEWER, "build", "core")
-    compiler = sorted(glob.glob(os.path.join(VIEWER, ".deps", "compiler", "*", "silica-*")))[-1]
+    # the compiler viewer/build.sh built the core with (tools/toolchain.sh): the silica command line's latest release
+    compiler = os.environ.get("SILICA_COMPILER") or os.path.join(os.environ.get("SILICA_HOME") or os.path.expanduser("~/.silica"), "bin", "silica-compiler")
+    if not os.access(compiler, os.X_OK):
+        sys.exit("no Silica compiler at %s: run viewer/build.sh first, or set SILICA_COMPILER" % compiler)
     subprocess.check_call(["rm", "-rf", BUILD])
     os.makedirs(os.path.join(BUILD, "dangerous_exposure_source"))
     subprocess.check_call(["cp", "-R", os.path.join(core, "dangerous_exposure_source"), BUILD])

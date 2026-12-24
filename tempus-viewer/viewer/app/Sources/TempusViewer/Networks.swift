@@ -1,4 +1,4 @@
-// The host's part of networks (host-interface/v1.md 6.4, 7.4; requirement 4): the seeds in the Keychain, what the host
+// The host's part of networks (host-interface/v1.md 6.4, 7.4; requirement 4): the keys in the Keychain, what the host
 // needs to admit the viewer on each network, the token's signature check, the files the person opens and saves, and the
 // network list window. Every decision about a file is the core's; the host only reads, keeps and signs.
 import AppKit
@@ -9,7 +9,7 @@ import TempusClient
 
 /// A network as the core gave it to the host (`network`, 6.4).
 struct NetConfig {
-    struct Peer { var host: String; var port: Int; var cert: [UInt8] }
+    struct Peer { var host: String; var port: Int; var key: [UInt8] }
     var name: String
     var producerKid: [UInt8]
     var producerKey: [UInt8]
@@ -18,20 +18,21 @@ struct NetConfig {
     var token: [UInt8]
 }
 
-/// The networks' Ed25519 seeds (requirement 4.7). One generic password per network: service = the bundle identifier,
-/// account = the network's id. The seed never leaves the host (HI-3). It is readable only while the Mac is unlocked, only
-/// on this Mac, and never synchronized to iCloud Keychain (CBOM finding, 2026-12-04).
+/// The networks' private keys (requirement 4.7): each is an ML-KEM-1024 key pair, kept as the bytes of its key file
+/// (PEM, PKCS#8, not encrypted: the only form BEES's Swift library reads and writes). One generic password per network:
+/// service = the bundle identifier, account = the network's id. The key never leaves the host (HI-3). It is readable
+/// only while the Mac is unlocked, only on this Mac, and never synchronized to iCloud Keychain (CBOM finding, 2026-12-04).
 enum Keychain {
     static var service: String { Bundle.main.bundleIdentifier ?? "com.example.tempus-viewer" }
 
-    static func store(seed: [UInt8], network: String) -> Bool {
+    static func store(pem: [UInt8], network: String) -> Bool {
         delete(network: network)
         let q: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: network,
             kSecAttrLabel as String: "TEMPUS Viewer key for \(network)",
-            kSecValueData as String: Data(seed),
+            kSecValueData as String: Data(pem),
             kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
             kSecAttrSynchronizable as String: false,
         ]
@@ -40,7 +41,7 @@ enum Keychain {
         return rc == errSecSuccess
     }
 
-    static func seed(network: String) -> [UInt8]? {
+    static func pem(network: String) -> [UInt8]? {
         let q: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -49,7 +50,7 @@ enum Keychain {
             kSecMatchLimit as String: kSecMatchLimitOne,
         ]
         var out: CFTypeRef?
-        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let d = out as? Data, d.count == 32 else { return nil }
+        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let d = out as? Data, !d.isEmpty else { return nil }
         return Array(d)
     }
 
@@ -63,9 +64,10 @@ enum Keychain {
     }
 }
 
-/// network-file 6: the first 16 bytes of the SHA-512 of a 32-byte key, as 32 hex characters in eight groups of four.
+/// network-file 6: the first 16 bytes of the SHA-512 of a public key (the producer's ML-DSA-87 key or a peer's
+/// ML-KEM-1024 key), as 32 hex characters in eight groups of four. For a peer's key it is the first quarter of its peer id.
 func fingerprint(_ key: [UInt8]) -> String {
-    guard key.count == 32 else { return "" }
+    guard !key.isEmpty else { return "" }
     let hex = sha512(key).prefix(16).map { String(format: "%02x", $0) }.joined()
     return stride(from: 0, to: hex.count, by: 4).map { i -> String in
         let a = hex.index(hex.startIndex, offsetBy: i)
@@ -84,8 +86,8 @@ final class HostNetworks {
             guard let id = m["network"]?.text else { return true }
             func peers(_ v: V?) -> [NetConfig.Peer] {
                 (v?.items ?? []).compactMap { p in
-                    guard let f = p.fields, let h = f["host"]?.text, let port = f["port"]?.intValue, let c = f["cert"]?.bytes else { return nil }
-                    return NetConfig.Peer(host: h, port: Int(port), cert: c)
+                    guard let f = p.fields, let h = f["host"]?.text, let port = f["port"]?.intValue, let c = f["key"]?.bytes else { return nil }
+                    return NetConfig.Peer(host: h, port: Int(port), key: c)
                 }
             }
             let producer = m["producer"]?.fields ?? [:]
@@ -95,7 +97,7 @@ final class HostNetworks {
         case "forget_network":
             guard let id = m["network"]?.text else { return true }
             configs[id] = nil
-            Seeds.delete(network: id)
+            Keys.delete(network: id)
         case "make_key":
             guard let ref = m["ref"]?.intValue, let id = m["network"]?.text else { return true }
             makeKey(ref: ref, network: id)
@@ -132,9 +134,7 @@ final class HostNetworks {
 
     private func makeKey(ref: Int64, network: String) {
         do {
-            let seed = try randomBytes(32)
-            let pub = try SigningKey(seed: seed).pub
-            guard Seeds.store(seed, network: network) else {
+            guard let pub = try Keys.make(network: network) else {
                 Store.shared.notice = "The key could not be kept in the Keychain, so the network was not added."
                 return
             }
@@ -152,7 +152,7 @@ final class HostNetworks {
             fields = ["kid": .bin(read.fields.kid), "sub": .bin(read.fields.sub), "typ": .text(read.fields.typ),
                       "nbf": .int(read.fields.nbf), "exp": .int(read.fields.exp)]
             let key = configs[network]?.producerKey ?? []
-            if !ed25519Verify(pub: key, message: read.payload, sig: read.sig) { result = "bad_signature" }
+            if !mldsa87Verify(pub: key, message: read.payload, sig: read.sig, context: tokenContext) { result = "bad_signature" }
         } else {
             result = "bad_form"
         }
@@ -323,8 +323,8 @@ struct NetworkRowView: View {
             Text("Your key: \(fingerprint(row.pub))").font(.caption.monospaced()).textSelection(.enabled)
             Text("Producer key: \(fingerprint(row.producerKey))").font(.caption.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
             if row.state != "ok" && !row.pub.isEmpty {
-                Text(row.pub.map { String(format: "%02x", $0) }.joined()).font(.caption2.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
-                    .help("Your public key for this network, to send to its owner")
+                // an ML-KEM-1024 public key is 1568 bytes: it goes to the owner as the key file, not as text to copy
+                Text("Export your key (File > Export My Key…) and send the file to the network's owner.").font(.caption2).foregroundStyle(.secondary)
             }
         }
         .padding(.vertical, 4)

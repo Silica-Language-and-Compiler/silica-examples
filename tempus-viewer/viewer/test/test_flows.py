@@ -3,8 +3,9 @@
 run with its development hooks (VIEWER_STEPS, ending each scenario with a dump of what the host holds), in a state kept
 apart from the person's (VIEWER_STATE_DIR, and VIEWER_TEST_KEYS so no Keychain is touched).
 
-Starts the test network if it is not running (and stops it again afterwards). Needs viewer/build.sh, testnet/build.sh,
-tools/test-pass/build.sh and viewer/test/sender (swift build -c release, as tools/test-pass/build.sh does) to have run.
+Starts the test network if it is not running (and stops it again afterwards). Needs viewer/build.sh, testnet/build.sh
+(which writes the network file, testnet/keys/producer.pem and testnet/keys/keys.json) and viewer/test/sender (swift build
+-c release, see viewer/README.md) to have run. Passes are signed by tools/test-pass/test_pass.py (TEST ONLY).
 
     viewer/test/test_flows.py          (about three minutes)"""
 import json, os, shutil, socket, subprocess, sys, tempfile, time
@@ -13,11 +14,13 @@ VIEWER = os.path.dirname(HERE)
 ROOT = os.path.dirname(VIEWER)
 TESTNET = os.path.join(ROOT, "testnet")
 APP = os.path.join(VIEWER, "build", "TEMPUS Viewer.app", "Contents", "MacOS", "TempusViewer")
-TEST_PASS = os.path.join(ROOT, "tools", "test-pass", ".build", "release", "test-pass")
+TEST_PASS = os.path.join(ROOT, "tools", "test-pass", "test_pass.py")
 SENDER = os.path.join(HERE, "sender", ".build", "release", "test-sender")
 LISTEN = "127.0.0.1:24481"
 MESSENGER_LOG = os.path.join(TESTNET, "run", "messenger.log")
-MESSENGER_SEED = 0x4d    # the test network's messenger (testnet/nodes/messenger): its key is made from this seed
+NETFILE = os.path.join(TESTNET, "nodes", "messenger", "bees-test.tempusnet")     # written by testnet/build.sh
+KEYS = os.path.join(TESTNET, "keys", "keys.json")       # every node's public key and peer id in hex, by node name
+BASE = ""                # the run's directory: the viewer's exported key file and the senders' keys and passes are in it
 BRIDGE = "tempus://127.0.0.1:24401/"
 failures = 0
 
@@ -87,34 +90,56 @@ class Viewer:
         return without_greeting(self, d), outcomes
 
 
-def send(seed, topic, body, *flags):
-    """one message from test-sender: its outcome word (a flag "@host:port" sends to that address instead of LISTEN)"""
+_senders = {}
+
+
+def sender(n):
+    """test-sender's identity number n, made ready on first use: its key (BASE/senders/sender-n.pem), and a TEST pass for
+    it signed with the test network's producer key. Returns (peer id, public key), both in hex."""
+    if n not in _senders:
+        d = os.path.join(BASE, "senders")
+        os.makedirs(d, exist_ok=True)
+        r = subprocess.run([SENDER, "key", d, str(n)], capture_output=True, text=True, timeout=30, check=True)
+        subprocess.check_call([sys.executable, TEST_PASS, os.path.join(d, f"sender-{n}.tempuskey")], stdout=subprocess.DEVNULL)
+        _senders[n] = tuple(r.stdout.split()[:2])
+    return _senders[n]
+
+
+def send(n, topic, body, *flags):
+    """one message from test-sender's identity n to the viewer (dialed to the key the viewer exported): its outcome word
+    (a flag "@host:port" sends to that address instead of LISTEN)"""
     to = next((f[1:] for f in flags if f.startswith("@")), LISTEN)
     flags = [f for f in flags if not f.startswith("@")]
-    r = subprocess.run([SENDER, to, str(seed), topic, body, *flags], capture_output=True, text=True, timeout=30)
+    sender(n)
+    r = subprocess.run([SENDER, to, NETFILE, os.path.join(BASE, "bees-test.tempuskey"), os.path.join(BASE, "senders"), str(n),
+                        topic, body, *flags], capture_output=True, text=True, timeout=30)
     return r.stdout.split()[0] if r.stdout.split() else "failed"
 
 
-_ids = {}
+def peer_id(n):
+    """the peer id of test-sender's identity n, in hex"""
+    return sender(n)[0]
 
 
-def peer_id(seed):
-    """the sender's peer id in hex (test-sender prints it whatever the outcome)"""
-    if seed not in _ids:
-        r = subprocess.run([SENDER, "127.0.0.1:1", str(seed), "t", "b"], capture_output=True, text=True, timeout=30)
-        _ids[seed] = r.stdout.split()[1]
-    return _ids[seed]
+def peer_pub(n):
+    """the public key of test-sender's identity n, in hex"""
+    return sender(n)[1]
+
+
+def messenger():
+    """the test network's messenger (testnet/nodes/messenger): {"key": hex, "id": hex}, as testnet/build.sh recorded it"""
+    return json.load(open(KEYS))["messenger"]
 
 
 def mine(messages):
     """the messages but the messenger's greeting, which arrives whenever gossip shows it the viewer"""
-    return [m for m in messages if m.get("sender") != peer_id(MESSENGER_SEED)]
+    return [m for m in messages if m.get("sender") != messenger()["id"]]
 
 
 def without_greeting(v, d):
     """the dump with the messenger's greeting taken out of the messages and the unread count (noted in v.greeted)"""
     if "messages" in d:
-        theirs = [m for m in d["messages"] if m.get("sender") == peer_id(MESSENGER_SEED)]
+        theirs = [m for m in d["messages"] if m.get("sender") == messenger()["id"]]
         v.greeted = getattr(v, "greeted", False) or bool(theirs)
         d["messages"] = mine(d["messages"])
         if "unread" in d:
@@ -123,7 +148,7 @@ def without_greeting(v, d):
 
 
 def viewer_id(base):
-    """the viewer's peer id for the test network: the SHA-512 of the key it exported (network-file/v1.md 5.4)"""
+    """the viewer's peer id for the test network: the SHA-512 of the key it exported (network-file/v2.md 5.4)"""
     sys.path.insert(0, os.path.join(TESTNET, "data"))
     from etf import dec
     import hashlib
@@ -145,9 +170,9 @@ def texts(d, region="main", k=0):
 
 
 def main():
-    for f in (APP, TEST_PASS, SENDER):
+    for f in (APP, SENDER, NETFILE, KEYS):
         if not os.path.exists(f):
-            sys.exit(f"missing {f}: build it first")
+            sys.exit(f"missing {f}: build it first (viewer/build.sh, testnet/build.sh, viewer/test/sender)")
     started = False
     if not bridge_up():
         subprocess.run([os.path.join(TESTNET, "network.sh"), "start"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -170,15 +195,16 @@ def main():
 
 
 def flows(base):
+    global BASE
+    BASE = base
     v = Viewer(base)
 
     # ---- adding the network: the network file, the key exported, a TEST pass made for it and imported (7.4)
     netfile = os.path.join(base, "bees-test.tempusnet")
-    subprocess.check_call([sys.executable, os.path.join(TESTNET, "nodes", "network_file.py"), netfile],
-                          env=dict(os.environ, BEES_ROOT=os.path.join(TESTNET, ".deps", "project-bees")), stdout=subprocess.DEVNULL)
+    shutil.copy(NETFILE, netfile)
     v.run(5, **{"import": netfile, "yes": "1", "save_dir": base, "export": "bees-test"})
     check("the viewer made a key and exported it", os.path.exists(os.path.join(base, "bees-test.tempuskey")))
-    subprocess.check_call([TEST_PASS, os.path.join(base, "bees-test.tempuskey")], stdout=subprocess.DEVNULL)
+    subprocess.check_call([sys.executable, TEST_PASS, os.path.join(base, "bees-test.tempuskey")], stdout=subprocess.DEVNULL)
     v.run(4, **{"import": os.path.join(base, "bees-test.tempuspass")})
     d = v.flow([], 2)
     check("the network has a pass", d["networks"] == [{"id": "bees-test", "state": "ok"}], d["networks"])
@@ -234,8 +260,11 @@ def flows(base):
     check("a look-only link from another application opens", len(d["tabs"]) == 2 and tags(d, k=1)[:1] == ["heading"], tags(d, k=1)[:2])
     # ---- the test network's messenger (18.9.4): an edge that finds the viewer through gossip and greets it once
     # the first flow with receiving on, so the greeting (sent once to each new key) arrives while this run is open
+    # the viewer advertises its loopback address here, not the Mac's LAN address (the default): the messenger is on the
+    # same Mac, and with the macOS firewall on, a connection to the LAN address of a test build that nobody allowed is
+    # accepted and then carries nothing, so the greeting would time out (found 2026-12-24)
     on = [(1, "setting=bees-test|receiving|true"), (1.2, "setting=bees-test|types|tempus_edge")]
-    d, o = v.flow_sending(on, [], 10)
+    d, o = v.flow_sending([(0.6, "setting=|advertise|127.0.0.1:24481")] + on, [], 10)
     me = viewer_id(base)
     log = open(MESSENGER_LOG).read() if os.path.exists(MESSENGER_LOG) else ""
     check("the test network's messenger finds the viewer through gossip and its greeting is answered",
@@ -254,7 +283,7 @@ def flows(base):
     check("opening the messages window marks them read", d["unread"] == 0 and d["messages"] and d["messages"][0]["read"], d["unread"])
 
     # ---- messages received over the wire (18.2, 18.3): test-sender is another edge of the test network, with its own key
-    # (seed). The settings are kept across runs, so each flow sets what it needs; a blocked seed is not used again.
+    # (a number). The settings are kept across runs, so each flow sets what it needs; a blocked sender is not used again.
     on = [(1, "setting=bees-test|receiving|true"), (1.2, "setting=bees-test|types|tempus_edge")]
     d, o = v.flow_sending([(1, "setting=bees-test|receiving|false")], [(3, 7, "Hello", "first")], 4)
     check("with receiving off nothing listens", o == ["unreachable"] and d["messages"] == [], (o, d["messages"]))
@@ -279,9 +308,9 @@ def flows(base):
     check("turning receiving off stops the listener", o == ["reply", "unreachable"] and len(d["messages"]) == 1, (o, d["messages"]))
 
     # ---- messages sent over the wire (18.1): to the test network's messenger, which logs each message it receives
-    them = peer_id(MESSENGER_SEED)
+    them = messenger()["key"]          # a message is dialed to the recipient's public key (3136 hex digits)
     d = v.flow([(1, f"compose=bees-test|{them}|127.0.0.1:24440|Hi messenger|from the viewer"),
-                (1.3, f"compose=bees-test|{peer_id(9)}|127.0.0.1:24440|Wrong key|not for you"),
+                (1.3, f"compose=bees-test|{peer_pub(9)}|127.0.0.1:24440|Wrong key|not for you"),
                 (1.6, f"compose=bees-test|{them}|127.0.0.1:1|Dead|nobody"),
                 (1.9, f"compose=bees-test|{them[:-2]}|127.0.0.1:24440|Short|key")], 6)
     sent = [(x["result"], x["text"]) for x in d.get("sent", [])]
@@ -290,7 +319,7 @@ def flows(base):
     check("the messenger received it from the viewer's key, as an edge",
           ["received", me, "tempus_edge", b"Hi messenger".hex(), b"from the viewer".hex()] in log, [l[:4] for l in log if l[:1] == ["received"]][-3:])
     check("a message whose key is not the node's at that address is not delivered, and is not sent (18.1.2)",
-          sent[1:2] == [("failed", "Not delivered.")] and any("refused at=advert" in l and "not the expected peer" in l for l in d["log"].splitlines())
+          sent[1:2] == [("failed", "Not delivered.")] and any("message " in l and "handshake_failed" in l for l in d["log"].splitlines())
           and not any(l[:1] == ["received"] and b"Wrong key".hex() in l for l in log),
           (sent[1:2], [l for l in d["log"].splitlines() if "message " in l][-4:]))
     check("a dead address is not delivered, and a short key is refused before sending", sent[2:3] == [("failed", "Not delivered.")]
